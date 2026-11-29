@@ -4810,6 +4810,7 @@ mod tests {
                     device: format!("D{}", idx + 1),
                     ready: true,
                     buffering: false,
+                    same_account: true,
                 })
                 .collect(),
         }
