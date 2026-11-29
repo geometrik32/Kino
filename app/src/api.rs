@@ -348,20 +348,6 @@ async fn send_timeout<T: DeserializeOwned>(
     decode(resp).await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::extract_release_web_asset;
-
-    #[test]
-    fn parses_release_web_asset_tag() {
-        assert_eq!(
-            extract_release_web_asset("/./assets/kino-app-dxheea1653c226931e5.js"),
-            Some("kino-app-dxheea1653c226931e5.js")
-        );
-        assert_eq!(extract_release_web_asset("/assets/kino-app.js"), None);
-    }
-}
-
 pub async fn title_state(token: &str, kind: MediaKind, id: i64) -> Result<TitleState, Failure> {
     get(&format!("/api/title/{}/{id}/state", kind.as_str()), token).await
 }
@@ -562,4 +548,18 @@ pub async fn join_watch_party(token: &str, req: &kino_core::WatchPartyJoin) -> R
 
 pub async fn sync_leave(token: &str, req: &SyncLeaveRequest) -> Result<(), Failure> {
     send_timeout("POST", "/api/sync/leave", token, Some(req), Some(5)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_release_web_asset;
+
+    #[test]
+    fn parses_release_web_asset_tag() {
+        assert_eq!(
+            extract_release_web_asset("/./assets/kino-app-dxheea1653c226931e5.js"),
+            Some("kino-app-dxheea1653c226931e5.js")
+        );
+        assert_eq!(extract_release_web_asset("/assets/kino-app.js"), None);
+    }
 }
