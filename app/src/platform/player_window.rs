@@ -9,8 +9,8 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             GetClientRect, GetWindowPlacement, GetWindowRect, IsIconic, PostMessageW, SetWindowPlacement, SetWindowPos,
             MINMAXINFO, SC_MAXIMIZE, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-            WINDOWPLACEMENT, WINDOWPOS, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP,
-            WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_APP, WM_GETMINMAXINFO, WM_NCDESTROY, WM_SIZE, WM_SIZING, WM_SYSCOMMAND,
+            WINDOWPLACEMENT, WINDOWPOS, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
+            WMSZ_TOPRIGHT, WM_APP, WM_GETMINMAXINFO, WM_NCDESTROY, WM_SIZE, WM_SIZING, WM_SYSCOMMAND,
             WM_WINDOWPOSCHANGING,
         },
     },
@@ -124,7 +124,10 @@ fn fit(width: i32, height: i32, aspect: f64) -> (i32, i32) {
     if (w / aspect).round() == h || (h * aspect).round() == w {
         return (w as i32, h as i32);
     }
-    (w.min(h * aspect).round().max(1.0) as i32, h.min(w / aspect).round().max(1.0) as i32)
+    (
+        w.min(h * aspect).round().max(1.0) as i32,
+        h.min(w / aspect).round().max(1.0) as i32,
+    )
 }
 
 fn fit_window(state: PlaybackWindow, preserve_extent: bool) {
@@ -151,7 +154,11 @@ fn fit_window(state: PlaybackWindow, preserve_extent: bool) {
     } else {
         (width, height)
     };
-    let (w, h) = fit(width_limit.min(max_w) - frame_w, height_limit.min(max_h) - frame_h, aspect);
+    let (w, h) = fit(
+        width_limit.min(max_w) - frame_w,
+        height_limit.min(max_h) - frame_h,
+        aspect,
+    );
     let (w, h) = (w + frame_w, h + frame_h);
     let x = (rect.left + (width - w) / 2).clamp(area.left, (area.right - w).max(area.left));
     let y = (rect.top + (height - h) / 2).clamp(area.top, (area.bottom - h).max(area.top));
@@ -193,7 +200,14 @@ fn drag_rect(rect: &mut RECT, edge: u32, frame: (i32, i32), aspect: f64) {
 }
 
 // Windows provides the message-specific pointers for the duration of this callback.
-unsafe extern "system" fn resize(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+unsafe extern "system" fn resize(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
     if message == WM_NCDESTROY {
         PLAYBACK.take();
         unsafe { RemoveWindowSubclass(hwnd, Some(resize), 0) };
@@ -280,8 +294,18 @@ mod tests {
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
         let window = TestWindow(unsafe {
             CreateWindowExW(
-                0, class.as_ptr(), std::ptr::null(), WS_OVERLAPPEDWINDOW,
-                0, 0, 800, 600, null_mut(), null_mut(), null_mut(), std::ptr::null(),
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                800,
+                600,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
             )
         });
         let hwnd = window.0;
@@ -297,21 +321,32 @@ mod tests {
         let (fw, fh) = frame_size(hwnd);
         let assert_aspect = |(w, h): (i32, i32), aspect: f64| {
             let error = (f64::from(w) - f64::from(h) * aspect).abs();
-            assert!(w > 0 && h > 0 && error <= 0.5 * aspect.max(1.0), "{w}×{h}, expected {aspect}");
+            assert!(
+                w > 0 && h > 0 && error <= 0.5 * aspect.max(1.0),
+                "{w}×{h}, expected {aspect}"
+            );
         };
         let landscape = 16.0 / 9.0;
         set_aspect(landscape);
         assert_aspect(client_size(hwnd), landscape);
 
         for edge in WMSZ_LEFT..=WMSZ_BOTTOMRIGHT {
-            let mut rect = RECT { left: 0, top: 0, right: 680 + fw, bottom: 500 + fh };
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 680 + fw,
+                bottom: 500 + fh,
+            };
             unsafe { SendMessageW(hwnd, WM_SIZING, edge as usize, (&mut rect as *mut RECT) as LPARAM) };
             let (w, h) = dimensions(rect);
             assert_aspect((w - fw, h - fh), landscape);
         }
 
         let place = |flags| {
-            assert_ne!(unsafe { SetWindowPos(hwnd, null_mut(), 0, 0, 450 + fw, 530 + fh, flags | SWP_NOZORDER) }, 0);
+            assert_ne!(
+                unsafe { SetWindowPos(hwnd, null_mut(), 0, 0, 450 + fw, 530 + fh, flags | SWP_NOZORDER) },
+                0
+            );
         };
         place(0);
         assert_aspect(client_size(hwnd), landscape);
@@ -320,7 +355,10 @@ mod tests {
 
         place(SWP_NOSENDCHANGING);
         let mut message = MSG::default();
-        assert_ne!(unsafe { PeekMessageW(&mut message, hwnd, REFIT_WINDOW, REFIT_WINDOW, PM_REMOVE) }, 0);
+        assert_ne!(
+            unsafe { PeekMessageW(&mut message, hwnd, REFIT_WINDOW, REFIT_WINDOW, PM_REMOVE) },
+            0
+        );
         unsafe { DispatchMessageW(&message) };
         assert_aspect(client_size(hwnd), landscape);
 

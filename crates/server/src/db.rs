@@ -387,13 +387,18 @@ pub async fn save_progress(pool: &PgPool, user_id: i64, u: &ProgressUpdate) -> R
         if let Some(previous) = previous {
             let progress = progress_from_row(&previous)?;
             let stale_playback = closed_at.is_some_and(|closed_at| {
-                u.playback_started_at_ms.is_none_or(|started_at| started_at <= closed_at)
+                u.playback_started_at_ms
+                    .is_none_or(|started_at| started_at <= closed_at)
             });
-            let repeat_needs_start = progress.finished
-                && (u.playback_started_at_ms.is_none() || finished || u.position_sec < 1.0);
+            let repeat_needs_start =
+                progress.finished && (u.playback_started_at_ms.is_none() || finished || u.position_sec < 1.0);
             if stale_playback || repeat_needs_start {
                 tx.commit().await?;
-                return Ok(ProgressSave { progress, accepted: false, newly_finished: false });
+                return Ok(ProgressSave {
+                    progress,
+                    accepted: false,
+                    newly_finished: false,
+                });
             }
         } else if completed > 0 && (u.playback_started_at_ms.is_none() || u.position_sec < 1.0 || finished) {
             // Legacy watched state may have no saved position. Do not count a repeat until it starts.
@@ -461,7 +466,11 @@ pub async fn save_progress(pool: &PgPool, user_id: i64, u: &ProgressUpdate) -> R
     record_history(&mut tx, user_id, u, season, episode).await?;
     let progress = progress_from_row(&row)?;
     tx.commit().await?;
-    Ok(ProgressSave { progress, accepted: true, newly_finished: finished })
+    Ok(ProgressSave {
+        progress,
+        accepted: true,
+        newly_finished: finished,
+    })
 }
 
 /// Extends the current viewing session, or starts a new one after a 30-minute break.

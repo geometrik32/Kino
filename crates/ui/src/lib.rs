@@ -2260,11 +2260,7 @@ fn EpisodeEditFeedback(issue: EpisodeEditNotice) -> Element {
 }
 
 #[component]
-fn SeasonTabs(
-    details: Vec<kino_core::SeasonSummary>,
-    active: Option<i32>,
-    on_season: EventHandler<i32>,
-) -> Element {
+fn SeasonTabs(details: Vec<kino_core::SeasonSummary>, active: Option<i32>, on_season: EventHandler<i32>) -> Element {
     rsx! {
         div { class: "chips season-chips",
             for ss in details {

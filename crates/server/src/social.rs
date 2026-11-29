@@ -422,16 +422,28 @@ pub async fn watch_parties(
     .into_iter()
     .map(|(id, first_name, username)| (id, display_name(first_name.as_deref(), username.as_deref())))
     .collect();
-    Ok(stream::iter(parties.into_iter().filter_map(|(target, season, episode)| {
-        let host_name = names.get(&target.host_id)?.clone();
-        Some(async move {
-            let title = catalog.details(target.kind, target.tmdb_id).await.ok().map(|d| d.summary);
-            kino_core::WatchParty { target, host_name, season, episode, title }
-        })
-    }))
-    .buffered(6)
-    .collect()
-    .await)
+    Ok(
+        stream::iter(parties.into_iter().filter_map(|(target, season, episode)| {
+            let host_name = names.get(&target.host_id)?.clone();
+            Some(async move {
+                let title = catalog
+                    .details(target.kind, target.tmdb_id)
+                    .await
+                    .ok()
+                    .map(|d| d.summary);
+                kino_core::WatchParty {
+                    target,
+                    host_name,
+                    season,
+                    episode,
+                    title,
+                }
+            })
+        }))
+        .buffered(6)
+        .collect()
+        .await,
+    )
 }
 
 pub async fn user_public_library(

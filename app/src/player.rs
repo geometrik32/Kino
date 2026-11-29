@@ -621,7 +621,10 @@ pub fn Player(
     let id = start.tmdb_id;
     let joining_party = party.is_some();
     let client_id = use_hook(|| {
-        party.as_ref().map(|p| p.request.client_id.clone()).unwrap_or_else(platform::random_id)
+        party
+            .as_ref()
+            .map(|p| p.request.client_id.clone())
+            .unwrap_or_else(platform::random_id)
     });
     let device = use_hook(device_name);
 
@@ -773,7 +776,12 @@ pub fn Player(
     let switch_sync_sound = {
         let self_cid = client_id.clone();
         move |target_cid: String| {
-            if !ui.peek().sync_members.iter().any(|m| m.same_account && m.client_id == target_cid) {
+            if !ui
+                .peek()
+                .sync_members
+                .iter()
+                .any(|m| m.same_account && m.client_id == target_cid)
+            {
                 return;
             }
             last_sound_cmd_ms.set(platform::now_ms());
@@ -1230,8 +1238,9 @@ pub fn Player(
                                 .as_ref()
                                 .filter(|st| {
                                     should_align_start_to_sync(st, kind, season, episode)
-                                        || (joining_party && (kind == MediaKind::Movie
-                                            || (st.season, st.episode) == (season, episode)))
+                                        || (joining_party
+                                            && (kind == MediaKind::Movie
+                                                || (st.season, st.episode) == (season, episode)))
                                 })
                                 .map(|st| clock.peek().expected_position(st, platform::now_ms()))
                         })

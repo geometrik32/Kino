@@ -2186,7 +2186,8 @@ fn PartyPlayer(
                 let (joined, personal_state) = join2(
                     api::join_watch_party(&token, &request),
                     api::title_state(&token, kind, id),
-                ).await;
+                )
+                .await;
                 joined.map(|response| (response, personal_state.ok()))
             }
         }
@@ -2920,7 +2921,11 @@ impl EpisodeEdit {
     fn key(&self) -> (i32, Option<i32>, bool) {
         match self {
             Self::Rating(season, episode, _) => (*season, Some(*episode), true),
-            Self::Mark(mark) => (mark.season, mark.episodes.first().copied().filter(|_| mark.episodes.len() == 1), false),
+            Self::Mark(mark) => (
+                mark.season,
+                mark.episodes.first().copied().filter(|_| mark.episodes.len() == 1),
+                false,
+            ),
         }
     }
 
@@ -3237,7 +3242,9 @@ fn Title(
             spawn(async move {
                 let result = match &edit {
                     EpisodeEdit::Rating(season, episode, rating) => {
-                        api::set_episode_rating(&token, id, *season, *episode, *rating).await.map(Some)
+                        api::set_episode_rating(&token, id, *season, *episode, *rating)
+                            .await
+                            .map(Some)
                     }
                     EpisodeEdit::Mark(mark) => api::mark(&token, mark).await.map(|_| None),
                 };

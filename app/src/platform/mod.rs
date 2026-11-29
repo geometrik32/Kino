@@ -16,9 +16,9 @@ pub use native::*;
 
 #[cfg(target_os = "android")]
 pub(crate) mod android;
-pub mod video;
 #[cfg(all(target_os = "windows", feature = "desktop", not(feature = "mobile")))]
 pub(crate) mod player_window;
+pub mod video;
 
 /// Allows only `https://` or `tg://` external links without whitespace, control
 /// characters or shell/markup metacharacters.
@@ -215,7 +215,8 @@ pub fn player_mode(on: bool) {
             }
             #[cfg(target_os = "windows")]
             player_window::leave(&win);
-            let _ = dioxus::document::eval("window.__kinoDesktopFs = false; window.dispatchEvent(new Event('kino-fs'));");
+            let _ =
+                dioxus::document::eval("window.__kinoDesktopFs = false; window.dispatchEvent(new Event('kino-fs'));");
         }
     }
     #[cfg(not(target_os = "android"))]

@@ -581,7 +581,14 @@ async fn downloaded_movie_resumes_an_unfinished_rewatch(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
-    let (code, _) = call(&app, Method::PUT, "/api/title/movie/603/rating", token, Some(json!({"rating": 4}))).await;
+    let (code, _) = call(
+        &app,
+        Method::PUT,
+        "/api/title/movie/603/rating",
+        token,
+        Some(json!({"rating": 4})),
+    )
+    .await;
     assert_eq!(code, StatusCode::OK);
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
 
@@ -595,8 +602,10 @@ async fn downloaded_movie_resumes_an_unfinished_rewatch(pool: PgPool) {
         Method::PUT,
         "/api/progress",
         token,
-        Some(json!({"kind": "movie", "tmdb_id": 603, "position_sec": 269.0, "duration_sec": 8000.0,
-                    "playback_started_at_ms": first["playback_started_at_ms"]})),
+        Some(
+            json!({"kind": "movie", "tmdb_id": 603, "position_sec": 269.0, "duration_sec": 8000.0,
+                    "playback_started_at_ms": first["playback_started_at_ms"]}),
+        ),
     )
     .await;
     assert_eq!(code, StatusCode::OK);

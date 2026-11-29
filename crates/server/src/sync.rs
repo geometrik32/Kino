@@ -449,9 +449,18 @@ impl SyncHub {
         let mut out: HashMap<i64, (MediaKind, i64, i32, i32, bool)> = HashMap::new();
         for (key, room_arc) in rooms.iter() {
             if let Ok(room) = room_arc.try_lock() {
-                for member in room.members.iter().filter(|m| now - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS) {
-                    out.entry(member.user_id)
-                        .or_insert((key.kind, key.tmdb_id, room.season, room.episode, room.paused));
+                for member in room
+                    .members
+                    .iter()
+                    .filter(|m| now - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS)
+                {
+                    out.entry(member.user_id).or_insert((
+                        key.kind,
+                        key.tmdb_id,
+                        room.season,
+                        room.episode,
+                        room.paused,
+                    ));
                 }
             }
         }
