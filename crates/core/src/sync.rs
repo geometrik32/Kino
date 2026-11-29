@@ -2,7 +2,32 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{MediaKind, ReleaseChoiceUpdate};
+use crate::{MediaKind, ReleaseChoiceUpdate, TitleSummary};
+
+/// Identifies one live room, even when the same viewer starts the same title again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchPartyTarget {
+    pub host_id: i64,
+    pub kind: MediaKind,
+    pub tmdb_id: i64,
+    pub room_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatchParty {
+    pub target: WatchPartyTarget,
+    pub host_name: String,
+    pub season: i32,
+    pub episode: i32,
+    pub title: Option<TitleSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchPartyJoin {
+    pub target: WatchPartyTarget,
+    pub client_id: String,
+    pub device: String,
+}
 
 /// One connected device inside a synchronized playback room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +36,13 @@ pub struct SyncMemberInfo {
     pub device: String,
     pub ready: bool,
     pub buffering: bool,
+    /// Whether this device belongs to the account receiving the snapshot.
+    #[serde(default = "same_account_by_default")]
+    pub same_account: bool,
+}
+
+fn same_account_by_default() -> bool {
+    true
 }
 
 /// Body of `POST /api/sync/join`: register (or join) the live playback room for a title.

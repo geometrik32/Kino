@@ -15,7 +15,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Query, State,
     },
-    response::Response,
+    response::{IntoResponse, Response},
     Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -50,6 +50,8 @@ const WS_MAX_MESSAGE_BYTES: usize = 16 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncTicketClaims {
     pub uid: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub party_host: Option<i64>,
     pub kind: MediaKind,
     pub tmdb_id: i64,
     pub cid: String,
@@ -83,13 +85,25 @@ pub struct RoomKey {
     pub tmdb_id: i64,
 }
 
+impl From<&kino_core::WatchPartyTarget> for RoomKey {
+    fn from(target: &kino_core::WatchPartyTarget) -> Self {
+        Self {
+            user_id: target.host_id,
+            kind: target.kind,
+            tmdb_id: target.tmdb_id,
+        }
+    }
+}
+
 struct Member {
+    user_id: i64,
     client_id: String,
     device: String,
     conn_id: u64,
     connected: bool,
     joined_at_ms: i64,
     last_seen_ms: i64,
+    started: bool,
     ready: bool,
     buffering: bool,
     waiting_since_ms: Option<i64>,
@@ -98,6 +112,7 @@ struct Member {
 
 struct Room {
     key: RoomKey,
+    id: String,
     revision: u64,
     season: i32,
     episode: i32,
@@ -112,8 +127,10 @@ struct Room {
     rate: f32,
     audio_track: Option<String>,
     sound_client_id: Option<String>,
+    guest_sound: HashMap<i64, String>,
     last_device: String,
     last_saved_ms: i64,
+    guest_last_saved_ms: HashMap<i64, i64>,
     members: Vec<Member>,
 }
 
@@ -143,6 +160,15 @@ fn sanitize_rate(rate: f32) -> f32 {
         rate.clamp(0.25, 4.0)
     } else {
         1.0
+    }
+}
+
+fn device_label(device: &str) -> String {
+    let device = device.trim();
+    if device.is_empty() {
+        "Устройство".to_owned()
+    } else {
+        device.chars().take(64).collect()
     }
 }
 
@@ -179,12 +205,24 @@ impl Room {
     }
 
     fn ensure_sound_owner(&mut self) {
-        let valid = self
-            .sound_client_id
-            .as_deref()
-            .is_some_and(|cid| self.members.iter().any(|m| m.client_id == cid));
+        let valid = self.sound_client_id.as_deref().is_some_and(|cid| {
+            self.members
+                .iter()
+                .any(|m| m.user_id == self.key.user_id && m.client_id == cid)
+        });
         if !valid {
-            self.sound_client_id = self.members.first().map(|m| m.client_id.clone());
+            self.sound_client_id = self
+                .members
+                .iter()
+                .find(|m| m.user_id == self.key.user_id)
+                .map(|m| m.client_id.clone());
+        }
+        self.guest_sound
+            .retain(|uid, cid| self.members.iter().any(|m| m.user_id == *uid && m.client_id == *cid));
+        self.guest_last_saved_ms
+            .retain(|uid, _| self.members.iter().any(|m| m.user_id == *uid));
+        for m in self.members.iter().filter(|m| m.user_id != self.key.user_id) {
+            self.guest_sound.entry(m.user_id).or_insert_with(|| m.client_id.clone());
         }
     }
 
@@ -219,21 +257,37 @@ impl Room {
                     device: m.device.clone(),
                     ready: m.ready,
                     buffering: m.buffering,
+                    same_account: m.user_id == self.key.user_id,
                 })
                 .collect(),
         }
     }
 
+    fn state_for(&self, mut state: SyncState, user_id: i64) -> SyncState {
+        if user_id != self.key.user_id {
+            state.sound_client_id = self.guest_sound.get(&user_id).cloned();
+            for (info, member) in state.members.iter_mut().zip(&self.members) {
+                info.same_account = member.user_id == user_id;
+            }
+        }
+        state
+    }
+
     fn broadcast(&self, state: &SyncState) {
-        let msg = SyncServerMsg::State(Box::new(state.clone()));
         for m in &self.members {
             if let Some(tx) = &m.tx {
-                let _ = tx.try_send(msg.clone());
+                let _ = tx.try_send(SyncServerMsg::State(Box::new(self.state_for(state.clone(), m.user_id))));
             }
         }
     }
 
-    fn make_save_job(&mut self, now_ms: i64, pos_override: Option<f64>, finished: bool) -> Option<SaveJob> {
+    fn make_save_job(
+        &mut self,
+        user_id: i64,
+        now_ms: i64,
+        pos_override: Option<f64>,
+        finished: bool,
+    ) -> Option<SaveJob> {
         let duration = self.duration_sec.unwrap_or(0.0);
         let raw_pos = if finished && duration > 0.0 {
             duration
@@ -244,9 +298,24 @@ impl Room {
         if duration <= 0.0 && !finished && pos < 1.0 {
             return None;
         }
-        self.last_saved_ms = now_ms;
+        let device = if user_id == self.key.user_id {
+            self.last_saved_ms = now_ms;
+            self.last_device.clone()
+        } else {
+            self.guest_last_saved_ms.insert(user_id, now_ms);
+            self.members.iter().find(|m| m.user_id == user_id)?.device.clone()
+        };
+        let playback_started_at_ms = if self.key.kind == MediaKind::Movie {
+            self.members
+                .iter()
+                .filter(|m| m.user_id == user_id)
+                .map(|m| m.joined_at_ms)
+                .min()
+        } else {
+            None
+        };
         Some(SaveJob {
-            user_id: self.key.user_id,
+            user_id,
             update: ProgressUpdate {
                 kind: self.key.kind,
                 tmdb_id: self.key.tmdb_id,
@@ -263,9 +332,19 @@ impl Room {
                     file_index,
                     title: self.release.title.clone(),
                 }),
-                device: Some(self.last_device.clone()),
+                device: Some(device),
+                playback_started_at_ms,
             },
         })
+    }
+
+    fn save_due(&self, user_id: i64, now_ms: i64) -> bool {
+        let last_saved = if user_id == self.key.user_id {
+            self.last_saved_ms
+        } else {
+            self.guest_last_saved_ms.get(&user_id).copied().unwrap_or(0)
+        };
+        !self.paused && !self.waiting && !self.startup_pending() && now_ms - last_saved >= AUTO_SAVE_INTERVAL_MS
     }
 }
 
@@ -281,6 +360,88 @@ impl SyncHub {
         Self::default()
     }
 
+    pub fn watch_parties(&self, viewer_id: i64) -> Vec<(kino_core::WatchPartyTarget, i32, i32)> {
+        let now_ms = Self::now_ms();
+        let rooms = self.rooms.lock().expect("sync rooms lock");
+        let mut parties = Vec::new();
+        for (key, room) in rooms.iter().filter(|(key, _)| key.user_id != viewer_id) {
+            let room = room.lock().expect("sync room lock");
+            if room.members.iter().any(|m| {
+                m.user_id == key.user_id && m.connected && m.started && now_ms - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS
+            }) {
+                parties.push((
+                    kino_core::WatchPartyTarget {
+                        host_id: key.user_id,
+                        kind: key.kind,
+                        tmdb_id: key.tmdb_id,
+                        room_id: room.id.clone(),
+                    },
+                    room.season,
+                    room.episode,
+                ));
+            }
+        }
+        parties.sort_by(|a, b| (&a.0.host_id, &a.0.room_id).cmp(&(&b.0.host_id, &b.0.room_id)));
+        parties
+    }
+
+    fn join_party(&self, user_id: i64, req: &kino_core::WatchPartyJoin, now_ms: i64) -> Result<SyncState, AppError> {
+        let key = RoomKey::from(&req.target);
+        let closed = || {
+            AppError::new(
+                axum::http::StatusCode::NOT_FOUND,
+                "watch_party_closed",
+                "Этот совместный просмотр уже закончился",
+            )
+        };
+        let rooms = self.rooms.lock().expect("sync rooms lock");
+        let mut room = rooms.get(&key).ok_or_else(closed)?.lock().expect("sync room lock");
+        if room.id != req.target.room_id
+            || !room.members.iter().any(|m| {
+                m.connected
+                    && (m.started || m.user_id != key.user_id)
+                    && now_ms - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS
+            })
+        {
+            return Err(closed());
+        }
+        if let Some(member) = room.members.iter_mut().find(|m| m.client_id == req.client_id) {
+            if member.user_id != user_id {
+                return Err(AppError::bad_request("invalid party client"));
+            }
+            member.joined_at_ms = now_ms;
+            member.last_seen_ms = now_ms;
+        } else {
+            if room.members.len() >= MAX_MEMBERS_PER_ROOM {
+                return Err(AppError::new(
+                    axum::http::StatusCode::CONFLICT,
+                    "watch_party_full",
+                    "В совместном просмотре больше нет свободных мест",
+                ));
+            }
+            room.members.push(Member {
+                user_id,
+                client_id: req.client_id.clone(),
+                device: device_label(&req.device),
+                conn_id: 0,
+                connected: false,
+                joined_at_ms: now_ms,
+                last_seen_ms: now_ms,
+                started: false,
+                ready: false,
+                buffering: true,
+                waiting_since_ms: Some(now_ms),
+                tx: None,
+            });
+        }
+        room.ensure_sound_owner();
+        room.recompute_waiting(now_ms);
+        room.revision += 1;
+        let state = room.snapshot(now_ms, Some(req.client_id.clone()), SyncEventKind::Members);
+        room.broadcast(&state);
+        Ok(room.state_for(state, user_id))
+    }
+
     /// Snapshot of currently active players across all users (`user_id -> (kind, tmdb_id, season, episode, paused)`).
     pub fn active_watchers(&self) -> HashMap<i64, (MediaKind, i64, i32, i32, bool)> {
         let now = Self::now_ms();
@@ -288,12 +449,8 @@ impl SyncHub {
         let mut out: HashMap<i64, (MediaKind, i64, i32, i32, bool)> = HashMap::new();
         for (key, room_arc) in rooms.iter() {
             if let Ok(room) = room_arc.try_lock() {
-                let alive = room
-                    .members
-                    .iter()
-                    .any(|m| now - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS);
-                if alive {
-                    out.entry(key.user_id)
+                for member in room.members.iter().filter(|m| now - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS) {
+                    out.entry(member.user_id)
                         .or_insert((key.kind, key.tmdb_id, room.season, room.episode, room.paused));
                 }
             }
@@ -392,7 +549,7 @@ impl SyncHub {
             quality: quality.map(str::to_owned),
             voice: voice.map(str::to_owned),
         };
-        for (key, room_arc) in room_list {
+        for (_, room_arc) in room_list {
             let room = room_arc.lock().expect("sync room lock");
             let has_live = room
                 .members
@@ -401,8 +558,8 @@ impl SyncHub {
             if !has_live {
                 continue;
             }
-            if ready_users.contains(&key.user_id) || room.release.infohash.eq_ignore_ascii_case(infohash) {
-                for m in &room.members {
+            for m in &room.members {
+                if ready_users.contains(&m.user_id) || room.release.infohash.eq_ignore_ascii_case(infohash) {
                     if let Some(tx) = &m.tx {
                         let _ = tx.try_send(msg.clone());
                     }
@@ -415,34 +572,23 @@ impl SyncHub {
     /// any currently active sync room (preventing stale devices from overwriting
     /// the room's live timecode).
     pub fn should_accept_http_progress(&self, user_id: i64, u: &ProgressUpdate) -> bool {
-        let key = RoomKey {
-            user_id,
-            kind: u.kind,
-            tmdb_id: u.tmdb_id,
-        };
-        let room_arc = {
-            let rooms = self.rooms.lock().expect("sync rooms lock");
-            rooms.get(&key).cloned()
-        };
-        let Some(room_arc) = room_arc else {
-            return true;
-        };
-        let room = room_arc.lock().expect("sync room lock");
-        if room.members.is_empty() {
-            return true;
-        }
         let (season, episode) = match u.kind {
             MediaKind::Movie => (0, 0),
             MediaKind::Tv => (u.season, u.episode),
         };
-        if (room.season, room.episode) != (season, episode) {
-            return is_finished(u.position_sec, u.duration_sec);
-        }
         if is_finished(u.position_sec, u.duration_sec) {
             return true;
         }
-        let live_pos = room.current_pos(Self::now_ms());
-        (u.position_sec - live_pos).abs() <= 6.0
+        let rooms = self.rooms.lock().expect("sync rooms lock");
+        rooms
+            .iter()
+            .filter(|(key, _)| key.kind == u.kind && key.tmdb_id == u.tmdb_id)
+            .all(|(_, room)| {
+                let room = room.lock().expect("sync room lock");
+                !room.members.iter().any(|m| m.user_id == user_id)
+                    || ((room.season, room.episode) == (season, episode)
+                        && (u.position_sec - room.current_pos(Self::now_ms())).abs() <= 6.0)
+            })
     }
 
     pub fn join_in_memory(
@@ -469,11 +615,7 @@ impl SyncHub {
                 .map(|p| p.position_sec)
                 .unwrap_or(0.0)
         };
-        let device = if req.device.trim().is_empty() {
-            "Устройство".to_owned()
-        } else {
-            req.device.trim().chars().take(64).collect()
-        };
+        let device = device_label(&req.device);
 
         let initial_pos = req
             .reconnect_pos
@@ -500,6 +642,7 @@ impl SyncHub {
                 }
                 let room = Room {
                     key,
+                    id: format!("{:032x}", rand::random::<u128>()),
                     revision: 1,
                     season,
                     episode,
@@ -514,15 +657,19 @@ impl SyncHub {
                     rate: 1.0,
                     audio_track: saved_audio_track.clone(),
                     sound_client_id: Some(req.client_id.clone()),
+                    guest_sound: HashMap::new(),
                     last_device: device.clone(),
                     last_saved_ms: now_ms,
+                    guest_last_saved_ms: HashMap::new(),
                     members: vec![Member {
+                        user_id,
                         client_id: req.client_id.clone(),
                         device: device.clone(),
                         conn_id: 0,
                         connected: false,
                         joined_at_ms: now_ms,
                         last_seen_ms: now_ms,
+                        started: false,
                         ready: false,
                         buffering: true,
                         waiting_since_ms: Some(now_ms),
@@ -543,6 +690,7 @@ impl SyncHub {
 
         if room.members.is_empty() {
             room.revision += 1;
+            room.id = format!("{:032x}", rand::random::<u128>());
             room.season = season;
             room.episode = episode;
             room.release = req.release.clone();
@@ -559,12 +707,14 @@ impl SyncHub {
             room.last_device = device.clone();
             room.last_saved_ms = now_ms;
             room.members.push(Member {
+                user_id,
                 client_id: req.client_id.clone(),
                 device,
                 conn_id: 0,
                 connected: false,
                 joined_at_ms: now_ms,
                 last_seen_ms: now_ms,
+                started: false,
                 ready: false,
                 buffering: true,
                 waiting_since_ms: Some(now_ms),
@@ -629,12 +779,14 @@ impl SyncHub {
                 }
             }
             room.members.push(Member {
+                user_id,
                 client_id: req.client_id.clone(),
                 device,
                 conn_id: 0,
                 connected: false,
                 joined_at_ms: now_ms,
                 last_seen_ms: now_ms,
+                started: false,
                 ready: false,
                 buffering: true,
                 waiting_since_ms: Some(now_ms),
@@ -656,7 +808,7 @@ impl SyncHub {
         now_ms: i64,
     ) -> Option<(RoomKey, u64, SyncState)> {
         let key = RoomKey {
-            user_id: claims.uid,
+            user_id: claims.party_host.unwrap_or(claims.uid),
             kind: claims.kind,
             tmdb_id: claims.tmdb_id,
         };
@@ -666,12 +818,15 @@ impl SyncHub {
         }?;
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut room = room_arc.lock().expect("sync room lock");
-        let member = room.members.iter_mut().find(|m| m.client_id == claims.cid)?;
+        let member = room
+            .members
+            .iter_mut()
+            .find(|m| m.user_id == claims.uid && m.client_id == claims.cid)?;
         member.conn_id = conn_id;
         member.connected = true;
         member.last_seen_ms = now_ms;
         member.tx = Some(tx);
-        let state = room.snapshot(now_ms, None, SyncEventKind::Snapshot);
+        let state = room.state_for(room.snapshot(now_ms, None, SyncEventKind::Snapshot), claims.uid);
         Some((key, conn_id, state))
     }
 
@@ -695,7 +850,21 @@ impl SyncHub {
             .position(|m| m.client_id == client_id && m.conn_id == conn_id)?;
 
         room.members[member_idx].last_seen_ms = now_ms;
-        let device = room.members[member_idx].device.clone();
+        let user_id = room.members[member_idx].user_id;
+        if user_id == key.user_id
+            && matches!(
+                &msg,
+                SyncClientMsg::Play { .. }
+                    | SyncClientMsg::Pause { .. }
+                    | SyncClientMsg::Seek { .. }
+                    | SyncClientMsg::Rate { .. }
+                    | SyncClientMsg::Episode { .. }
+                    | SyncClientMsg::Release { .. }
+                    | SyncClientMsg::Audio { .. }
+            )
+        {
+            room.last_device = room.members[member_idx].device.clone();
+        }
 
         match msg {
             SyncClientMsg::Ping { client_ms } => {
@@ -720,6 +889,7 @@ impl SyncHub {
                 }
                 let was_waiting = room.waiting;
                 let changed = !room.members[member_idx].ready || room.members[member_idx].buffering;
+                room.members[member_idx].started = true;
                 room.members[member_idx].ready = true;
                 room.members[member_idx].buffering = false;
                 room.members[member_idx].waiting_since_ms = None;
@@ -765,7 +935,6 @@ impl SyncHub {
                 None
             }
             SyncClientMsg::Play { position_sec } => {
-                room.last_device = device;
                 room.anchor_pos = if room.paused || room.members.len() <= 1 {
                     sanitize_pos(position_sec, room.duration_sec)
                 } else {
@@ -783,7 +952,6 @@ impl SyncHub {
                 None
             }
             SyncClientMsg::Pause { position_sec } => {
-                room.last_device = device;
                 let pos = sanitize_pos(position_sec, room.duration_sec);
                 room.anchor_pos = pos;
                 room.anchor_at_ms = now_ms;
@@ -792,10 +960,9 @@ impl SyncHub {
                 room.revision += 1;
                 let state = room.snapshot(now_ms, Some(client_id.to_owned()), SyncEventKind::Pause);
                 room.broadcast(&state);
-                room.make_save_job(now_ms, Some(pos), false)
+                room.make_save_job(user_id, now_ms, Some(pos), false)
             }
             SyncClientMsg::Seek { position_sec } => {
-                room.last_device = device;
                 let pos = sanitize_pos(position_sec, room.duration_sec);
                 room.anchor_pos = pos;
                 room.anchor_at_ms = now_ms;
@@ -810,10 +977,9 @@ impl SyncHub {
                 room.revision += 1;
                 let state = room.snapshot(now_ms, Some(client_id.to_owned()), SyncEventKind::Seek);
                 room.broadcast(&state);
-                room.make_save_job(now_ms, Some(pos), false)
+                room.make_save_job(user_id, now_ms, Some(pos), false)
             }
             SyncClientMsg::Rate { rate, position_sec } => {
-                room.last_device = device;
                 room.anchor_pos = sanitize_pos(position_sec, room.duration_sec);
                 room.anchor_at_ms = now_ms;
                 room.rate = sanitize_rate(rate);
@@ -835,7 +1001,6 @@ impl SyncHub {
                 }
                 // Flush the previous episode if it was near the end? The client
                 // already sends `save(true)` on ended / close, and we start the new episode cleanly.
-                room.last_device = device;
                 room.season = season;
                 room.episode = episode;
                 if let Some(mut rel) = release {
@@ -872,7 +1037,6 @@ impl SyncHub {
                 release.title = release.title.map(|s| s.chars().take(300).collect());
                 release.quality = release.quality.map(|s| s.chars().take(64).collect());
                 release.voice = release.voice.map(|s| s.chars().take(128).collect());
-                room.last_device = device;
                 room.anchor_pos = room.current_pos(now_ms);
                 room.anchor_at_ms = now_ms;
                 room.release = release;
@@ -895,7 +1059,6 @@ impl SyncHub {
                 audio_track,
                 position_sec,
             } => {
-                room.last_device = device;
                 room.anchor_pos = sanitize_pos(position_sec, room.duration_sec);
                 room.anchor_at_ms = now_ms;
                 room.audio_track = audio_track.map(|s| s.chars().take(200).collect());
@@ -913,14 +1076,23 @@ impl SyncHub {
                 None
             }
             SyncClientMsg::Sound { client_id: target_id } => {
-                if !room.members.iter().any(|m| m.client_id == target_id) {
+                if !room
+                    .members
+                    .iter()
+                    .any(|m| m.user_id == user_id && m.client_id == target_id)
+                {
                     return None;
                 }
-                if room.sound_client_id.as_deref() == Some(target_id.as_str()) {
+                let sound = if user_id == key.user_id {
+                    room.sound_client_id.as_mut()
+                } else {
+                    room.guest_sound.get_mut(&user_id)
+                };
+                let sound = sound?;
+                if *sound == target_id {
                     return None;
                 }
-                room.last_device = device;
-                room.sound_client_id = Some(target_id);
+                *sound = target_id;
                 room.revision += 1;
                 let state = room.snapshot(now_ms, Some(client_id.to_owned()), SyncEventKind::Sound);
                 room.broadcast(&state);
@@ -942,12 +1114,9 @@ impl SyncHub {
                     room.anchor_at_ms = now_ms;
                     room.rate = sanitize_rate(rate);
                 }
-                if !room.paused
-                    && !room.waiting
-                    && !room.startup_pending()
-                    && now_ms - room.last_saved_ms >= AUTO_SAVE_INTERVAL_MS
+                if room.members[member_idx].started && room.members[member_idx].ready && room.save_due(user_id, now_ms)
                 {
-                    return room.make_save_job(now_ms, None, false);
+                    return room.make_save_job(user_id, now_ms, None, false);
                 }
                 None
             }
@@ -964,7 +1133,9 @@ impl SyncHub {
                 } else {
                     None
                 };
-                let job = room.make_save_job(now_ms, pos_override, finished);
+                let job = (room.members[member_idx].started || user_id == key.user_id)
+                    .then(|| room.make_save_job(user_id, now_ms, pos_override, finished))
+                    .flatten();
                 drop(room);
                 self.remove_member(key, client_id, Some(conn_id), now_ms);
                 job
@@ -973,30 +1144,37 @@ impl SyncHub {
     }
 
     pub fn leave_http(&self, user_id: i64, req: &SyncLeaveRequest, now_ms: i64) -> Option<SaveJob> {
-        let key = RoomKey {
-            user_id,
-            kind: req.kind,
-            tmdb_id: req.tmdb_id,
-        };
-        let room_arc = {
+        let (key, conn_id, job) = {
             let rooms = self.rooms.lock().expect("sync rooms lock");
-            rooms.get(&key).cloned()
+            rooms
+                .iter()
+                .filter(|(key, _)| key.kind == req.kind && key.tmdb_id == req.tmdb_id)
+                .find_map(|(key, room)| {
+                    let mut room = room.lock().expect("sync room lock");
+                    let member = room
+                        .members
+                        .iter()
+                        .find(|m| m.user_id == user_id && m.client_id == req.client_id)?;
+                    let conn_id = member.conn_id;
+                    let save = member.started || user_id == key.user_id;
+                    if let Some(d) = sanitize_duration(req.duration_sec) {
+                        room.duration_sec = Some(d);
+                    }
+                    let pos_override =
+                        if room.members.len() <= 1 && req.position_sec.is_finite() && req.position_sec >= 0.0 {
+                            Some(req.position_sec)
+                        } else {
+                            None
+                        };
+                    Some((
+                        *key,
+                        conn_id,
+                        save.then(|| room.make_save_job(user_id, now_ms, pos_override, req.finished))
+                            .flatten(),
+                    ))
+                })?
         };
-        let job = if let Some(room_arc) = room_arc {
-            let mut room = room_arc.lock().expect("sync room lock");
-            if let Some(d) = sanitize_duration(req.duration_sec) {
-                room.duration_sec = Some(d);
-            }
-            let pos_override = if room.members.len() <= 1 && req.position_sec.is_finite() && req.position_sec >= 0.0 {
-                Some(req.position_sec)
-            } else {
-                None
-            };
-            room.make_save_job(now_ms, pos_override, req.finished)
-        } else {
-            None
-        };
-        self.remove_member(key, &req.client_id, None, now_ms);
+        self.remove_member(key, &req.client_id, Some(conn_id), now_ms);
         job
     }
 
@@ -1020,8 +1198,15 @@ impl SyncHub {
             if expected_conn_id.is_some_and(|cid| room.members[idx].conn_id != cid) {
                 return None;
             }
-            if room.members.len() == 1 {
-                save_job = room.make_save_job(now_ms, None, false);
+            let user_id = room.members[idx].user_id;
+            if room.members[idx].started
+                && !room
+                    .members
+                    .iter()
+                    .enumerate()
+                    .any(|(i, m)| i != idx && m.user_id == user_id)
+            {
+                save_job = room.make_save_job(user_id, now_ms, None, false);
             }
             let was_waiting = room.waiting;
             room.members.remove(idx);
@@ -1067,22 +1252,26 @@ impl SyncHub {
         for (key, room_arc) in room_list {
             let mut room = room_arc.lock().expect("sync room lock");
             let before = room.members.len();
-            let any_ready_before = room.members.iter().any(|m| m.ready);
+            let started_before: std::collections::HashSet<_> =
+                room.members.iter().filter(|m| m.started).map(|m| m.user_id).collect();
             let pre_retain_pos = room.current_pos(now_ms);
             let was_waiting = room.waiting;
 
-            room.members.retain(|m| {
+            let still_live = |m: &Member| {
                 if !m.connected {
                     now_ms - m.joined_at_ms <= JOIN_HANDSHAKE_TIMEOUT_MS
                 } else {
                     now_ms - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS
                 }
-            });
+            };
+            for user_id in started_before {
+                if !room.members.iter().any(|m| m.user_id == user_id && still_live(m)) {
+                    saves.extend(room.make_save_job(user_id, now_ms, Some(pre_retain_pos), false));
+                }
+            }
+            room.members.retain(still_live);
 
             if room.members.is_empty() {
-                if before > 0 && any_ready_before {
-                    saves.extend(room.make_save_job(now_ms, Some(pre_retain_pos), false));
-                }
                 empty_keys.push((key, room_arc.clone()));
                 continue;
             }
@@ -1115,12 +1304,16 @@ impl SyncHub {
                 room.broadcast(&state);
             }
 
-            if !room.paused
-                && !room.waiting
-                && !room.startup_pending()
-                && now_ms - room.last_saved_ms >= AUTO_SAVE_INTERVAL_MS
-            {
-                saves.extend(room.make_save_job(now_ms, None, false));
+            let ready_users: std::collections::HashSet<_> = room
+                .members
+                .iter()
+                .filter(|m| m.started && m.ready)
+                .map(|m| m.user_id)
+                .collect();
+            for user_id in ready_users {
+                if room.save_due(user_id, now_ms) {
+                    saves.extend(room.make_save_job(user_id, now_ms, None, false));
+                }
             }
         }
 
@@ -1166,8 +1359,8 @@ pub async fn join(
     if req.tmdb_id <= 0 || req.season < 0 || req.episode < 0 || req.client_id.trim().is_empty() {
         return Err(AppError::bad_request("invalid sync join parameters"));
     }
-    if req.client_id.len() > 128 {
-        return Err(AppError::bad_request("client_id too long"));
+    if req.client_id.len() > 128 || req.client_id.starts_with("party-") {
+        return Err(AppError::bad_request("invalid client_id"));
     }
     if !infohash_ok(&req.release.infohash) {
         return Err(AppError::bad_request("invalid release infohash"));
@@ -1191,6 +1384,7 @@ pub async fn join(
         &state.config.session_secret,
         &SyncTicketClaims {
             uid: user.0,
+            party_host: None,
             kind: req.kind,
             tmdb_id: req.tmdb_id,
             cid: req.client_id,
@@ -1202,6 +1396,45 @@ pub async fn join(
         ticket,
         state: sync_state,
         joined_existing,
+    }))
+}
+
+pub async fn parties(State(state): State<AppState>, user: CurrentUser) -> Result<impl IntoResponse, AppError> {
+    let parties = crate::social::watch_parties(&state.pool, &state.sync, &*state.catalog, user.0).await?;
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(parties)))
+}
+
+pub async fn join_party(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Json(req): Json<kino_core::WatchPartyJoin>,
+) -> Result<Json<SyncJoinResponse>, AppError> {
+    if req.target.host_id <= 0
+        || req.target.host_id == user.0
+        || req.target.tmdb_id <= 0
+        || req.client_id.len() > 128
+        || !req.client_id.starts_with("party-")
+        || req.client_id.len() <= "party-".len()
+    {
+        return Err(AppError::bad_request("invalid party join parameters"));
+    }
+    let now = Utc::now();
+    let sync_state = state.sync.join_party(user.0, &req, now.timestamp_millis())?;
+    let ticket = issue_ticket(
+        &state.config.session_secret,
+        &SyncTicketClaims {
+            uid: user.0,
+            party_host: Some(req.target.host_id),
+            kind: req.target.kind,
+            tmdb_id: req.target.tmdb_id,
+            cid: req.client_id,
+            exp: (now + chrono::Duration::seconds(TICKET_TTL_SECS)).timestamp(),
+        },
+    );
+    Ok(Json(SyncJoinResponse {
+        ticket,
+        state: sync_state,
+        joined_existing: true,
     }))
 }
 
@@ -1360,6 +1593,110 @@ mod tests {
     }
 
     #[test]
+    fn watch_party_shares_playback_and_keeps_audio_and_progress_per_account() {
+        let hub = SyncHub::new();
+        let now = SyncHub::now_ms();
+        let request = join_req("host", "Host screen");
+        let claims = SyncTicketClaims {
+            uid: 1,
+            party_host: None,
+            kind: request.kind,
+            tmdb_id: request.tmdb_id,
+            cid: request.client_id.clone(),
+            exp: i64::MAX,
+        };
+        let (host_tx, mut host_rx) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        hub.join_in_memory(1, &request, &[], None, now);
+        let (key, host_conn, _) = hub.attach_ws(&claims, host_tx, now).unwrap();
+        assert!(hub.watch_parties(2).is_empty());
+        let ready = SyncClientMsg::Ready {
+            position_sec: 120.0,
+            duration_sec: Some(600.0),
+            file_index: Some(0),
+        };
+        hub.handle_ws_msg(key, "host", host_conn, ready.clone(), None, now);
+        assert!(hub.watch_parties(1).is_empty());
+        let (target, _, _) = hub.watch_parties(2).pop().unwrap();
+        let join = kino_core::WatchPartyJoin {
+            target,
+            client_id: "party-friend".into(),
+            device: "Friend screen".into(),
+        };
+        let state = hub.join_party(2, &join, now + 2_000).unwrap();
+        assert_eq!(state.position_sec, 122.0);
+        assert!(state.waiting);
+        assert_eq!(state.sound_client_id.as_deref(), Some("party-friend"));
+        assert!(state.members.iter().any(|m| m.client_id == "host" && !m.same_account));
+        assert!(hub.join_party(3, &join, now + 2_000).is_err());
+
+        let (friend_tx, _friend_rx) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let friend_claims = SyncTicketClaims {
+            uid: 2,
+            party_host: Some(1),
+            cid: join.client_id.clone(),
+            ..claims.clone()
+        };
+        let (_, friend_conn, _) = hub.attach_ws(&friend_claims, friend_tx, now + 2_000).unwrap();
+        hub.handle_ws_msg(key, &join.client_id, friend_conn, ready, None, now + 2_000);
+        let friend_save = hub
+            .handle_ws_msg(
+                key,
+                &join.client_id,
+                friend_conn,
+                SyncClientMsg::Pause { position_sec: 123.0 },
+                None,
+                now + 3_000,
+            )
+            .unwrap();
+        assert_eq!(friend_save.user_id, 2);
+        assert_eq!(friend_save.update.position_sec, 123.0);
+        let mut last = None;
+        while let Ok(msg) = host_rx.try_recv() {
+            last = Some(msg);
+        }
+        let Some(SyncServerMsg::State(host_state)) = last else {
+            panic!("missing host state")
+        };
+        assert_eq!(host_state.sound_client_id.as_deref(), Some("host"));
+        assert!(host_state.paused);
+        assert_eq!(host_state.position_sec, 123.0);
+
+        let leave = SyncLeaveRequest {
+            client_id: join.client_id.clone(),
+            kind: request.kind,
+            tmdb_id: request.tmdb_id,
+            position_sec: 123.0,
+            duration_sec: Some(600.0),
+            finished: false,
+        };
+        assert!(hub.leave_http(1, &leave, now + 3_000).is_none());
+        assert_eq!(hub.leave_http(2, &leave, now + 3_000).unwrap().user_id, 2);
+        assert_eq!(
+            hub.remove_member(key, "host", Some(host_conn), now + 3_000)
+                .unwrap()
+                .user_id,
+            1
+        );
+        assert!(hub.watch_parties(2).is_empty());
+        hub.join_in_memory(1, &request, &[], None, now + 3_000);
+        let (tx, _rx) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let (_, conn, _) = hub.attach_ws(&claims, tx, now + 3_000).unwrap();
+        hub.handle_ws_msg(
+            key,
+            "host",
+            conn,
+            SyncClientMsg::Ready {
+                position_sec: 0.0,
+                duration_sec: Some(600.0),
+                file_index: Some(0),
+            },
+            None,
+            now + 3_000,
+        );
+        assert!(hub.join_party(2, &join, now + 3_000).is_err());
+    }
+
+    #[test]
     fn sync_messages_round_trip() {
         let client_msgs = vec![
             SyncClientMsg::Ready {
@@ -1445,6 +1782,7 @@ mod tests {
                 device: "ПК".into(),
                 ready: true,
                 buffering: false,
+                same_account: true,
             }],
         }));
         let json = serde_json::to_string(&server_msg).expect("serialize server msg");
@@ -1458,6 +1796,7 @@ mod tests {
         let now = Utc::now();
         let claims = SyncTicketClaims {
             uid: 7,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 603,
             cid: "dev1".into(),
@@ -1496,6 +1835,7 @@ mod tests {
         let (tx_a, mut rx_a) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         let claims_a = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 603,
             cid: "a".into(),
@@ -1551,12 +1891,14 @@ mod tests {
                 duration_sec: 5000.0,
                 release: None,
                 device: None,
+                playback_started_at_ms: None,
             }
         ));
 
         let (tx_b, _rx_b) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         let claims_b = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 603,
             cid: "b".into(),
@@ -1632,6 +1974,7 @@ mod tests {
         let (tx_a, mut rx_a) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         let claims_a = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 603,
             cid: "a".into(),
@@ -1655,6 +1998,7 @@ mod tests {
         let (tx_b, _) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         let claims_b = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 603,
             cid: "b".into(),
@@ -1696,6 +2040,7 @@ mod tests {
         let (tx_a, _rx_a) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         let claims_a = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 603,
             cid: "a".into(),
@@ -1758,6 +2103,7 @@ mod tests {
         let (tx_a, mut rx_a) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         let claims_a = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 603,
             cid: "a".into(),
@@ -1773,6 +2119,7 @@ mod tests {
         let (tx_b, mut rx_b) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         let claims_b = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 603,
             cid: "b".into(),
@@ -1874,6 +2221,7 @@ mod tests {
         let (tx_a, mut rx_a) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         let claims_a = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 603,
             cid: "a".into(),
@@ -1942,6 +2290,7 @@ mod tests {
         let (tx_a, _rx_a) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         let claims_a = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Tv,
             tmdb_id: 1622,
             cid: "a".into(),
@@ -2032,6 +2381,7 @@ mod tests {
         hub.join_in_memory(1, &join_req("a", "ПК"), &saved, None, t);
         let claims = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 603,
             cid: "a".into(),
@@ -2079,6 +2429,7 @@ mod tests {
         // Offline pause before quick (<18s) sole-member reconnect must also preserve pause.
         let claims_b = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 604,
             cid: "b".into(),
@@ -2134,6 +2485,7 @@ mod tests {
 
         let claims = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 605,
             cid: "a".into(),
@@ -2190,6 +2542,7 @@ mod tests {
         let (tx_b, _rx_b) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         let claims_a = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 606,
             cid: "a".into(),
@@ -2197,6 +2550,7 @@ mod tests {
         };
         let claims_b = SyncTicketClaims {
             uid: 1,
+            party_host: None,
             kind: MediaKind::Movie,
             tmdb_id: 606,
             cid: "b".into(),

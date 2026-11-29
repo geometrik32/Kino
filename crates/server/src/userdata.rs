@@ -21,8 +21,8 @@ fn kind_of(row: &PgRow) -> Result<MediaKind, sqlx::Error> {
     MediaKind::parse(&k).ok_or_else(|| decode_err("media_kind", &k))
 }
 
-const STATE_COLUMNS: &str =
-    "media_kind, tmdb_id, status, rating, effective_rating, audio_track, subtitle_track, video_scale, updated_at";
+const STATE_COLUMNS: &str = "media_kind, tmdb_id, status, completed_movie_views, rating, effective_rating,
+    audio_track, subtitle_track, video_scale, updated_at";
 
 fn state_from_row(row: &PgRow) -> Result<TitleState, sqlx::Error> {
     let status: Option<String> = row.try_get("status")?;
@@ -36,6 +36,7 @@ fn state_from_row(row: &PgRow) -> Result<TitleState, sqlx::Error> {
             Some(s) => Some(TitleStatus::parse(&s).ok_or_else(|| decode_err("status", &s))?),
             None => None,
         },
+        completed_movie_views: row.try_get("completed_movie_views")?,
         rating,
         effective_rating: effective_rating.or_else(|| rating.map(|r| r as f32)),
         season_ratings: Vec::new(),
@@ -118,6 +119,7 @@ pub async fn get_state(pool: &PgPool, user_id: i64, kind: MediaKind, tmdb_id: i6
             kind,
             tmdb_id,
             status: None,
+            completed_movie_views: 0,
             rating: None,
             effective_rating: None,
             season_ratings: Vec::new(),
@@ -406,13 +408,19 @@ pub async fn rate_and_mark_with_meta(
         TitleStatus::Watched.as_str()
     };
     if rating.is_some() {
-        let sets = if target_status == "waiting_episode" {
+        let sets = if kind == MediaKind::Movie {
+            "rating = $4, effective_rating = $4::real,
+             status = CASE WHEN status = 'watching' AND completed_movie_views > 0 THEN status ELSE 'watched' END,
+             movie_closed_at_ms = CASE WHEN status = 'watching' AND completed_movie_views > 0
+                 THEN movie_closed_at_ms ELSE floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint END,
+             completed_movie_views = GREATEST(completed_movie_views, 1)"
+        } else if target_status == "waiting_episode" {
             "rating = $4, status = 'waiting_episode', effective_rating = $4::real"
         } else {
             "rating = $4, status = 'watched', effective_rating = $4::real"
         };
-        set_column_on(&mut tx, user_id, kind, tmdb_id, sets, rating).await?;
-        if !targets.is_empty() {
+        let state = set_column_on(&mut tx, user_id, kind, tmdb_id, sets, rating).await?;
+        if !targets.is_empty() && !(kind == MediaKind::Movie && state.status == Some(TitleStatus::Watching)) {
             mark_many_tx(&mut tx, user_id, kind, tmdb_id, targets, true).await?;
         }
     } else {
@@ -731,6 +739,19 @@ pub async fn mark(pool: &PgPool, user_id: i64, m: &MarkWatched) -> Result<(), sq
         MediaKind::Tv => m.episodes.iter().map(|e| (m.season, *e)).collect(),
     };
     let mut tx = pool.begin().await?;
+    if m.kind == MediaKind::Movie {
+        set_column_on(
+            &mut tx,
+            user_id,
+            m.kind,
+            m.tmdb_id,
+            "status = CASE WHEN $4 THEN 'watched' WHEN status IN ('watching', 'watched') THEN NULL ELSE status END,
+             completed_movie_views = GREATEST(completed_movie_views, $4::int),
+             movie_closed_at_ms = floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint",
+            m.watched,
+        )
+        .await?;
+    }
     mark_many_tx(&mut tx, user_id, m.kind, m.tmdb_id, &targets, m.watched).await?;
     tx.commit().await
 }
@@ -1076,6 +1097,60 @@ pub async fn preload_add(pool: &PgPool, user_id: i64, r: &PreloadRequest) -> Res
     Ok(item)
 }
 
+pub(crate) async fn remember_preload_submission(
+    pool: &PgPool,
+    user_id: i64,
+    r: &PreloadRequest,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO preload_submission (user_id, infohash, media_kind, tmdb_id, season, episode, title)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (user_id, infohash, season, episode) DO UPDATE
+         SET title = EXCLUDED.title, tmdb_id = EXCLUDED.tmdb_id, media_kind = EXCLUDED.media_kind",
+    )
+    .bind(user_id)
+    .bind(&r.infohash)
+    .bind(r.kind.as_str())
+    .bind(r.tmdb_id)
+    .bind(r.season)
+    .bind(r.episode)
+    .bind(&r.title)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn clear_preload_submission<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    user_id: i64,
+    r: &PreloadRequest,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM preload_submission WHERE user_id = $1 AND infohash = $2 AND season = $3 AND episode = $4")
+        .bind(user_id)
+        .bind(&r.infohash)
+        .bind(r.season)
+        .bind(r.episode)
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn queue_preload_cleanup(
+    conn: &mut sqlx::PgConnection,
+    infohash: &str,
+    ids: &[i64],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO preload_cleanup (infohash, preload_ids) VALUES ($1, $2)
+         ON CONFLICT (infohash) DO UPDATE SET preload_ids = preload_cleanup.preload_ids || EXCLUDED.preload_ids",
+    )
+    .bind(infohash)
+    .bind(ids)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// All non-deleted preloads for one user & title, newest request first.
 pub async fn title_preloads(
     pool: &PgPool,
@@ -1138,9 +1213,15 @@ pub async fn all_server_preloads(
                 COALESCE(NULLIF(u.first_name, ''), NULLIF(u.username, ''), 'Участник') AS requester_name
          FROM preload p
          JOIN users u ON u.id = p.user_id
-         WHERE p.state <> 'deleted'
+         WHERE p.state <> 'deleted' OR (
+             ($1 OR p.user_id = $2) AND EXISTS (
+                 SELECT 1 FROM preload_cleanup c WHERE c.infohash = p.infohash AND p.id = ANY(c.preload_ids)
+             )
+         )
          ORDER BY p.requested_at DESC",
     )
+    .bind(is_admin)
+    .bind(viewer_id)
     .fetch_all(pool)
     .await?;
     if rows.is_empty() {
@@ -1157,10 +1238,16 @@ pub async fn all_server_preloads(
     }
 
     let mut groups: Vec<Group> = Vec::new();
+    let mut removing = Vec::new();
     let mut idx_by_hash: HashMap<String, usize> = HashMap::new();
 
     for r in rows {
-        let item = preload_from_row(&r)?;
+        let mut item = preload_from_row(&r)?;
+        if item.state == PreloadState::Deleted {
+            item.can_delete = false;
+            removing.push(item);
+            continue;
+        }
         let row_uid: i64 = r.try_get("user_id")?;
         let requester_name: String = r.try_get("requester_name")?;
         let ep_rows = ep_map.remove(&item.id).unwrap_or_default();
@@ -1244,7 +1331,7 @@ pub async fn all_server_preloads(
         }
     }
 
-    let mut out = Vec::with_capacity(groups.len());
+    let mut out = removing;
     for mut g in groups {
         g.item.episodes = g.ep_map.into_values().collect();
         if !g.item.whole_torrent && !g.item.episodes.is_empty() {
@@ -1407,6 +1494,12 @@ pub async fn preload_delete_for_actor(
         .bind(&ids)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("DELETE FROM preload_submission WHERE infohash = $1 AND user_id IN (SELECT user_id FROM preload WHERE id = ANY($2))")
+            .bind(&infohash)
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        queue_preload_cleanup(&mut tx, &infohash, &ids).await?;
     }
     tx.commit().await?;
     Ok(DeletePreloadResult::Deleted(infohash))
@@ -1458,6 +1551,17 @@ pub async fn preload_delete_episode_for_actor(
     if target_ids.is_empty() {
         return Ok(DeletePreloadResult::NotFound);
     }
+    sqlx::query(
+        "DELETE FROM preload_submission WHERE infohash = $1
+         AND user_id IN (SELECT user_id FROM preload WHERE id = ANY($2))
+         AND (episode = 0 OR (season = $3 AND episode = $4))",
+    )
+    .bind(&infohash)
+    .bind(&target_ids)
+    .bind(season)
+    .bind(episode)
+    .execute(&mut *tx)
+    .await?;
     let updated = sqlx::query(
         "UPDATE preload_episode SET state = 'deleted', delete_after = NULL, owner_watched_at = NULL
          WHERE preload_id = ANY($1) AND season = $2 AND episode = $3 AND state <> 'deleted'",
@@ -1484,6 +1588,7 @@ pub async fn preload_delete_episode_for_actor(
         .bind(&target_ids)
         .execute(&mut *tx)
         .await?;
+        queue_preload_cleanup(&mut tx, &infohash, &target_ids).await?;
         tx.commit().await?;
         return Ok(DeletePreloadResult::Deleted(infohash));
     }
@@ -1493,9 +1598,10 @@ pub async fn preload_delete_episode_for_actor(
         .execute(&mut *tx)
         .await?;
 
-    for pid in target_ids {
+    for &pid in &target_ids {
         recompute_preload_from_episodes_tx(&mut tx, pid).await?;
     }
+    queue_preload_cleanup(&mut tx, &infohash, &target_ids).await?;
     tx.commit().await?;
     Ok(DeletePreloadResult::Deleted(infohash))
 }
@@ -1835,6 +1941,13 @@ pub async fn preload_episode_mark_deleted(
     .execute(&mut *tx)
     .await?;
     recompute_preload_from_episodes_tx(&mut tx, preload_id).await?;
+    let hash: Option<String> = sqlx::query_scalar("SELECT infohash FROM preload WHERE id = $1")
+        .bind(preload_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if let Some(hash) = hash {
+        queue_preload_cleanup(&mut tx, &hash, &[preload_id]).await?;
+    }
     tx.commit().await?;
     Ok(())
 }

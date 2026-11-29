@@ -459,6 +459,72 @@ async fn rating_marks_film_and_all_series_episodes_watched(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn rated_movie_can_be_rewatched_and_an_expired_rewatch_restarts_from_zero(pool: PgPool) {
+    let app = test_app(pool.clone());
+    let token = login_ok(&app, ADMIN_TG, None).await.token;
+    let state_path = "/api/title/movie/603/state";
+    let rating_path = "/api/title/movie/603/rating";
+    let (code, body) = call(&app, Method::PUT, rating_path, Some(&token), Some(json!({"rating": 4}))).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["completed_movie_views"], 1);
+
+    let first_rewatch = chrono::Utc::now().timestamp_millis() + 1;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let progress = |position, started_at| {
+        json!({"kind": "movie", "tmdb_id": 603, "position_sec": position, "duration_sec": 8000.0,
+               "playback_started_at_ms": started_at})
+    };
+    play(&app, &token, progress(120.0, first_rewatch)).await;
+    assert_eq!(status(&app, &token, "movie/603").await, Some(TitleStatus::Watching));
+    let (_, cont) = call(&app, Method::GET, "/api/continue", Some(&token), None).await;
+    assert_eq!(cont[0]["last"]["position_sec"], 120.0);
+
+    let (code, body) = call(&app, Method::PUT, rating_path, Some(&token), Some(json!({"rating": 5}))).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "watching");
+    assert_eq!(body["completed_movie_views"], 1);
+    tokio::join!(
+        play(&app, &token, progress(7900.0, first_rewatch)),
+        play(&app, &token, progress(8000.0, first_rewatch)),
+    );
+    play(&app, &token, progress(1.0, first_rewatch)).await;
+    let (_, body) = call(&app, Method::GET, state_path, Some(&token), None).await;
+    assert_eq!(body["status"], "watched");
+    assert_eq!(body["completed_movie_views"], 2);
+    assert_eq!(body["rating"], 5);
+
+    let second_rewatch = chrono::Utc::now().timestamp_millis() + 1;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    play(&app, &token, progress(720.0, second_rewatch)).await;
+    play(
+        &app,
+        &token,
+        json!({"kind": "movie", "tmdb_id": 550, "position_sec": 30.0, "duration_sec": 8000.0}),
+    )
+    .await;
+    sqlx::query("UPDATE watch_progress SET updated_at = now() - interval '121 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE title_state SET updated_at = now() - interval '121 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kino_server::db::auto_drop_stale_titles(&pool).await.unwrap(), 2);
+    assert_eq!(status(&app, &token, "movie/550").await, Some(TitleStatus::Dropped));
+
+    play(&app, &token, progress(750.0, second_rewatch)).await;
+    let (_, body) = call(&app, Method::GET, state_path, Some(&token), None).await;
+    assert_eq!(body["status"], "watched");
+    assert_eq!(body["completed_movie_views"], 2);
+    assert_eq!(body["rating"], 5);
+    let (_, saved) = call(&app, Method::GET, "/api/progress/movie/603", Some(&token), None).await;
+    assert_eq!(saved[0]["position_sec"], 0.0);
+    let (_, cont) = call(&app, Method::GET, "/api/continue", Some(&token), None).await;
+    assert_eq!(cont, json!([]));
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn hierarchical_ratings_80_percent_and_no_top_down_overwrite(pool: PgPool) {
     let app = test_app(pool);
     let admin = login_ok(&app, ADMIN_TG, None).await;
@@ -721,12 +787,13 @@ async fn preload_retention_follows_owner_then_extends_for_active_peers(pool: PgP
         "expected ~7 days, got {initial_delete}"
     );
 
-    // Peer starts rewatching (their watch_progress has sticky finished=true from rating),
-    // and owner only watched 18 seconds: neither may shorten the 7-day timer or mark watched.
+    // Neither a peer starting a rewatch nor the owner watching 18 seconds may shorten retention.
+    let peer_rewatch = chrono::Utc::now().timestamp_millis();
     play(
         &app,
         &peer.token,
-        json!({"kind": "movie", "tmdb_id": 603, "position_sec": 1200.0, "duration_sec": 8000.0}),
+        json!({"kind": "movie", "tmdb_id": 603, "position_sec": 1200.0, "duration_sec": 8000.0,
+               "playback_started_at_ms": peer_rewatch}),
     )
     .await;
     play(
@@ -773,7 +840,8 @@ async fn preload_retention_follows_owner_then_extends_for_active_peers(pool: PgP
     play(
         &app,
         &peer.token,
-        json!({"kind": "movie", "tmdb_id": 603, "position_sec": 2400.0, "duration_sec": 8000.0}),
+        json!({"kind": "movie", "tmdb_id": 603, "position_sec": 2400.0, "duration_sec": 8000.0,
+               "playback_started_at_ms": peer_rewatch}),
     )
     .await;
 
@@ -804,7 +872,8 @@ async fn preload_retention_follows_owner_then_extends_for_active_peers(pool: PgP
     play(
         &app,
         &owner.token,
-        json!({"kind": "movie", "tmdb_id": 603, "position_sec": 10.0, "duration_sec": 8000.0}),
+        json!({"kind": "movie", "tmdb_id": 603, "position_sec": 10.0, "duration_sec": 8000.0,
+               "playback_started_at_ms": chrono::Utc::now().timestamp_millis()}),
     )
     .await;
     let (_, list) = call(&app, Method::GET, "/api/preload", Some(&owner.token), None).await;

@@ -350,6 +350,12 @@ pub fn ReleasePicker(
         }
     };
     let shown_count = preloaded_top.len() + rest.len() + usize::from(pinned.is_some());
+    let without_hdr = (shown_count == 0 && filter.hdr == Some(true))
+        .then(|| ReleaseFilter {
+            hdr: None,
+            ..filter.clone()
+        })
+        .filter(|f| releases.iter().any(|r| f.matches(r)));
     let has_preloaded_q = |q: &str| releases.iter().any(|r| is_ready_rel(r) && r.quality == q);
     let f_all = filter.clone();
     let f_dp = filter.clone();
@@ -361,11 +367,43 @@ pub fn ReleasePicker(
                 on_close.call(());
             },
             div {
-                class: "sheet",
+                id: "kino-release-picker",
+                class: "sheet release-picker",
                 role: "dialog",
                 "aria-modal": "true",
                 "aria-label": "Выбор раздачи",
                 tabindex: -1,
+                onmounted: move |_| {
+                    let _ = document::eval(r#"
+                        const dialog = document.getElementById('kino-release-picker');
+                        if (!dialog) return;
+                        const opener = document.activeElement;
+                        const focusable = () => Array.from(dialog.querySelectorAll(
+                            'button, a[href], input, select, textarea, [tabindex]'
+                        )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length);
+                        const focus = el => el.focus({preventScroll: true});
+                        const keepFocus = event => {
+                            if (event.key !== 'Tab') return;
+                            const elements = focusable();
+                            const current = elements.indexOf(document.activeElement);
+                            if (!elements.length || current < 0 ||
+                                (event.shiftKey ? current === 0 : current === elements.length - 1)) {
+                                event.preventDefault();
+                                focus((event.shiftKey ? elements.at(-1) : elements[0]) || dialog);
+                            }
+                        };
+                        dialog.addEventListener('keydown', keepFocus);
+                        const observer = new MutationObserver(() => {
+                            if (dialog.isConnected) return;
+                            observer.disconnect();
+                            if (opener instanceof HTMLElement && opener.isConnected &&
+                                document.activeElement === document.body &&
+                                !document.querySelector('.player, .sheet-bg')) focus(opener);
+                        });
+                        observer.observe(document.body, {childList: true, subtree: true});
+                        focus(dialog.querySelector('.sheet-close') || dialog);
+                    "#);
+                },
                 onscroll: move |_| clear_active_tooltip(),
                 onclick: move |e| e.stop_propagation(),
                 onkeydown: move |e| {
@@ -378,21 +416,30 @@ pub fn ReleasePicker(
                 div { class: "sheet-handle-wrap", "aria-hidden": "true",
                     span { class: "sheet-handle" }
                 }
-                div { class: "sheet-head",
-                    div {
-                        h3 {
-                            if download_only {
-                                if let Some(ep) = filter.episode {
-                                    "Скачать {ep} серию на сервер"
+                div { class: "sheet-head release-picker-head",
+                    h3 {
+                        button {
+                            class: "sheet-to-top",
+                            r#type: "button",
+                            "aria-label": "К началу списка раздач",
+                            onclick: move |_| {
+                                tip.hide_all();
+                                let _ = document::eval("document.getElementById('kino-release-picker')?.scrollTo(0, 0);");
+                            },
+                            span {
+                                if download_only {
+                                    if let Some(ep) = filter.episode {
+                                        "Скачать {ep} серию на сервер"
+                                    } else {
+                                        "Скачать на сервер"
+                                    }
                                 } else {
-                                    "Скачать на сервер"
+                                    "Выбор раздачи"
                                 }
-                            } else {
-                                "Выбор раздачи"
+                                if mock { span { class: "mock", "примеры" } }
                             }
-                            if mock { span { class: "mock", "примеры" } }
+                            Icon { svg: icons::CHEV_D, class: "ic xs rot muted" }
                         }
-                        div { class: "hint", "{heading}" }
                     }
                     button {
                         class: "sheet-close",
@@ -405,6 +452,7 @@ pub fn ReleasePicker(
                         Icon { svg: icons::CLOSE, class: "ic sm" }
                     }
                 }
+                div { class: "hint release-picker-context", "{heading}" }
                 if let Some(n) = &note { div { class: "hint note", "{n}" } }
                 div { class: "picker-toolbar",
                     if qualities.len() > 1 {
@@ -610,7 +658,12 @@ pub fn ReleasePicker(
                         }
                     }
                     if shown_count == 0 {
-                        if let Some(lang) = filter.language.clone() {
+                        if let Some(f) = without_hdr {
+                            p { class: "muted rel-empty",
+                                "С выбранными фильтрами раздач с HDR нет. "
+                                button { class: "link", onclick: move |_| on_filter.call(f.clone()), "Снять требование HDR" }
+                            }
+                        } else if let Some(lang) = filter.language.clone() {
                             {
                                 let f_nolang = ReleaseFilter { language: None, ..filter.clone() };
                                 let f_noep = ReleaseFilter { episode: None, ..filter.clone() };
@@ -1049,6 +1102,12 @@ fn ReleaseRow(
                 }
             }
             div { class: "pre-slot",
+                // Let the focused button generate its own click without activating the release row.
+                onkeydown: move |e: Event<KeyboardData>| {
+                    if matches!(e.key(), Key::Enter) || matches!(e.key(), Key::Character(ref ch) if ch == " ") {
+                        e.stop_propagation();
+                    }
+                },
                 if is_ready {
                     span {
                         class: "pre-btn done",

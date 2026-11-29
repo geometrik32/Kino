@@ -225,8 +225,22 @@ pub async fn me(token: &str) -> Result<Me, Failure> {
     get("/api/me", token).await
 }
 
+pub async fn logout(token: &str) -> Result<(), Failure> {
+    send("POST", "/api/auth/logout", token, None::<&()>).await
+}
+
 pub async fn continue_watching(token: &str) -> Result<Vec<ContinueItem>, Failure> {
     get("/api/continue", token).await
+}
+
+pub async fn hide_continue_title(token: &str, kind: MediaKind, id: i64) -> Result<(), Failure> {
+    send(
+        "DELETE",
+        &format!("/api/continue/{}/{id}", kind.as_str()),
+        token,
+        None::<&()>,
+    )
+    .await
 }
 
 pub async fn home(token: &str) -> Result<HomeFeed, Failure> {
@@ -279,6 +293,20 @@ pub async fn release_choices(token: &str, kind: MediaKind, id: i64) -> Result<Ve
 pub async fn save_release_choice(token: &str, choice: &ReleaseChoiceUpdate) -> Result<ReleaseChoice, Failure> {
     let req = request(reqwest::Method::PUT, "/api/release-choice", Some(token)).json(choice);
     decode(req.send().await.map_err(Failure::network)?).await
+}
+
+pub async fn save_release_and_quality(
+    token: &str,
+    choice: &ReleaseChoiceUpdate,
+    is_mobile: bool,
+) -> Result<ReleaseChoice, Failure> {
+    send(
+        "PUT",
+        &format!("/api/release-choice?is_mobile={is_mobile}"),
+        token,
+        Some(choice),
+    )
+    .await
 }
 
 /// PUT/POST/DELETE with an optional JSON body; the response body is decoded.
@@ -446,16 +474,6 @@ pub async fn delete_preload_episode(token: &str, id: i64, season: i32, episode: 
     .await
 }
 
-#[derive(serde::Serialize)]
-pub struct SetDeviceQualityRequest {
-    pub kind: MediaKind,
-    pub tmdb_id: i64,
-    pub season: i32,
-    pub episode: i32,
-    pub is_mobile: bool,
-    pub quality_key: String,
-}
-
 pub async fn releases(token: &str, kind: MediaKind, id: i64, season: i32) -> Result<ReleaseList, Failure> {
     get(&format!("/api/releases/{}/{id}?season={season}", kind.as_str()), token).await
 }
@@ -468,10 +486,6 @@ pub async fn resolve_release(
 ) -> Result<ResolveReleaseResponse, Failure> {
     let path = format!("/api/releases/{}/{id}/resolve", kind.as_str());
     send_timeout("POST", &path, token, Some(req), Some(60)).await
-}
-
-pub async fn set_release_quality(token: &str, req: &SetDeviceQualityRequest) -> Result<(), Failure> {
-    send("PUT", "/api/release-quality", token, Some(req)).await
 }
 
 pub async fn play(token: &str, r: &PlayRequest) -> Result<PlayInfo, Failure> {
@@ -536,6 +550,14 @@ pub async fn set_scale(
 
 pub async fn sync_join(token: &str, req: &SyncJoinRequest) -> Result<SyncJoinResponse, Failure> {
     send_timeout("POST", "/api/sync/join", token, Some(req), Some(15)).await
+}
+
+pub async fn watch_parties(token: &str) -> Result<Vec<kino_core::WatchParty>, Failure> {
+    get("/api/sync/parties", token).await
+}
+
+pub async fn join_watch_party(token: &str, req: &kino_core::WatchPartyJoin) -> Result<SyncJoinResponse, Failure> {
+    send_timeout("POST", "/api/sync/parties/join", token, Some(req), Some(15)).await
 }
 
 pub async fn sync_leave(token: &str, req: &SyncLeaveRequest) -> Result<(), Failure> {

@@ -1785,7 +1785,7 @@ pub fn PlayerView(
                         } else if menu == PlayerMenu::Sync {
                             h4 { "Синхронизация · {s.sync_members.len()} устр." }
                             p { class: "muted small p-pop-note p-sync-note",
-                                "Воспроизведение, пауза, скорость и перемотка синхронизируются. Звук играет только на одном устройстве."
+                                "Воспроизведение, пауза, скорость и перемотка синхронизируются. Звук играет на одном устройстве у каждого участника."
                             }
                             div { class: "p-sync-list",
                                 for (m_idx, m) in s.sync_members.clone().into_iter().enumerate() {
@@ -1839,21 +1839,23 @@ pub fn PlayerView(
                                                     }
                                                     span { class: "{status_cls}", "{status_txt}" }
                                                 }
-                                                button {
-                                                    class: if has_sound { "p-sync-sound on" } else { "p-sync-sound" },
-                                                    "aria-label": "{sound_title}",
-                                                    "aria-pressed": if has_sound { "true" } else { "false" },
-                                                    onmounted: move |e| tip.mount(sync_slot, e.data()),
-                                                    onmouseenter: move |_| tip.show(sync_slot, sound_tip.clone()),
-                                                    onmouseleave: move |_| tip.hide(sync_slot),
-                                                    onmousedown: move |_| tip.hide(sync_slot),
-                                                    onclick: move |_| {
-                                                        if let Some(cb) = on_sync_sound {
-                                                            cb.call(target_cid.clone());
-                                                        }
-                                                    },
-                                                    Icon { svg: if has_sound { icons::VOL } else { icons::VOL_MUTE }, class: "ic xs" }
-                                                    span { "{sound_label}" }
+                                                if m.same_account {
+                                                    button {
+                                                        class: if has_sound { "p-sync-sound on" } else { "p-sync-sound" },
+                                                        "aria-label": "{sound_title}",
+                                                        "aria-pressed": if has_sound { "true" } else { "false" },
+                                                        onmounted: move |e| tip.mount(sync_slot, e.data()),
+                                                        onmouseenter: move |_| tip.show(sync_slot, sound_tip.clone()),
+                                                        onmouseleave: move |_| tip.hide(sync_slot),
+                                                        onmousedown: move |_| tip.hide(sync_slot),
+                                                        onclick: move |_| {
+                                                            if let Some(cb) = on_sync_sound {
+                                                                cb.call(target_cid.clone());
+                                                            }
+                                                        },
+                                                        Icon { svg: if has_sound { icons::VOL } else { icons::VOL_MUTE }, class: "ic xs" }
+                                                        span { "{sound_label}" }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1948,6 +1950,7 @@ mod tests {
             device: cid.into(),
             ready: true,
             buffering: false,
+            same_account: true,
         };
         let mut s = PlayerState {
             sync_client_id: "a".into(),

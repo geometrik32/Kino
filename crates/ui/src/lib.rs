@@ -452,7 +452,9 @@ pub fn Shell(
                 }
             }
         }
-        main { class: if tab.is_none() { "content no-tabbar" } else { "content" },
+        main {
+            class: if tab.is_none() { "content no-tabbar" } else { "content" },
+            onmounted: move |_| { let _ = document::eval(MOTION_SCRIPT); },
             if let Some(upd) = update_banner {
                 div { class: "update-banner",
                     div { class: "update-banner-l",
@@ -1212,6 +1214,7 @@ fn ShelfSkeleton() -> Element {
 pub fn HomeView(
     feed: Option<HomeFeed>,
     continue_items: Vec<ContinueItem>,
+    #[props(default)] hide_error: bool,
     #[props(default = "for_you".to_owned())] active_category: String,
     #[props(default)] loading_shelves: Vec<String>,
     #[props(default)] loading_row_pages: Vec<String>,
@@ -1241,10 +1244,13 @@ pub fn HomeView(
         if feed.as_ref().is_some_and(|f| f.demo) {
             p { class: "demo-note", "Демо-каталог: без ключа TMDB показываются встроенные примеры без постеров." }
         }
-        if !continue_items.is_empty() {
+        if !continue_items.is_empty() || hide_error {
             section { class: "section continue-section",
                 div { class: "sec-head",
                     h2 { "Продолжить просмотр" }
+                }
+                if hide_error {
+                    p { role: "status", "Не удалось убрать карточку. Попробуйте ещё раз." }
                 }
                 ScrollRow {
                     row_class: "row".to_owned(),
@@ -1626,13 +1632,25 @@ fn rewatch_targets(episode_ratings: &[EpisodeRating], mode: RewatchMode) -> Vec<
     eps
 }
 
+#[derive(Clone, PartialEq)]
+pub struct EpisodeEditNotice {
+    pub episode: Option<i32>,
+    pub message: &'static str,
+    pub retry: EventHandler<()>,
+}
+
 #[component]
 pub fn TitleView(
     details: TitleDetails,
     /// The season whose episodes are listed (series only).
     season: Option<Season>,
+    #[props(default)] selected_season: Option<i32>,
+    #[props(default)] season_failed: bool,
+    #[props(default)] on_retry_season: Option<EventHandler<()>>,
+    #[props(default)] edit_notices: Vec<EpisodeEditNotice>,
     progress: Vec<Progress>,
     status: Option<TitleStatus>,
+    #[props(default)] completed_movie_views: i32,
     /// The user's own 1–5 rating.
     my_rating: Option<i16>,
     /// Effective 1–5 rating (e.g. derived bottom-up average once ≥80% is rated).
@@ -1671,6 +1689,14 @@ pub fn TitleView(
     let mut rewatch_open = use_signal(|| false);
     let tip = use_tip();
     let s = &details.summary;
+    let movie_views_label = (s.kind == MediaKind::Movie && completed_movie_views > 0).then(|| {
+        if status == Some(TitleStatus::Watching) {
+            format!("{}-й просмотр", i64::from(completed_movie_views) + 1)
+        } else {
+            let unit = plural(completed_movie_views as usize, "раз", "раза", "раз");
+            format!("Просмотрено {completed_movie_views} {unit}")
+        }
+    });
     let (target, play_label) = play_target(&details, &progress);
     let current = progress
         .iter()
@@ -1819,6 +1845,9 @@ pub fn TitleView(
                                 Icon { svg: icons::DOWNLOAD, class: "ic xs" }
                                 "Скачан"
                             }
+                        }
+                        if let Some(label) = movie_views_label {
+                            span { class: "proj-pill", "{label}" }
                         }
                         for m in meta { span { "{m}" } }
                         if let Some(id) = details.imdb_id.as_deref().filter(|id| is_valid_imdb_id(id)) {
@@ -2061,7 +2090,7 @@ pub fn TitleView(
                 }
             }
         }
-        if let Some(season) = season {
+        if let Some(season) = season.filter(|_| !season_failed) {
             {
                 let all: Vec<i32> = season.episodes.iter().map(|e| e.number).collect();
                 let total_in_s = all.len();
@@ -2149,14 +2178,12 @@ pub fn TitleView(
                                 }
                             }
                         }
-                        div { class: "chips season-chips",
-                            for ss in details.seasons.iter().cloned() {
-                                button {
-                                    class: if ss.number == season.number { "chip active" } else { "chip" },
-                                    onclick: move |_| on_season.call(ss.number),
-                                    "{ss.name}"
-                                }
-                            }
+                        SeasonTabs { details: details.seasons.clone(), active: Some(season.number), on_season }
+                        for issue in edit_notices.iter().filter(|issue| issue.episode.is_none()).cloned() {
+                            EpisodeEditFeedback { issue }
+                        }
+                        if season.episodes.is_empty() {
+                            p { class: "muted", "У этого сезона пока нет серий." }
                         }
                         div { class: "ep-list",
                             for ep in season.episodes.iter().cloned() {
@@ -2195,11 +2222,57 @@ pub fn TitleView(
                                             on_download: on_download_episode,
                                             on_cancel_download: on_cancel_episode_download,
                                         }
+                                        for issue in edit_notices.iter().filter(|issue| issue.episode == Some(ep_num)).cloned() {
+                                            EpisodeEditFeedback { issue }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                }
+            }
+        } else if !details.seasons.is_empty() {
+            section { class: "section",
+                h2 { "Сезоны и серии" }
+                SeasonTabs { details: details.seasons.clone(), active: selected_season, on_season }
+                if season_failed {
+                    p { role: "status", "Не удалось загрузить серии выбранного сезона." }
+                    if let Some(retry) = on_retry_season {
+                        button { class: "btn glass sm", onclick: move |_| retry.call(()), "Повторить загрузку серий" }
+                    }
+                } else {
+                    p { class: "muted", role: "status", "Загружаем серии…" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn EpisodeEditFeedback(issue: EpisodeEditNotice) -> Element {
+    rsx! {
+        div { class: "panel muted-box",
+            p { role: "status", "{issue.message}" }
+            button { class: "btn glass sm", onclick: move |_| issue.retry.call(()), "Повторить" }
+        }
+    }
+}
+
+#[component]
+fn SeasonTabs(
+    details: Vec<kino_core::SeasonSummary>,
+    active: Option<i32>,
+    on_season: EventHandler<i32>,
+) -> Element {
+    rsx! {
+        div { class: "chips season-chips",
+            for ss in details {
+                button {
+                    class: if Some(ss.number) == active { "chip active" } else { "chip" },
+                    "aria-pressed": "{Some(ss.number) == active}",
+                    onclick: move |_| on_season.call(ss.number),
+                    "{ss.name}"
                 }
             }
         }

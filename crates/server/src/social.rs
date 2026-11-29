@@ -402,6 +402,38 @@ pub async fn list_users_public(
     Ok(profiles)
 }
 
+pub async fn watch_parties(
+    pool: &PgPool,
+    sync: &SyncHub,
+    catalog: &dyn Catalog,
+    viewer_id: i64,
+) -> Result<Vec<kino_core::WatchParty>, sqlx::Error> {
+    let parties = sync.watch_parties(viewer_id);
+    if parties.is_empty() {
+        return Ok(Vec::new());
+    }
+    let host_ids: Vec<_> = parties.iter().map(|(target, _, _)| target.host_id).collect();
+    let names: HashMap<_, _> = sqlx::query_as::<_, (i64, Option<String>, Option<String>)>(
+        "SELECT id, first_name, username FROM users WHERE id = ANY($1)",
+    )
+    .bind(&host_ids)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(id, first_name, username)| (id, display_name(first_name.as_deref(), username.as_deref())))
+    .collect();
+    Ok(stream::iter(parties.into_iter().filter_map(|(target, season, episode)| {
+        let host_name = names.get(&target.host_id)?.clone();
+        Some(async move {
+            let title = catalog.details(target.kind, target.tmdb_id).await.ok().map(|d| d.summary);
+            kino_core::WatchParty { target, host_name, season, episode, title }
+        })
+    }))
+    .buffered(6)
+    .collect()
+    .await)
+}
+
 pub async fn user_public_library(
     pool: &PgPool,
     secret: &[u8],

@@ -168,6 +168,8 @@ fn use_window_chrome() -> Option<WindowChrome> {
                     false
                 }
             };
+            #[cfg(target_os = "windows")]
+            let is_double = is_double && !platform::player_window::active();
             if is_double {
                 w_drag.toggle_maximized();
             } else {
@@ -178,6 +180,10 @@ fn use_window_chrome() -> Option<WindowChrome> {
             w_min.set_minimized(true);
         }),
         on_toggle_maximize: Callback::new(move |_| {
+            #[cfg(target_os = "windows")]
+            if platform::player_window::active() {
+                return;
+            }
             w_max.toggle_maximized();
         }),
         on_close: Callback::new(move |_| {
@@ -269,6 +275,8 @@ async fn establish() -> Session {
 fn App() -> Element {
     let window_chrome = use_window_chrome();
     let mut session = use_signal(|| Session::Checking);
+    let mut signing_out = use_signal(|| false);
+    let mut logout_error = use_signal(|| None::<String>);
     let mut theme = use_signal(|| {
         if telegram::is_telegram() {
             Theme::Auto
@@ -322,16 +330,36 @@ fn App() -> Element {
             },
             Session::LoggedIn { token, name, avatar_url } => rsx! {
                 Main {
-                    token,
+                    token: token.clone(),
                     name,
                     avatar_url,
                     theme: theme(),
                     window_chrome: window_chrome.clone(),
                     on_theme,
+                    signing_out: signing_out(),
+                    logout_error: logout_error(),
                     on_logout: move |_| {
-                        api::forget_token();
-                        clear_home_snapshot();
-                        session.set(Session::LoggedOut { error: None });
+                        if *signing_out.peek() {
+                            return;
+                        }
+                        signing_out.set(true);
+                        logout_error.set(None);
+                        let token = token.clone();
+                        spawn(async move {
+                            let result = api::logout(&token).await;
+                            signing_out.set(false);
+                            match result {
+                                Ok(()) => {}
+                                Err(e) if e.code == "unauthorized" => {}
+                                Err(e) => {
+                                    logout_error.set(Some(format!("Не удалось выйти. {}", e.message)));
+                                    return;
+                                }
+                            }
+                            api::forget_token();
+                            clear_home_snapshot();
+                            session.set(Session::LoggedOut { error: None });
+                        });
                     },
                 }
             },
@@ -568,6 +596,7 @@ fn Login(
 #[derive(Clone, PartialEq)]
 enum View {
     Tab(Tab),
+    WatchParty(kino_core::WatchParty),
     /// A title page; `autoplay` starts playback at once (optionally targeting a season and release).
     Title {
         kind: MediaKind,
@@ -641,7 +670,6 @@ struct MineCache {
 #[derive(Clone, Default)]
 struct ProfileCache {
     history: Option<Vec<HistoryEntry>>,
-    preloads: Option<Vec<PreloadItem>>,
     prefs: Option<UserPrefs>,
     search_sources: Option<Option<SearchSourcesSettings>>,
     prefs_open: bool,
@@ -908,6 +936,7 @@ fn view_url(view: &View, my_section: MySection, query: &str) -> String {
             MySection::Calendar => "/?tab=my&sec=calendar".to_owned(),
         },
         View::Tab(Tab::Profile) => "/?tab=profile".to_owned(),
+        View::WatchParty(_) => "/".to_owned(),
         View::Title { kind, id, .. } => format!("/?open={}_{id}", kind.as_str()),
         View::Person(id) => format!("/?person={id}"),
         View::Shelf { id, .. } => format!("/?shelf={}", urlencoding::encode(id)),
@@ -916,6 +945,7 @@ fn view_url(view: &View, my_section: MySection, query: &str) -> String {
 
 fn normalize_prev_view(v: View) -> View {
     match v {
+        View::WatchParty(_) => View::Tab(Tab::Home),
         View::Title { kind, id, .. } => View::Title {
             kind,
             id,
@@ -992,6 +1022,8 @@ fn Main(
     #[props(default)] window_chrome: Option<WindowChrome>,
     on_theme: EventHandler<Theme>,
     on_logout: EventHandler<()>,
+    signing_out: bool,
+    logout_error: Option<String>,
 ) -> Element {
     let initial_route = use_hook(telegram::initial_route);
     let initial_my_sec = match &initial_route {
@@ -1146,20 +1178,26 @@ fn Main(
              }",
         );
     });
-    // Lightweight active-download check for the topbar badge / mobile avatar dot (auto-polls while active).
+    // The topbar and profile share the same download list.
     let t_dl = token.clone();
     let mut active_preloads = use_resource(move || {
         let t = t_dl.clone();
-        async move { api::preloads(&t).await.ok() }
+        async move { api::preloads(&t).await }
     });
-    let has_active_dl = active_preloads
-        .read()
-        .as_ref()
-        .and_then(Option::as_ref)
-        .is_some_and(|list| {
-            list.iter()
-                .any(|p| matches!(p.state, PreloadState::Queued | PreloadState::Downloading))
-        });
+    let mut last_preloads = use_signal(|| None::<Vec<PreloadItem>>);
+    use_effect(move || {
+        if let Some(Ok(list)) = &*active_preloads.read() {
+            last_preloads.set(Some(list.clone()));
+        }
+    });
+    let has_active_dl = last_preloads.read().as_ref().is_some_and(|list| {
+        list.iter().any(|p| {
+            matches!(
+                p.state,
+                PreloadState::Queued | PreloadState::Downloading | PreloadState::Deleted
+            )
+        })
+    });
     let mut top_poll_gen = use_signal(|| 0u64);
     use_effect(use_reactive!(|has_active_dl| {
         let gen = *top_poll_gen.peek() + 1;
@@ -1180,10 +1218,9 @@ fn Main(
         let next = *top_poll_gen.peek() + 1;
         top_poll_gen.set(next);
     });
-    let dl_percent: Option<u8> = active_preloads
+    let dl_percent: Option<u8> = last_preloads
         .read()
         .as_ref()
-        .and_then(Option::as_ref)
         .and_then(|list| {
             list.iter()
                 .find(|p| p.state == PreloadState::Downloading)
@@ -1198,7 +1235,7 @@ fn Main(
         .unwrap_or_default();
     let tab = match view() {
         View::Tab(t) => Some(t),
-        View::Title { .. } | View::Person(_) | View::Shelf { .. } => {
+        View::Title { .. } | View::Person(_) | View::Shelf { .. } | View::WatchParty(_) => {
             let active = trail
                 .peek()
                 .iter()
@@ -1556,6 +1593,7 @@ fn Main(
                     View::Tab(Tab::Mine) => "tab-mine".to_owned(),
                     View::Tab(Tab::Profile) => "tab-profile".to_owned(),
                     View::Title { kind, id, .. } => format!("title-{}-{id}", kind.as_str()),
+                    View::WatchParty(party) => format!("watch-party-{}", party.target.room_id),
                     View::Person(id) => format!("person-{id}"),
                     View::Shelf { id, .. } => format!("shelf-{id}"),
                 };
@@ -1571,6 +1609,11 @@ fn Main(
                                     on_open: open,
                                     on_open_title: move |(k, id)| open_title(k, id, false),
                                     on_play: move |(k, id)| open_title(k, id, true),
+                                    on_join_party: move |party: kino_core::WatchParty| {
+                                        telegram::haptic(telegram::Haptic::Tap);
+                                        push_view(view, trail, home_category, cache, scroll_req,
+                                            live_scroll_y, View::WatchParty(party), None, true);
+                                    },
                                     on_open_shelf: open_shelf,
                                 }
                             },
@@ -1606,9 +1649,13 @@ fn Main(
                                     on_check_update: Some(on_check_update),
                                     on_install_update: Some(on_install_update),
                                     on_theme,
+                                    preloads: last_preloads(),
+                                    preloads_error: active_preloads.read().as_ref().and_then(|r| r.as_ref().err()).map(|e| e.message.clone()),
                                     on_preloads_changed: move |_| active_preloads.restart(),
                                     on_open: move |(k, id)| open_title(k, id, false),
                                     on_logout,
+                                    signing_out,
+                                    logout_error: logout_error.clone(),
                                 }
                             },
                             View::Title {
@@ -1639,6 +1686,19 @@ fn Main(
                                             step_back(view, trail, query, scroll_req, from_pop);
                                         },
                                     }
+                                }
+                            },
+                            View::WatchParty(party) => rsx! {
+                                PartyPlayer {
+                                    token: token.clone(),
+                                    party,
+                                    window_chrome: window_chrome.clone(),
+                                    on_close: move |from_pop: bool| step_back(view, trail, query, scroll_req, from_pop),
+                                    on_title: move |(kind, id): (MediaKind, i64)| {
+                                        let next = View::Title { kind, id, autoplay: false, season: None, release: None };
+                                        telegram::replace_history(&view_url(&next, *my_section.peek(), &query.peek()));
+                                        view.set(next);
+                                    },
                                 }
                             },
                             View::Person(id) => rsx! { Person { key: "person{id}", token: token.clone(), id, cache, on_open: open } },
@@ -1712,6 +1772,7 @@ fn Home(
     on_open: EventHandler<TitleSummary>,
     on_open_title: EventHandler<(MediaKind, i64)>,
     on_play: EventHandler<(MediaKind, i64)>,
+    on_join_party: EventHandler<kino_core::WatchParty>,
     on_open_shelf: EventHandler<(String, String, Option<String>)>,
 ) -> Element {
     let cached_home = use_hook(|| cache.peek().home.clone());
@@ -1731,6 +1792,23 @@ fn Home(
     });
 
     let mut cont_items_state = use_signal(|| initial_cont);
+    let mut watch_parties = use_signal(Vec::<kino_core::WatchParty>::new);
+    use_future({
+        let token = token.clone();
+        move || {
+            let token = token.clone();
+            async move {
+                loop {
+                    let parties = api::watch_parties(&token).await.unwrap_or_default();
+                    if *watch_parties.peek() != parties {
+                        watch_parties.set(parties);
+                    }
+                    platform::sleep(5_000).await;
+                }
+            }
+        }
+    });
+    let mut hide_error = use_signal(|| false);
     let mut feed_state = use_signal(|| cached_home.as_ref().and_then(|c| c.feed.clone()));
     let mut need_feed_fetch = use_signal(|| !has_cached_feed);
 
@@ -1740,7 +1818,7 @@ fn Home(
         async move { api::continue_watching(&t).await }
     });
     let token_feed = token.clone();
-    let mut feed_res = use_resource(move || {
+    let feed_res = use_resource(move || {
         let t = token_feed.clone();
         let should_fetch = need_feed_fetch();
         async move {
@@ -1969,7 +2047,6 @@ fn Home(
     };
     let feed_for_view = match (feed_state(), &feed_err) {
         (Some(f), _) => Some(f),
-        (None, Some(_)) if cont_items.is_empty() => return error_text(feed_err.as_deref().unwrap_or_default()),
         (None, Some(_)) => Some(HomeFeed {
             rows: Vec::new(),
             categories: Vec::new(),
@@ -1977,14 +2054,52 @@ fn Home(
         }),
         (None, None) => None,
     };
-    let t_drop = token.clone();
+    let t_hide = token.clone();
     let mut lb_cat = load_batch.clone();
     let mut lb_more = load_batch;
     rsx! {
         div { id: "home-active-marker", style: "display:none" }
+        if !watch_parties.read().is_empty() {
+            section { class: "section",
+                div { class: "sec-head", h2 { "Сейчас смотрят" } }
+                div { class: "watch-party-list",
+                    for party in watch_parties() {
+                        {
+                            let title = party.title.as_ref().map(|t| t.title.as_str())
+                                .unwrap_or(if party.target.kind == MediaKind::Tv { "Сериал" } else { "Фильм" });
+                            let poster = party.title.as_ref().and_then(|t| t.poster_path.as_deref())
+                                .map(|path| image_url(path, ImageSize::Poster));
+                            let join = party.clone();
+                            rsx! {
+                                button {
+                                    key: "{party.target.room_id}",
+                                    class: "watch-party-card",
+                                    onclick: move |_| on_join_party.call(join.clone()),
+                                    if let Some(src) = poster {
+                                        img { src, alt: "" }
+                                    }
+                                    span { class: "watch-party-meta",
+                                        span { class: "muted", "{party.host_name}" }
+                                        strong { "{title}" }
+                                        if party.target.kind == MediaKind::Tv {
+                                            span { class: "muted", "Сезон {party.season}, серия {party.episode}" }
+                                        }
+                                    }
+                                    span { class: "watch-party-join", "Присоединиться" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err) = feed_err.as_deref().filter(|_| cont_items.is_empty() && feed_state.read().is_none()) {
+            {error_text(err)}
+        }
         HomeView {
             feed: feed_for_view,
             continue_items: cont_items,
+            hide_error: hide_error(),
             active_category: active_category(),
             loading_shelves: loading_shelves(),
             loading_row_pages: loading_row_pages(),
@@ -1994,18 +2109,18 @@ fn Home(
             // Plays at once from where the user stopped, without the title page in between.
             on_play: move |c: kino_core::ContinueItem| on_play.call((c.last.kind, c.last.tmdb_id)),
             on_drop: move |c: kino_core::ContinueItem| {
-                let t = t_drop.clone();
-                cache.with_mut(|ca| {
-                    ca.patch_title(c.last.kind, c.last.tmdb_id, Some(TitleStatus::Dropped), None, None);
-                });
+                hide_error.set(false);
+                let t = t_hide.clone();
                 spawn(async move {
-                    if api::set_status(&t, c.last.kind, c.last.tmdb_id, Some(TitleStatus::Dropped))
-                        .await
-                        .is_ok()
-                    {
+                    if api::hide_continue_title(&t, c.last.kind, c.last.tmdb_id).await.is_ok() {
+                        let keep = |i: &kino_core::ContinueItem| i.last.kind != c.last.kind || i.last.tmdb_id != c.last.tmdb_id;
+                        cont_items_state.with_mut(|items| items.retain(keep));
+                        cache.with_mut(|c| {
+                            c.home.get_or_insert_with(HomeCache::default).continue_items.retain(keep);
+                        });
                         cont_res.restart();
-                        need_feed_fetch.set(true);
-                        feed_res.restart();
+                    } else {
+                        hide_error.set(true);
                     }
                 });
             },
@@ -2043,6 +2158,89 @@ fn Home(
         if let Some(err) = cont_err {
             {error_text(&err)}
         }
+    }
+}
+
+#[component]
+fn PartyPlayer(
+    token: String,
+    party: kino_core::WatchParty,
+    #[props(default)] window_chrome: Option<WindowChrome>,
+    on_close: EventHandler<bool>,
+    on_title: EventHandler<(MediaKind, i64)>,
+) -> Element {
+    let kind = party.target.kind;
+    let id = party.target.tmdb_id;
+    let request = use_hook(|| kino_core::WatchPartyJoin {
+        target: party.target.clone(),
+        client_id: format!("party-{}", platform::random_id()),
+        device: platform::device_name(),
+    });
+    let mut joined = use_resource({
+        let token = token.clone();
+        let request = request.clone();
+        move || {
+            let token = token.clone();
+            let request = request.clone();
+            async move {
+                let (joined, personal_state) = join2(
+                    api::join_watch_party(&token, &request),
+                    api::title_state(&token, kind, id),
+                ).await;
+                joined.map(|response| (response, personal_state.ok()))
+            }
+        }
+    });
+    let result = joined.read();
+    match &*result {
+        Some(Ok((response, personal_state))) => rsx! {
+            Player {
+                token: token.clone(),
+                window_chrome,
+                party: Some(player::PartyStart { request, response: response.clone() }),
+                start: PlayStart {
+                    kind,
+                    tmdb_id: id,
+                    title: party.title.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| "Совместный просмотр".into()),
+                    poster: party.title.as_ref().and_then(|t| t.backdrop_path.as_deref()).map(|p| image_url(p, ImageSize::Backdrop)),
+                    season: response.state.season,
+                    episode: response.state.episode,
+                    choices: Vec::new(),
+                    release: response.state.release.clone(),
+                    explicit_episode: false,
+                    explicit_release: false,
+                    video_scale: personal_state.as_ref().and_then(|state| state.video_scale),
+                    rewatch_mode: RewatchMode::All,
+                    my_rating: personal_state.as_ref().and_then(|state| state.rating),
+                    episode_ratings: personal_state.as_ref().map(|state| state.episode_ratings.clone()).unwrap_or_default(),
+                },
+                on_scale: move |scale| {
+                    let token = token.clone();
+                    spawn(async move {
+                        let _ = api::set_scale(&token, kind, id, Some(scale)).await;
+                    });
+                },
+                on_close,
+                on_title: move |_| on_title.call((kind, id)),
+                on_need_release: move |_| on_title.call((kind, id)),
+            }
+        },
+        Some(Err(err)) => rsx! {
+            section { class: "section",
+                p { role: "status",
+                    if matches!(err.code.as_str(), "watch_party_closed" | "watch_party_full") {
+                        "{err.message}"
+                    } else {
+                        "Не удалось подключиться к совместному просмотру."
+                    }
+                }
+                button { class: "chip", onclick: move |_| on_close.call(false), "На главную" }
+                if err.code != "watch_party_closed" {
+                    button { class: "chip", onclick: move |_| joined.restart(), "Повторить" }
+                }
+            }
+        },
+        None => rsx! { p { class: "muted", role: "status", "Подключаемся к просмотру…" } },
     }
 }
 
@@ -2162,14 +2360,15 @@ fn Search(
             .cloned()
     });
     let initial_kind = cached.as_ref().map(|c| c.kind).unwrap_or_default();
-    let mut shown_state = use_signal(|| cached.as_ref().and_then(|c| c.results.clone()));
-    let mut debounced = use_signal(|| initial_q);
+    let mut kind = use_signal(|| initial_kind);
+    let mut shown_state = use_signal(|| cached.and_then(|c| c.results.map(|r| (c.query, r))));
+    let mut debounced = use_signal(|| initial_q.trim().to_owned());
     let mut gen = use_signal(|| 0u64);
     use_effect(move || {
-        let q = query();
+        let q = query().trim().to_owned();
         let next = *gen.peek() + 1;
         gen.set(next);
-        if q.trim().is_empty() {
+        if q.is_empty() {
             debounced.set(q);
             shown_state.set(None);
             cache.with_mut(|c| c.search = None);
@@ -2182,61 +2381,63 @@ fn Search(
             }
         });
     });
-    let results = use_resource(move || {
+    let mut results = use_resource(move || {
         let t = token.clone();
         let q = debounced();
         async move {
-            if q.trim().is_empty() {
-                return Ok(None);
-            }
-            api::search(&t, &q).await.map(Some)
+            let found = if q.is_empty() {
+                None
+            } else {
+                Some(api::search(&t, &q).await)
+            };
+            (q, found)
         }
     });
     use_effect(move || {
-        if let Some(Ok(Some(res))) = &*results.read() {
-            shown_state.set(Some(res.clone()));
-            let q_trimmed = debounced.peek().trim().to_owned();
+        if let Some((q, Some(Ok(res)))) = &*results.read() {
+            if q != query.peek().trim() {
+                return;
+            }
+            shown_state.set(Some((q.clone(), res.clone())));
             cache.with_mut(|c| {
-                let kind = c
-                    .search
-                    .as_ref()
-                    .filter(|prev| prev.query == q_trimmed)
-                    .map(|prev| prev.kind)
-                    .unwrap_or(initial_kind);
                 c.search = Some(SearchCache {
-                    query: q_trimmed,
+                    query: q.clone(),
                     results: Some(res.clone()),
-                    kind,
+                    kind: *kind.peek(),
                 });
             });
         }
     });
-    let shown = shown_state();
-    let err = match &*results.read() {
-        Some(Err(e)) if shown.is_none() => Some(e.message.clone()),
-        _ => None,
-    };
+    let current_query = query().trim().to_owned();
+    let shown = shown_state().filter(|(q, _)| q == &current_query).map(|(_, r)| r);
+    let failed = *results.state().read() == UseResourceState::Ready
+        && matches!(&*results.read(), Some((q, Some(Err(_)))) if q == &current_query);
     rsx! {
-        SearchView {
-            results: shown,
-            on_open,
-            initial_kind,
-            on_kind_change: move |next_kind| {
-                let q_trimmed = query.peek().trim().to_owned();
-                cache.with_mut(|c| {
-                    if let Some(s) = c.search.as_mut() {
-                        s.kind = next_kind;
-                    } else if !q_trimmed.is_empty() {
-                        c.search = Some(SearchCache {
-                            query: q_trimmed,
-                            results: shown_state.peek().clone(),
-                            kind: next_kind,
-                        });
-                    }
-                });
-            },
+        if failed {
+            section { class: "section",
+                p { role: "status", "Не удалось загрузить результаты по запросу «{current_query}»." }
+                button { class: "btn glass sm", onclick: move |_| results.restart(), "Повторить" }
+            }
+        } else if shown.is_none() && !current_query.is_empty() {
+            section { class: "section",
+                p { class: "muted", role: "status", "Ищем «{current_query}»…" }
+            }
+        } else {
+            SearchView {
+                results: shown,
+                on_open,
+                initial_kind: kind(),
+                on_kind_change: move |next_kind| {
+                    kind.set(next_kind);
+                    let q = query.peek();
+                    cache.with_mut(|c| {
+                        if let Some(s) = c.search.as_mut().filter(|s| s.query == q.trim()) {
+                            s.kind = next_kind;
+                        }
+                    });
+                },
+            }
         }
-        if let Some(e) = err { {error_text(&e)} }
     }
 }
 
@@ -2259,19 +2460,19 @@ fn Mine(
     let mut peer_libs = use_signal(|| cached.peer_libraries.clone());
 
     let t_items = token.clone();
-    let items_res = use_resource(move || {
+    let mut items_res = use_resource(move || {
         let t = t_items.clone();
         async move { api::my(&t).await }
     });
     let t_users = token.clone();
-    let users_res = use_resource(move || {
+    let mut users_res = use_resource(move || {
         let t = t_users.clone();
-        async move { api::users(&t).await.unwrap_or_default() }
+        async move { api::users(&t).await }
     });
     let t_cal = token.clone();
-    let calendar_res = use_resource(move || {
+    let mut calendar_res = use_resource(move || {
         let t = t_cal.clone();
-        async move { api::calendar(&t).await.unwrap_or_default() }
+        async move { api::calendar(&t).await }
     });
     let t_peer = token.clone();
     let peer_res = use_resource(move || {
@@ -2292,13 +2493,13 @@ fn Mine(
         }
     });
     use_effect(move || {
-        if let Some(list) = &*users_res.read() {
+        if let Some(Ok(list)) = &*users_res.read() {
             users_state.set(list.clone());
             cache.with_mut(|c| c.mine.get_or_insert_with(MineCache::default).users = Some(list.clone()));
         }
     });
     use_effect(move || {
-        if let Some(list) = &*calendar_res.read() {
+        if let Some(Ok(list)) = &*calendar_res.read() {
             calendar_state.set(list.clone());
             cache.with_mut(|c| c.mine.get_or_insert_with(MineCache::default).calendar = Some(list.clone()));
         }
@@ -2318,16 +2519,13 @@ fn Mine(
         }
     });
 
-    let items_err = match &*items_res.read() {
-        Some(Err(e)) => Some(e.message.clone()),
-        _ => None,
-    };
-    let Some(items) = items_state() else {
-        return match items_err {
-            Some(msg) => error_text(&msg),
-            None => loading(),
-        };
-    };
+    let items = items_state();
+    let items_ready = *items_res.state().read() == UseResourceState::Ready;
+    let users_ready = *users_res.state().read() == UseResourceState::Ready;
+    let calendar_ready = *calendar_res.state().read() == UseResourceState::Ready;
+    let items_failed = items_ready && matches!(&*items_res.read(), Some(Err(_)));
+    let users_failed = users_ready && matches!(&*users_res.read(), Some(Err(_)));
+    let calendar_failed = calendar_ready && matches!(&*calendar_res.read(), Some(Err(_)));
     let users = users_state();
     let active_uid = selected_user_id().or_else(|| users.first().map(|u| u.id));
     let peer_library = active_uid.and_then(|uid| peer_libs().get(&uid).cloned());
@@ -2339,14 +2537,23 @@ fn Mine(
     let calendar = calendar_state();
     rsx! {
         MyView {
-            items,
+            items_loading: items.is_none() && !items_ready,
+            items_failed,
+            on_retry_items: move |_| items_res.restart(),
+            items: items.unwrap_or_default(),
             filters: filters(),
             section: section(),
+            users_loading: users.is_empty() && !users_ready,
+            users_failed,
+            on_retry_users: move |_| users_res.restart(),
             users,
             selected_user_id: active_uid,
             peer_library,
             peer_loading,
             peer_error,
+            calendar_loading: calendar.is_empty() && !calendar_ready,
+            calendar_failed,
+            on_retry_calendar: move |_| calendar_res.restart(),
             calendar,
             today_ymd: today_ymd(),
             on_section,
@@ -2470,80 +2677,92 @@ fn Profile(
     #[props(default)] on_check_update: Option<EventHandler<()>>,
     #[props(default)] on_install_update: Option<EventHandler<()>>,
     on_theme: EventHandler<Theme>,
+    preloads: Option<Vec<PreloadItem>>,
+    preloads_error: Option<String>,
     on_preloads_changed: EventHandler<()>,
     on_open: EventHandler<(MediaKind, i64)>,
     on_logout: EventHandler<()>,
+    signing_out: bool,
+    logout_error: Option<String>,
 ) -> Element {
     let cached = use_hook(|| cache.peek().profile.clone().unwrap_or_default());
     let mut history_state = use_signal(|| cached.history.clone());
-    let mut preloads_state = use_signal(|| cached.preloads.clone());
     let mut prefs_state = use_signal(|| cached.prefs.clone());
     let mut search_sources_state = use_signal(|| cached.search_sources.flatten());
-    let t1 = token.clone();
-    let mut data = use_resource(move || {
-        let t = t1.clone();
-        async move {
-            let (history, preloads, prefs, search_sources) = join4(
-                api::history(&t),
-                api::preloads(&t),
-                api::prefs(&t),
-                api::admin_search_sources(&t),
-            )
-            .await;
-            Ok::<_, api::Failure>((history?, preloads?, prefs?, search_sources.unwrap_or(None)))
+    let t_history = token.clone();
+    let mut history_res = use_resource(move || {
+        let t = t_history.clone();
+        async move { api::history(&t).await }
+    });
+    let t_prefs = token.clone();
+    let mut prefs_res = use_resource(move || {
+        let t = t_prefs.clone();
+        async move { api::prefs(&t).await }
+    });
+    let t_sources = token.clone();
+    let sources_res = use_resource(move || {
+        let t = t_sources.clone();
+        async move { api::admin_search_sources(&t).await }
+    });
+    use_effect(move || {
+        if let Some(Ok(h)) = &*history_res.read() {
+            history_state.set(Some(h.clone()));
+            cache.with_mut(|c| c.profile.get_or_insert_with(ProfileCache::default).history = Some(h.clone()));
         }
     });
     use_effect(move || {
-        if let Some(Ok((h, pl, pr, src))) = &*data.read() {
-            history_state.set(Some(h.clone()));
-            preloads_state.set(Some(pl.clone()));
-            prefs_state.set(Some(pr.clone()));
+        if let Some(Ok(p)) = &*prefs_res.read() {
+            prefs_state.set(Some(p.clone()));
+            cache.with_mut(|c| c.profile.get_or_insert_with(ProfileCache::default).prefs = Some(p.clone()));
+        }
+    });
+    use_effect(move || {
+        if let Some(Ok(src)) = &*sources_res.read() {
             search_sources_state.set(*src);
-            cache.with_mut(|c| {
-                let p = c.profile.get_or_insert_with(ProfileCache::default);
-                p.history = Some(h.clone());
-                p.preloads = Some(pl.clone());
-                p.prefs = Some(pr.clone());
-                p.search_sources = Some(*src);
+            cache.with_mut(|c| c.profile.get_or_insert_with(ProfileCache::default).search_sources = Some(*src));
+        }
+    });
+    let mut saving_prefs = use_signal(|| false);
+    let mut failed_prefs = use_signal(|| None::<UserPrefs>);
+    let save_prefs = Callback::new({
+        let token = token.clone();
+        move |p: UserPrefs| {
+            if *saving_prefs.peek() {
+                return;
+            }
+            let p = UserPrefs { voice: None, ..p };
+            saving_prefs.set(true);
+            failed_prefs.set(None);
+            let token = token.clone();
+            spawn(async move {
+                match api::save_prefs(&token, &p).await {
+                    Ok(saved) => {
+                        prefs_state.set(Some(saved.clone()));
+                        cache.with_mut(|c| c.profile.get_or_insert_with(ProfileCache::default).prefs = Some(saved));
+                    }
+                    Err(_) => failed_prefs.set(Some(p)),
+                }
+                saving_prefs.set(false);
             });
         }
     });
-    let mut prefs_now = use_signal(|| None::<UserPrefs>);
     let mut search_sources_now = use_signal(|| None::<SearchSourcesSettings>);
     let mut dl_error = use_signal(|| None::<String>);
-    let state = data.read().clone();
-    let active_preloads_list = preloads_state();
-    let has_active_dl = active_preloads_list.as_ref().is_some_and(|pl| {
-        pl.iter()
-            .any(|p| matches!(p.state, PreloadState::Queued | PreloadState::Downloading))
-    });
-    let mut poll_gen = use_signal(|| 0u64);
-    use_effect(use_reactive!(|has_active_dl| {
-        let gen = *poll_gen.peek() + 1;
-        poll_gen.set(gen);
-        if has_active_dl {
-            spawn(async move {
-                loop {
-                    platform::sleep(3_000).await;
-                    if *poll_gen.peek() != gen {
-                        break;
-                    }
-                    data.restart();
-                    on_preloads_changed.call(());
-                }
-            });
-        }
-    }));
-    use_drop(move || {
-        let next = *poll_gen.peek() + 1;
-        poll_gen.set(next);
-    });
-    let (Some(history), Some(preloads), Some(prefs)) = (history_state(), active_preloads_list, prefs_state()) else {
-        return match state {
-            Some(Err(e)) => error_text(&e.message),
-            _ => loading(),
-        };
-    };
+    let history = history_state();
+    let prefs = prefs_state();
+    let history_error = history_res
+        .read()
+        .as_ref()
+        .and_then(|r| r.as_ref().err())
+        .map(|e| e.message.clone());
+    let prefs_error = prefs_res
+        .read()
+        .as_ref()
+        .and_then(|r| r.as_ref().err())
+        .map(|e| e.message.clone());
+    let history_loading = history.is_none() && history_error.is_none();
+    let downloads_loading = preloads.is_none() && preloads_error.is_none();
+    let prefs_loading = prefs.is_none() && prefs_error.is_none();
     let (now, utc_offset_min) = platform::now();
     let t2 = token.clone();
     let t3 = token.clone();
@@ -2553,9 +2772,24 @@ fn Profile(
         ProfileView {
             name,
             avatar_url,
-            history,
-            preloads,
-            prefs: prefs_now().unwrap_or(prefs),
+            history: history.unwrap_or_default(),
+            preloads: preloads.unwrap_or_default(),
+            prefs: prefs.unwrap_or_default(),
+            history_loading,
+            downloads_loading,
+            prefs_loading,
+            history_error,
+            prefs_error,
+            on_retry_history: move |_| history_res.restart(),
+            on_retry_prefs: move |_| prefs_res.restart(),
+            saving_prefs: saving_prefs(),
+            prefs_save_failed: failed_prefs.read().is_some(),
+            on_retry_prefs_save: move |_| {
+                let failed = failed_prefs.peek().clone();
+                if let Some(p) = failed {
+                    save_prefs.call(p);
+                }
+            },
             theme,
             in_telegram: telegram::is_telegram(),
             app_version,
@@ -2565,28 +2799,13 @@ fn Profile(
             now,
             utc_offset_min,
             on_theme,
-            on_prefs: move |p: UserPrefs| {
-                // The studio is no longer chosen here, so an old one must not linger unseen.
-                let p = UserPrefs { voice: None, ..p };
-                prefs_now.set(Some(p.clone()));
-                prefs_state.set(Some(p.clone()));
-                cache.with_mut(|c| {
-                    c.profile.get_or_insert_with(ProfileCache::default).prefs = Some(p.clone());
-                });
-                let t = token.clone();
-                spawn(async move {
-                    let _ = api::save_prefs(&t, &p).await;
-                });
-            },
+            on_prefs: save_prefs,
             on_delete_preload: move |pid: i64| {
                 dl_error.set(None);
                 let t = t2.clone();
                 spawn(async move {
                     match api::delete_preload(&t, pid).await {
-                        Ok(()) => {
-                            data.restart();
-                            on_preloads_changed.call(());
-                        }
+                        Ok(()) => on_preloads_changed.call(()),
                         Err(e) => {
                             dl_error.set(Some(format!("Не удалось удалить загрузку: {}", e.message)));
                         }
@@ -2600,10 +2819,7 @@ fn Profile(
                     let t = t_ep.clone();
                     spawn(async move {
                         match api::delete_preload_episode(&t, pid, s_num, ep_num).await {
-                            Ok(()) => {
-                                data.restart();
-                                on_preloads_changed.call(());
-                            }
+                            Ok(()) => on_preloads_changed.call(()),
                             Err(e) => {
                                 dl_error.set(Some(format!("Не удалось удалить серию: {}", e.message)));
                             }
@@ -2611,10 +2827,9 @@ fn Profile(
                     });
                 }
             },
-            dl_error: dl_error(),
+            dl_error: dl_error().or(preloads_error),
             on_refresh: move |_| {
                 dl_error.set(None);
-                data.restart();
                 on_preloads_changed.call(());
             },
             initial_prefs_open: cached.prefs_open,
@@ -2674,6 +2889,8 @@ fn Profile(
             },
             on_open,
             on_logout,
+            signing_out,
+            logout_error,
         }
     }
 }
@@ -2691,6 +2908,32 @@ fn today_ymd() -> String {
     let tz = chrono::FixedOffset::east_opt(offset_min * 60)
         .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).expect("UTC"));
     now.with_timezone(&tz).format("%Y-%m-%d").to_string()
+}
+
+#[derive(Clone)]
+enum EpisodeEdit {
+    Rating(i32, i32, Option<i16>),
+    Mark(MarkWatched),
+}
+
+impl EpisodeEdit {
+    fn key(&self) -> (i32, Option<i32>, bool) {
+        match self {
+            Self::Rating(season, episode, _) => (*season, Some(*episode), true),
+            Self::Mark(mark) => (mark.season, mark.episodes.first().copied().filter(|_| mark.episodes.len() == 1), false),
+        }
+    }
+
+    fn failure_message(&self) -> &'static str {
+        match self {
+            Self::Rating(.., Some(_)) => "Не удалось сохранить оценку серии.",
+            Self::Rating(.., None) => "Не удалось снять оценку серии.",
+            Self::Mark(mark) if mark.episodes.len() > 1 && mark.watched => "Не удалось отметить сезон просмотренным.",
+            Self::Mark(mark) if mark.episodes.len() > 1 => "Не удалось снять отметки сезона.",
+            Self::Mark(mark) if mark.watched => "Не удалось отметить серию просмотренной.",
+            Self::Mark(_) => "Не удалось снять отметку «Просмотрено».",
+        }
+    }
 }
 
 fn scoped_choice(
@@ -2893,21 +3136,26 @@ fn Title(
         let t = t_extras.clone();
         async move { api::extras(&t, kind, id).await.ok() }
     });
-    let t2 = token.clone();
-    let season_res = use_resource(move || {
-        let t = t2.clone();
+    let requested_season = use_memo(move || {
         let picked = chosen_season();
         // Default: the season of the last watched episode, else the first one.
         let default = match data_state() {
             Some((d, p, _, _)) if kind == MediaKind::Tv => {
                 let last = p.iter().max_by_key(|p| p.updated_at).map(|p| p.season);
                 last.or_else(|| d.seasons.iter().map(|s| s.number).find(|n| *n > 0))
+                    .or_else(|| d.seasons.first().map(|s| s.number))
             }
             _ => None,
         };
+        picked.or(default)
+    });
+    let t2 = token.clone();
+    let mut season_res = use_resource(move || {
+        let t = t2.clone();
+        let picked = requested_season();
         async move {
-            match picked.or(default) {
-                Some(n) => api::season(&t, id, n).await.ok(),
+            match picked {
+                Some(n) => Some((n, api::season(&t, id, n).await)),
                 None => None,
             }
         }
@@ -2957,7 +3205,10 @@ fn Title(
         }
     });
     use_effect(move || {
-        if let Some(Some(s)) = &*season_res.read() {
+        if let Some(Some((n, Ok(s)))) = &*season_res.read() {
+            if *requested_season.peek() != Some(*n) {
+                return;
+            }
             season_state.set(Some(s.clone()));
             cache.with_mut(|c| {
                 if let Some(entry) = c.titles.get_mut(&(kind, id)) {
@@ -2971,10 +3222,45 @@ fn Title(
     let mut rating_now = use_signal(|| None::<Option<i16>>);
     let mut scale_now = use_signal(|| None::<VideoScale>);
     let mut rate_seq = use_signal(|| 0u32);
+    let mut failed_edits = use_signal(Vec::<EpisodeEdit>::new);
+    let mut pending_edits = use_signal(Vec::new);
+    let edit_episode = {
+        let token = token.clone();
+        Callback::new(move |edit: EpisodeEdit| {
+            let key = edit.key();
+            if pending_edits.peek().contains(&key) {
+                return;
+            }
+            pending_edits.with_mut(|edits| edits.push(key));
+            failed_edits.with_mut(|edits| edits.retain(|old| old.key() != key));
+            let token = token.clone();
+            spawn(async move {
+                let result = match &edit {
+                    EpisodeEdit::Rating(season, episode, rating) => {
+                        api::set_episode_rating(&token, id, *season, *episode, *rating).await.map(Some)
+                    }
+                    EpisodeEdit::Mark(mark) => api::mark(&token, mark).await.map(|_| None),
+                };
+                pending_edits.with_mut(|edits| edits.retain(|&k| k != key));
+                match result {
+                    Ok(updated) => {
+                        status_now.set(None);
+                        if let Some(updated) = updated {
+                            let rating = updated.effective_rating.or_else(|| updated.rating.map(f32::from));
+                            cache.with_mut(|c| c.patch_title(kind, id, updated.status, Some(rating), None));
+                        }
+                        data.restart();
+                    }
+                    Err(_) => failed_edits.with_mut(|edits| edits.push(edit)),
+                }
+            });
+        })
+    };
     let mut notice = use_signal(|| None::<String>);
     // Choices made in this visit, newest first; they override the loaded ones.
     let mut picked_now = use_signal(Vec::<ReleaseChoiceUpdate>::new);
     let mut picker = use_signal(|| None::<PlayTarget>);
+    let mut saving_release = use_signal(|| false);
     let mut picker_ep_scoped = use_signal(|| false);
     let mut picker_download_only = use_signal(|| false);
     let mut picker_note_override = use_signal(|| None::<String>);
@@ -3256,21 +3542,21 @@ fn Title(
             p.desktop_quality.as_deref()
         }
     });
-    let ask_each_time = dev_pref_q == Some("ask");
     let display_choice_for = {
         let manual_choices = manual_choices.clone();
         let peer_choices = peer_choices.clone();
         let dev_pref_q = dev_pref_q.map(str::to_owned);
         move |s: i32, e: i32| -> Option<ReleaseChoiceUpdate> {
-            if ask_each_time {
-                return scoped_choice(&picked_now(), kind, s, e, None);
-            }
             let want_fn = |list: &[ReleaseChoiceUpdate]| -> Option<ReleaseChoiceUpdate> {
                 if is_mobile && matches!(dev_pref_q.as_deref(), None | Some("auto")) {
                     scoped_choice(list, kind, s, e, Some("720p"))
                         .or_else(|| scoped_choice(list, kind, s, e, Some("SD")))
                 } else {
-                    let want = dev_pref_q.as_deref().map(normalize_quality_key).unwrap_or("1080p");
+                    let want = dev_pref_q
+                        .as_deref()
+                        .filter(|q| *q != "auto")
+                        .map(normalize_quality_key)
+                        .unwrap_or("1080p");
                     scoped_choice(list, kind, s, e, Some(want))
                 }
             };
@@ -3309,7 +3595,21 @@ fn Title(
     } else {
         display_choice_for(target.season, target.episode).map(|c| choice_label(&c))
     };
-    let cur_season_data = season_state();
+    let selected_season = requested_season();
+    let cur_season_data = season_state().filter(|s| Some(s.number) == selected_season);
+    let season_failed = *season_res.state().read() == UseResourceState::Ready
+        && matches!(&*season_res.read(), Some(Some((n, Err(_)))) if Some(*n) == selected_season);
+    let edit_notices = failed_edits()
+        .into_iter()
+        .filter_map(|edit| {
+            let (season, episode, _) = edit.key();
+            (Some(season) == selected_season).then(|| kino_ui::EpisodeEditNotice {
+                episode,
+                message: edit.failure_message(),
+                retry: Callback::new(move |_| edit_episode.call(edit.clone())),
+            })
+        })
+        .collect::<Vec<_>>();
     let season_release_label = cur_season_data.as_ref().and_then(|sd| {
         manual_choices
             .iter()
@@ -3718,8 +4018,13 @@ fn Title(
         TitleView {
             details: details.clone(),
             season: cur_season_data,
+            selected_season,
+            season_failed,
+            on_retry_season: move |_| season_res.restart(),
+            edit_notices,
             progress: progress.clone(),
             status,
+            completed_movie_views: st.completed_movie_views,
             my_rating,
             effective_rating: st.effective_rating,
             season_ratings: st.season_ratings.clone(),
@@ -3904,36 +4209,13 @@ fn Title(
                     });
                 }
             })),
-            on_rate_episode: Some(Callback::new({
-                let token = token.clone();
-                move |(s_num, ep_num, r): (i32, i32, Option<i16>)| {
-                    telegram::haptic(telegram::Haptic::Select);
-                    let t = token.clone();
-                    spawn(async move {
-                        if let Ok(updated) = api::set_episode_rating(&t, id, s_num, ep_num, r).await {
-                            status_now.set(None);
-                            let user_r = updated.effective_rating.or_else(|| updated.rating.map(f32::from));
-                            cache.with_mut(|c| {
-                                c.patch_title(kind, id, updated.status, Some(user_r), None);
-                            });
-                            data.restart();
-                        }
-                    });
-                }
-            })),
-            on_mark: {
-                let token = token.clone();
-                move |(season, episodes, watched): (i32, Vec<i32>, bool)| {
-                    telegram::haptic(telegram::Haptic::Select);
-                    let t = token.clone();
-                    let m = MarkWatched { kind, tmdb_id: id, season, episodes, watched };
-                    spawn(async move {
-                        if api::mark(&t, &m).await.is_ok() {
-                            status_now.set(None);
-                            data.restart();
-                        }
-                    });
-                }
+            on_rate_episode: move |(season, episode, rating)| {
+                telegram::haptic(telegram::Haptic::Select);
+                edit_episode.call(EpisodeEdit::Rating(season, episode, rating));
+            },
+            on_mark: move |(season, episodes, watched)| {
+                telegram::haptic(telegram::Haptic::Select);
+                edit_episode.call(EpisodeEdit::Mark(MarkWatched { kind, tmdb_id: id, season, episodes, watched }));
             },
             on_season: move |n| {
                 chosen_season.set(Some(n));
@@ -4096,38 +4378,44 @@ fn Title(
                             0
                         };
                         let choice = r.to_scoped_choice(&summary, season_key(&target), ep_scope);
-                        picked_now.with_mut(|v| {
-                            v.retain(|c| !(c.season == choice.season && c.episode == choice.episode && c.quality_key == choice.quality_key));
-                            v.insert(0, choice.clone());
-                        });
-                        picker.set(None);
-                        picker_preloaded.set(None);
-                        picker_ep_scoped.set(false);
-                        picker_download_only.set(false);
-                        picker_note_override.set(None);
+                        if *saving_release.peek() {
+                            return;
+                        }
+                        saving_release.set(true);
                         let mut play_target = target.clone();
                         if kind == MediaKind::Tv && play_target.episode <= 0 {
                             play_target.episode = 1;
                         }
                         let explicit_ep =
                             play_target.season != default_target.season || play_target.episode != default_target.episode;
-                        let qk = choice
-                            .quality_key
-                            .clone()
-                            .unwrap_or_else(|| normalize_quality_key(&r.quality).to_owned());
-                        playing.set(Some((play_target, choice.clone(), explicit_ep, true, RewatchMode::All)));
                         let t = t3.clone();
-                        let req_q = api::SetDeviceQualityRequest {
-                            kind,
-                            tmdb_id: id,
-                            season: choice.season,
-                            episode: choice.episode,
-                            is_mobile: telegram::is_mobile(),
-                            quality_key: qk,
-                        };
+                        let is_mobile = telegram::is_mobile();
+                        let picker_target = target.clone();
                         spawn(async move {
-                            let _ = api::save_release_choice(&t, &choice).await;
-                            let _ = api::set_release_quality(&t, &req_q).await;
+                            let result = api::save_release_and_quality(&t, &choice, is_mobile).await;
+                            saving_release.set(false);
+                            let choice = match result {
+                                Ok(saved) => saved.release,
+                                Err(e) => {
+                                    notice.set(Some(format!("Не удалось запомнить раздачу. {}", e.message)));
+                                    return;
+                                }
+                            };
+                            picked_now.with_mut(|v| {
+                                v.retain(|c| !(c.season == choice.season && c.episode == choice.episode && c.quality_key == choice.quality_key));
+                                v.insert(0, choice.clone());
+                            });
+                            let still_open = picker.peek().as_ref().is_some_and(|current| {
+                                current.season == picker_target.season && current.episode == picker_target.episode
+                            });
+                            if still_open {
+                                picker.set(None);
+                                picker_preloaded.set(None);
+                                picker_ep_scoped.set(false);
+                                picker_download_only.set(false);
+                                picker_note_override.set(None);
+                                playing.set(Some((play_target, choice, explicit_ep, true, RewatchMode::All)));
+                            }
                         });
                     }
                 },
@@ -4388,6 +4676,9 @@ fn Title(
                             if !telegram::is_telegram() && api::reload_for_web_update(false) {
                                 return;
                             }
+                            if kind == MediaKind::Movie {
+                                status_now.set(None);
+                            }
                             data.restart();
                             refresh();
                         }
@@ -4404,6 +4695,9 @@ fn Title(
                         }
                         if !telegram::is_telegram() && api::reload_for_web_update(false) {
                             return;
+                        }
+                        if kind == MediaKind::Movie {
+                            status_now.set(None);
                         }
                         data.restart();
                         refresh();

@@ -158,7 +158,7 @@ impl Regexes {
             rus: re(r"(?i)\b(rus|russian|рус|русск(?:ий|ая|ое))\b"),
             orig: re(r"(?i)\b(orig|original|оригинал)\b"),
             sub_lang: re(
-                r"(?i)\b(?:sub|subs|subtitles?|субтитры?|ст)[\s.:]*(?:\([^)]*\)|\[[^\]]*\]|(?:rus|russian|рус|eng)\b)|\b(?:rus|russian|рус)[\s.:]+(?:sub|subs|subtitles?|суб)\b",
+                r"(?i)\b(?:sub|subs|subtitles?|субтитры?|ст)[\s.:]*(?:\([^)]*\)|\[[^\]]*\]|(?:rus|russian|рус|русск(?:ий|ая|ое|ие)|eng)\b)|\b(?:rus|russian|рус|русск(?:ий|ая|ое|ие))[\s.:(]+(?:sub|subs|subtitles?|суб|субтитры?)\b",
             ),
             sub: re(r"(?i)\b(sub|subs|субтитры|ст)\b"),
             ukr_only: re(r"(?i)\b(ukr|укр)\b"),

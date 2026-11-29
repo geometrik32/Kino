@@ -1325,12 +1325,21 @@ mod imp {
         use_hook(|| {
             spawn(async move {
                 loop {
-                    let ms = if is_native_active() { 150 } else { 400 };
-                    super::super::sleep(ms).await;
-                    let pending: Vec<&'static str> = {
-                        let mut m = DESKTOP_MPV.lock().expect("desktop mpv");
-                        m.events.drain(..).collect()
+                    let ms = if cfg!(all(target_os = "windows", not(feature = "mobile"))) || is_native_active() {
+                        150
+                    } else {
+                        400
                     };
+                    super::super::sleep(ms).await;
+                    let mut m = DESKTOP_MPV.lock().expect("desktop mpv");
+                    let pending: Vec<_> = m.events.drain(..).collect();
+                    #[cfg(all(target_os = "windows", not(feature = "mobile")))]
+                    let aspect = m.session.as_ref().and_then(kino_mpv::Session::video_aspect);
+                    drop(m);
+                    #[cfg(all(target_os = "windows", not(feature = "mobile")))]
+                    if let Some(aspect) = aspect.filter(|_| is_native_active()) {
+                        super::super::player_window::set_aspect(aspect);
+                    }
                     for ev in pending {
                         on_video.call(ev);
                     }

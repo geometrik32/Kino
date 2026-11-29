@@ -52,6 +52,7 @@ pub struct Media {
     pub qbit: Option<QBittorrent>,
     /// Recent indexer results; see [`torrent::search_cache`].
     pub searches: torrent::search_cache::SearchCache,
+    pub(crate) popular_movies: crate::popular_movies::PopularMovies,
     pub preload_dir: Option<PathBuf>,
     pub ffmpeg: String,
     pub ffprobe: String,
@@ -68,6 +69,7 @@ pub struct Media {
     pub pause_cache: torrent::pause_cache::PauseCache,
     /// Live `(speed_bps, dl_phase)` telemetry by lowercase infohash from qBittorrent polling.
     pub preload_telemetry: std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<String, (u64, PreloadPhase)>>>,
+    pub(crate) preload_operations: tokio::sync::Mutex<()>,
     /// Recently stalled/zero-peer hashes deprioritized by auto-pick so retries pick another release.
     dead_releases: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
@@ -152,6 +154,7 @@ impl Media {
                 )
             }),
             searches: torrent::search_cache::SearchCache::default(),
+            popular_movies: crate::popular_movies::PopularMovies::default(),
             preload_dir: c.preload_dir.clone(),
             ffmpeg: or(&c.ffmpeg, "ffmpeg"),
             ffprobe: or(&c.ffprobe, "ffprobe"),
@@ -162,6 +165,7 @@ impl Media {
             segment_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             pause_cache,
             preload_telemetry: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            preload_operations: tokio::sync::Mutex::default(),
             dead_releases: std::sync::Mutex::default(),
             http,
         }
@@ -475,7 +479,6 @@ async fn put_release_quality(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TargetQuality {
-    Ask,
     Exact(String),
     MobileAuto,
 }
@@ -491,16 +494,14 @@ impl TargetQuality {
             prefs.desktop_quality.as_deref().or(prefs.quality.as_deref())
         };
         match configured {
-            Some("ask") => Self::Ask,
             Some("auto") | None if is_mobile => Self::MobileAuto,
-            None => Self::Exact("1080p".to_owned()),
+            Some("auto") | None => Self::Exact("1080p".to_owned()),
             Some(q) => Self::Exact(normalize_quality_key(q).to_owned()),
         }
     }
 
     fn matches_key(&self, qkey: &str) -> bool {
         match self {
-            Self::Ask => false,
             Self::Exact(want) => qkey == want,
             Self::MobileAuto => qkey == "720p" || qkey == "SD",
         }
@@ -508,7 +509,6 @@ impl TargetQuality {
 
     fn label(&self) -> String {
         match self {
-            Self::Ask => String::new(),
             Self::Exact(q) => q.clone(),
             Self::MobileAuto => "720p".to_owned(),
         }
@@ -603,7 +603,6 @@ fn auto_pick_release<'a>(
     };
 
     let chosen_bucket: &'static str = match target {
-        TargetQuality::Ask => return None,
         TargetQuality::Exact(q) => normalize_quality_key(q),
         TargetQuality::MobileAuto => {
             let best_720 = pool
@@ -732,7 +731,7 @@ async fn resolve_release(
                 quality_key: qk,
                 voice,
             };
-            let matches_target = ready_qk.is_empty() || target == TargetQuality::Ask || target.matches_key(ready_qk);
+            let matches_target = ready_qk.is_empty() || target.matches_key(ready_qk);
             if matches_target {
                 return Ok(Json(ResolveReleaseResponse::Ready {
                     choice: preloaded_choice,
@@ -860,14 +859,6 @@ async fn resolve_online_tiers(
 
     // Tier 4: profile / device default quality (lowest priority).
     let details = state.catalog.details(kind, tmdb_id).await?;
-    if *target == TargetQuality::Ask {
-        let list = fetch_release_list(state, &details, (kind == MediaKind::Tv).then_some(season)).await?;
-        return Ok(ResolveReleaseResponse::NeedsPicker {
-            target_quality: String::new(),
-            releases: list,
-        });
-    }
-
     let user_preloads = userdata::title_preloads(&state.pool, user_id, kind, tmdb_id).await?;
     let preload_voice = user_preloads
         .iter()
@@ -1046,6 +1037,7 @@ async fn play(
     user: CurrentUser,
     Json(req): Json<PlayRequest>,
 ) -> Result<Json<PlayInfo>, AppError> {
+    let playback_started_at_ms = (req.kind == MediaKind::Movie).then(|| Utc::now().timestamp_millis());
     let key = req.release.to_ascii_lowercase();
     if !kino_core::is_release_key(&key) || req.tmdb_id <= 0 || req.season < 0 || req.episode < 0 {
         return Err(AppError::bad_request(
@@ -1234,6 +1226,7 @@ async fn play(
         audio_track,
         subtitle_track,
         start_at,
+        playback_started_at_ms,
         next,
         preloaded,
         native: req.native,

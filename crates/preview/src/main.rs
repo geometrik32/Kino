@@ -362,6 +362,7 @@ async fn main() -> anyhow::Result<()> {
             kind: k,
             tmdb_id: id,
             status: Some(st),
+            completed_movie_views: i32::from(k == MediaKind::Movie && st == TitleStatus::Watched),
             rating,
             effective_rating: rating.map(f32::from),
             season_ratings: Vec::new(),
@@ -723,12 +724,14 @@ async fn main() -> anyhow::Result<()> {
                         device: "ПК · Chrome".into(),
                         ready: true,
                         buffering: false,
+                        same_account: true,
                     },
                     kino_core::SyncMemberInfo {
                         client_id: "phone-2".into(),
                         device: "Телефон · Android".into(),
                         ready: true,
                         buffering: false,
+                        same_account: true,
                     },
                 ],
                 ..player.clone()

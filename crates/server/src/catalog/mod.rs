@@ -15,6 +15,8 @@ pub use demo::DemoCatalog;
 pub use personalize::UserTaste;
 pub use tmdb::TmdbCatalog;
 
+pub(crate) const POPULAR_MOVIES_SHELF: &str = "trending_movie";
+
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
     #[error("not found")]

@@ -114,6 +114,7 @@ struct Shared {
     prompted: bool,
     position: f64,
     duration: Option<f64>,
+    video_aspect: Option<f64>,
     audio_ids: Vec<i64>,
     subtitle_ids: Vec<i64>,
     /// Between `loadfile` and the file being open: old position events are ignored.
@@ -253,6 +254,11 @@ impl Session {
     /// Plays another file in the same window.
     pub fn load(&self, opts: PlayOptions) -> Result<(), Error> {
         load_file(&self.mpv, &self.shared, &opts)
+    }
+
+    /// Display aspect after pixel aspect, rotation and video filters have been applied.
+    pub fn video_aspect(&self) -> Option<f64> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).video_aspect
     }
 
     pub fn pause(&self, paused: bool) {
@@ -406,6 +412,16 @@ fn current_tracks(mpv: &Mpv, s: &Shared) -> (Option<usize>, Option<usize>) {
     (pos("aid", &s.audio_ids), pos("sid", &s.subtitle_ids))
 }
 
+fn display_aspect(mpv: &Mpv) -> Option<f64> {
+    let aspect = mpv.property_f64("video-out-params/aspect")?;
+    let rotate = mpv.property_i64("video-out-params/rotate").unwrap_or(0);
+    (aspect.is_finite() && aspect > 0.0).then_some(if rotate.rem_euclid(180) == 90 {
+        aspect.recip()
+    } else {
+        aspect
+    })
+}
+
 fn event_loop(mpv: Arc<Mpv>, shared: Arc<Mutex<Shared>>, closing: Arc<AtomicBool>, on_event: impl Fn(PlayerEvent)) {
     let mut last_sent_sec = -1.0_f64;
     loop {
@@ -413,6 +429,11 @@ fn event_loop(mpv: Arc<Mpv>, shared: Arc<Mutex<Shared>>, closing: Arc<AtomicBool
         let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
         match ev {
             Event::Timeout | Event::StartFile | Event::Other(_) => {}
+            Event::VideoReconfig => {
+                if !s.loading {
+                    s.video_aspect = display_aspect(&mpv);
+                }
+            }
             Event::PlaybackRestart => {
                 let loading = s.loading;
                 drop(s);
@@ -428,6 +449,7 @@ fn event_loop(mpv: Arc<Mpv>, shared: Arc<Mutex<Shared>>, closing: Arc<AtomicBool
             }
             Event::FileLoaded => {
                 s.loading = false;
+                s.video_aspect = display_aspect(&mpv);
                 s.prompted = false;
                 let (audio, subs) = tracks(&mpv);
                 s.audio_ids = audio.iter().map(|t| t.id).collect();

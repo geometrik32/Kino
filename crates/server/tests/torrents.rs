@@ -129,6 +129,7 @@ struct Qbit {
     started: Mutex<Vec<String>>,
     added: AtomicU32,
     deleted: Mutex<Vec<String>>,
+    reject_delete: AtomicU32,
     /// File list to report instead of the two episodes.
     files: Mutex<Option<serde_json::Value>>,
 }
@@ -253,11 +254,73 @@ fn qbittorrent_with_cookie(
         .route(
             "/api/v2/torrents/delete",
             post(|State(q): State<Arc<Qbit>>, body: String| async move {
+                if q.reject_delete.load(Ordering::SeqCst) != 0 {
+                    return StatusCode::SERVICE_UNAVAILABLE;
+                }
                 q.deleted.lock().unwrap().push(body);
                 StatusCode::OK
             }),
         )
         .with_state(q)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn preload_recovery_adopts_accepted_download_and_retries_cleanup(pool: PgPool) {
+    let q = Arc::new(Qbit::default());
+    let state = test_state_with(
+        pool.clone(),
+        TorrentConfig {
+            jackett_url: Some(start_jackett().await),
+            jackett_api_key: Some("secret".into()),
+            qbittorrent_url: Some(serve(qbittorrent(q.clone())).await),
+            ..Default::default()
+        },
+    );
+    let app = app(state.clone());
+    let user = login_ok(&app, ADMIN_TG, None).await;
+    let (_, body) = call(&app, Method::GET, "/api/releases/tv/1396", Some(&user.token), None).await;
+    let releases: ReleaseList = serde_json::from_value(body).unwrap();
+    let release = releases.releases.iter().find(|r| r.voice == "LostFilm").unwrap();
+    sqlx::query("ALTER TABLE preload ADD CONSTRAINT test_reject_submission CHECK (tmdb_id <> 1396)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/preload",
+        Some(&user.token),
+        Some(json!({ "kind": "tv", "tmdb_id": 1396, "season": 2, "infohash": release.infohash })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(q.added.load(Ordering::SeqCst), 1);
+    sqlx::query("ALTER TABLE preload DROP CONSTRAINT test_reject_submission")
+        .execute(&pool)
+        .await
+        .unwrap();
+    jobs::reconcile_preloads(&state).await.unwrap();
+    assert_eq!(q.added.load(Ordering::SeqCst), 1);
+    let (_, body) = call(&app, Method::GET, "/api/preload", Some(&user.token), None).await;
+    let id = body[0]["id"].as_i64().unwrap();
+    q.reject_delete.store(1, Ordering::SeqCst);
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/preload/{id}"),
+        Some(&user.token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, pending) = call(&app, Method::GET, "/api/preload", Some(&user.token), None).await;
+    assert_eq!(pending[0]["state"], "deleted");
+    assert!(q.deleted.lock().unwrap().is_empty());
+    q.reject_delete.store(0, Ordering::SeqCst);
+    jobs::reconcile_preloads(&state).await.unwrap();
+    let (_, final_list) = call(&app, Method::GET, "/api/preload", Some(&user.token), None).await;
+    assert_eq!(final_list, json!([]));
+    assert_eq!(q.deleted.lock().unwrap().len(), 1);
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -484,6 +547,63 @@ async fn preload_then_play_from_disk(pool: PgPool) {
     let deleted = q.deleted.lock().unwrap().clone();
     assert_eq!(deleted.len(), 1);
     assert!(deleted[0].contains(&item.infohash) && deleted[0].contains("deleteFiles=true"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn downloaded_movie_resumes_an_unfinished_rewatch(pool: PgPool) {
+    let q = Arc::new(Qbit::default());
+    *q.files.lock().unwrap() = Some(json!([
+        {"index": 0, "name": "Film.mp4", "size": 1000, "progress": 1.0, "priority": 1}
+    ]));
+    let qb = serve(qbittorrent(q)).await;
+    let dir = temp_dir("movie-rewatch");
+    std::fs::write(dir.join("Film.mp4"), b"LOCAL-FILE-BYTES").unwrap();
+    let state = test_state_with(
+        pool.clone(),
+        TorrentConfig {
+            qbittorrent_url: Some(qb),
+            qbittorrent_password: "pw".into(),
+            preload_dir: Some(dir),
+            ffprobe: "kino-test-no-ffprobe".into(),
+            ..Default::default()
+        },
+    );
+    let app = app(state);
+    let user = login_ok(&app, ADMIN_TG, None).await;
+    let token = Some(user.token.as_str());
+    let hash = "ab".repeat(20);
+    sqlx::query(
+        "INSERT INTO preload (user_id, media_kind, tmdb_id, infohash, state, progress, ready_at)
+         SELECT id, 'movie', 603, $1, 'ready', 1.0, now() FROM users WHERE telegram_id = $2",
+    )
+    .bind(&hash)
+    .bind(ADMIN_TG)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (code, _) = call(&app, Method::PUT, "/api/title/movie/603/rating", token, Some(json!({"rating": 4}))).await;
+    assert_eq!(code, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    let request = json!({"kind": "movie", "tmdb_id": 603, "release": hash});
+    let (code, first) = call(&app, Method::POST, "/api/play", token, Some(request.clone())).await;
+    assert_eq!(code, StatusCode::OK, "{first}");
+    assert_eq!(first["start_at"], 0);
+    assert_eq!(first["preloaded"], true);
+    let (code, _) = call(
+        &app,
+        Method::PUT,
+        "/api/progress",
+        token,
+        Some(json!({"kind": "movie", "tmdb_id": 603, "position_sec": 269.0, "duration_sec": 8000.0,
+                    "playback_started_at_ms": first["playback_started_at_ms"]})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, reopened) = call(&app, Method::POST, "/api/play", token, Some(request)).await;
+    assert_eq!(code, StatusCode::OK, "{reopened}");
+    assert_eq!(reopened["preloaded"], true);
+    assert_eq!(reopened["start_at"], 269);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1386,17 +1506,55 @@ async fn admin_search_sources_toggle_updates_runtime_and_db(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn released_title_updates_status_and_queues_notification_once(pool: PgPool) {
+    let state = test_state_with(pool.clone(), TorrentConfig::default());
+    let app = app(state.clone());
+    let user = login_ok(&app, ADMIN_TG, None).await;
+    sqlx::query(
+        "INSERT INTO title_state (user_id, media_kind, tmdb_id, status) VALUES ($1, 'movie', 603, 'waiting_release')",
+    )
+    .bind(user.me.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(jobs::check_released_movies(&state).await.unwrap(), 1);
+    assert_eq!(jobs::check_released_movies(&state).await.unwrap(), 0);
+    let status: String = sqlx::query_scalar("SELECT status FROM title_state WHERE user_id = $1 AND tmdb_id = 603")
+        .bind(user.me.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "want");
+    let queued: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM telegram_notification WHERE telegram_id = $1 AND tmdb_id = 603")
+            .bind(ADMIN_TG)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(queued, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn preload_ready_sends_telegram_notification_once(pool: PgPool) {
     let sent: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let failures = Arc::new(AtomicU32::new(0));
     let mock_tg = Router::new().route(
         &format!("/bot{BOT_TOKEN}/sendMessage"),
         post({
             let sent = sent.clone();
+            let failures = failures.clone();
             move |Json(payload): Json<serde_json::Value>| {
                 let sent = sent.clone();
+                let failures = failures.clone();
                 async move {
+                    if failures.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false })));
+                    }
                     sent.lock().unwrap().push(payload);
-                    Json(json!({ "ok": true, "result": { "message_id": 1 } }))
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "ok": true, "result": { "message_id": 1 } })),
+                    )
                 }
             }
         }),
@@ -1450,15 +1608,22 @@ async fn preload_ready_sends_telegram_notification_once(pool: PgPool) {
         "must not notify before download finishes"
     );
 
-    // Once complete, each requesting user gets one Telegram message.
+    // One transient failure must keep the notification in the database.
     *q.progress.lock().unwrap() = 1.0;
     jobs::sync_preloads(&state).await.unwrap();
     for _ in 0..40 {
-        if sent.lock().unwrap().len() >= 2 {
+        if sent.lock().unwrap().len() == 1 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
+    let queued: i64 =
+        sqlx::query_scalar("UPDATE telegram_notification SET next_attempt_at = now() WHERE attempts > 0 RETURNING id")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert!(queued > 0);
+    jobs::deliver_pending_telegram(&state).await.unwrap();
 
     // Repeated syncs and duplicate preload requests must not duplicate notifications.
     jobs::sync_preloads(&state).await.unwrap();

@@ -46,6 +46,7 @@ pub const EV_START_FILE: c_int = 6;
 pub const EV_END_FILE: c_int = 7;
 pub const EV_FILE_LOADED: c_int = 8;
 pub const EV_CLIENT_MESSAGE: c_int = 16;
+pub const EV_VIDEO_RECONFIG: c_int = 17;
 pub const EV_PLAYBACK_RESTART: c_int = 21;
 pub const EV_PROPERTY_CHANGE: c_int = 22;
 

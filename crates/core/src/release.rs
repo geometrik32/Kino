@@ -535,6 +535,8 @@ pub struct PlayInfo {
     pub subtitle_track: Option<i32>,
     /// Where to resume, seconds.
     pub start_at: i32,
+    #[serde(default)]
+    pub playback_started_at_ms: Option<i64>,
     /// The episode after this one, `(season, episode)`.
     pub next: Option<(i32, i32)>,
     /// Played from the server's disk (downloaded in advance).
@@ -797,6 +799,7 @@ mod tests {
             audio_track: Some(0),
             subtitle_track: None,
             start_at: 0,
+            playback_started_at_ms: None,
             next: None,
             preloaded: false,
             native: false,

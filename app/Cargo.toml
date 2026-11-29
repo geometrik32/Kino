@@ -10,7 +10,7 @@ publish.workspace = true
 # One crate, three kinds of builds. `dx` picks the feature of its platform.
 default = ["web"]
 web = ["dioxus/web"]
-desktop = ["dioxus/desktop", "dep:kino-mpv"]
+desktop = ["dioxus/desktop", "dep:kino-mpv", "dep:windows-sys"]
 mobile = ["dioxus/mobile"]
 
 [dependencies]
@@ -45,3 +45,6 @@ jni = "0.21"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

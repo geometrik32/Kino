@@ -102,8 +102,10 @@ pub fn router() -> Router<AppState> {
         .route("/auth/widget", post(auth_widget))
         .route("/auth/link", post(start_login_link))
         .route("/auth/link/{token}", get(poll_login_link))
+        .route("/auth/logout", post(revoke_session))
         .route("/me", get(me))
         .route("/continue", get(continue_watching))
+        .route("/continue/{kind}/{tmdb_id}", axum::routing::delete(hide_continue_title))
         .route("/progress", put(save_progress))
         .route("/progress/{kind}/{tmdb_id}", get(title_progress))
         .route("/release-choice", put(save_release_choice))
@@ -149,13 +151,15 @@ pub fn router() -> Router<AppState> {
         .route("/img/{size}/{file}", get(image))
         .route("/avatar/{token}", get(crate::avatar::serve))
         .route("/sync/join", post(crate::sync::join))
+        .route("/sync/parties", get(crate::sync::parties))
+        .route("/sync/parties/join", post(crate::sync::join_party))
         .route("/sync/leave", post(crate::sync::leave))
         .route("/sync/ws", get(crate::sync::ws))
         .merge(crate::play::routes())
 }
 
 /// The logged-in user, from `Authorization: Bearer <token>`.
-pub struct CurrentUser(pub i64);
+pub struct CurrentUser(pub i64, [u8; 32], chrono::DateTime<Utc>);
 
 impl FromRequestParts<AppState> for CurrentUser {
     type Rejection = AppError;
@@ -169,10 +173,27 @@ impl FromRequestParts<AppState> for CurrentUser {
         let token = header
             .strip_prefix("Bearer ")
             .ok_or_else(|| AppError::unauthorized("expected a Bearer token"))?;
-        session::verify(&state.config.session_secret, token, Utc::now())
-            .map(CurrentUser)
-            .ok_or_else(|| AppError::unauthorized("invalid or expired session"))
+        let (user_id, expires_at) = session::verified_session(&state.config.session_secret, token, Utc::now())
+            .ok_or_else(|| AppError::unauthorized("invalid or expired session"))?;
+        let fingerprint = session::fingerprint(token);
+        let revoked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM revoked_session WHERE fingerprint = $1)")
+            .bind(fingerprint.as_slice())
+            .fetch_one(&state.pool)
+            .await?;
+        if revoked {
+            return Err(AppError::unauthorized("the session was signed out"));
+        }
+        Ok(CurrentUser(user_id, fingerprint, expires_at))
     }
+}
+
+async fn revoke_session(State(state): State<AppState>, user: CurrentUser) -> Result<StatusCode, AppError> {
+    sqlx::query("INSERT INTO revoked_session (fingerprint, expires_at) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(user.1.as_slice())
+        .bind(user.2)
+        .execute(&state.pool)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn finish_login(
@@ -310,6 +331,18 @@ async fn continue_watching(
     Ok(Json(items))
 }
 
+async fn hide_continue_title(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((kind, tmdb_id)): Path<(String, i64)>,
+) -> Result<StatusCode, AppError> {
+    if tmdb_id <= 0 {
+        return Err(AppError::bad_request("tmdb_id must be positive"));
+    }
+    db::hide_continue_title(&state.pool, user.0, parse_kind(&kind)?, tmdb_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// BitTorrent v1 (SHA-1) or v2 (SHA-256) info-hash in hex.
 /// An info-hash (v1 or v2), or the placeholder key of a release found by the indexer.
 pub(crate) fn infohash_ok(h: &str) -> bool {
@@ -348,8 +381,11 @@ pub async fn persist_progress(state: &AppState, user_id: i64, mut u: ProgressUpd
         r.infohash.make_ascii_lowercase();
     }
     let infohash = u.release.as_ref().map(|r| r.infohash.clone());
-    let newly_finished = kino_core::is_finished(u.position_sec, u.duration_sec);
-    let p = db::save_progress(&state.pool, user_id, &u).await?;
+    let saved = db::save_progress(&state.pool, user_id, &u).await?;
+    let p = saved.progress;
+    if !saved.accepted {
+        return Ok(p);
+    }
     state.media.pause_cache.on_progress(
         user_id,
         p.kind,
@@ -361,8 +397,10 @@ pub async fn persist_progress(state: &AppState, user_id: i64, mut u: ProgressUpd
         p.duration_sec,
         p.finished,
     );
-    userdata::refresh_status(&state.pool, &*state.catalog, user_id, p.kind, p.tmdb_id, true).await?;
-    if newly_finished {
+    if p.kind == MediaKind::Tv {
+        userdata::refresh_status(&state.pool, &*state.catalog, user_id, p.kind, p.tmdb_id, true).await?;
+    }
+    if saved.newly_finished {
         after_finished(state, user_id, p.kind, p.tmdb_id, p.season, p.episode).await?;
     } else if u.position_sec > 0.0 {
         let at = Utc::now() + state.config.preload_keep;
@@ -421,9 +459,15 @@ async fn after_finished(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct ReleaseChoiceQuery {
+    is_mobile: Option<bool>,
+}
+
 async fn save_release_choice(
     State(state): State<AppState>,
     user: CurrentUser,
+    axum::extract::Query(query): axum::extract::Query<ReleaseChoiceQuery>,
     Json(mut c): Json<ReleaseChoiceUpdate>,
 ) -> Result<Json<ReleaseChoice>, AppError> {
     if !infohash_ok(&c.infohash) {
@@ -448,7 +492,22 @@ async fn save_release_choice(
             }
         }
     }
-    Ok(Json(db::save_release_choice(&state.pool, user.0, &c).await?))
+    let Some(is_mobile) = query.is_mobile else {
+        return Ok(Json(db::save_release_choice(&state.pool, user.0, &c).await?));
+    };
+    let quality = c.quality_key.as_deref().or(c.quality.as_deref()).unwrap_or_default();
+    let mut tx = state.pool.begin().await?;
+    let saved = db::save_release_choice(&mut *tx, user.0, &c).await?;
+    db::save_device_quality(
+        &mut *tx,
+        user.0,
+        (c.kind, c.tmdb_id, c.season, c.episode),
+        if is_mobile { "mobile" } else { "desktop" },
+        kino_core::normalize_quality_key(quality),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(saved))
 }
 
 async fn release_choices(
@@ -531,12 +590,8 @@ async fn put_status(
             "Статус «Жду следующей серии» доступен только для сериалов",
         ));
     }
-    let mut st = userdata::set_status(&state.pool, user.0, kind, tmdb_id, effective_status).await?;
-    if matches!(effective_status, Some(TitleStatus::Watched | TitleStatus::Dropped)) {
-        state.media.pause_cache.evict_title(user.0, kind, tmdb_id).await;
-    }
     // Marking a film "Просмотрено" by hand also marks it watched for "Continue watching".
-    if effective_status == Some(TitleStatus::Watched) && kind == MediaKind::Movie {
+    let mut st = if effective_status == Some(TitleStatus::Watched) && kind == MediaKind::Movie {
         let m = MarkWatched {
             kind,
             tmdb_id,
@@ -546,7 +601,12 @@ async fn put_status(
         };
         userdata::mark(&state.pool, user.0, &m).await?;
         after_finished(&state, user.0, kind, tmdb_id, 0, 0).await?;
-        st = userdata::get_state(&state.pool, user.0, kind, tmdb_id).await?;
+        userdata::get_state(&state.pool, user.0, kind, tmdb_id).await?
+    } else {
+        userdata::set_status(&state.pool, user.0, kind, tmdb_id, effective_status).await?
+    };
+    if matches!(effective_status, Some(TitleStatus::Watched | TitleStatus::Dropped)) {
+        state.media.pause_cache.evict_title(user.0, kind, tmdb_id).await;
     }
     st.peers = social::title_peers(
         &state.pool,
@@ -703,7 +763,7 @@ async fn put_rating(
         ongoing,
     )
     .await?;
-    if u.rating.is_some() && !done_seasons.is_empty() {
+    if u.rating.is_some() && st.status != Some(TitleStatus::Watching) && !done_seasons.is_empty() {
         let at = Utc::now() + state.config.preload_keep;
         for season in done_seasons {
             userdata::preload_schedule_removal(&state.pool, user.0, kind, tmdb_id, season, at).await?;
@@ -916,7 +976,9 @@ async fn post_marks(
         return Err(AppError::bad_request("episodes must be numbers from 1"));
     }
     userdata::mark(&state.pool, user.0, &m).await?;
-    userdata::refresh_status(&state.pool, &*state.catalog, user.0, m.kind, m.tmdb_id, false).await?;
+    if m.kind == MediaKind::Tv {
+        userdata::refresh_status(&state.pool, &*state.catalog, user.0, m.kind, m.tmdb_id, false).await?;
+    }
     if m.watched {
         if m.episodes.is_empty() {
             state.media.pause_cache.evict_title(user.0, m.kind, m.tmdb_id).await;
@@ -1254,6 +1316,7 @@ async fn add_preload(
         }
     }
     crate::torrent::rebind_synthetic_hash(&state.pool, &orig_key, &r.infohash).await;
+    let _operation = media.preload_operations.lock().await;
     let existing = userdata::preloads(&state.pool, user.0).await?;
     let already_covered = existing.iter().find(|p| {
         p.infohash.eq_ignore_ascii_case(&r.infohash)
@@ -1290,7 +1353,12 @@ async fn add_preload(
     }
     let active_count = existing
         .iter()
-        .filter(|p| matches!(p.state, PreloadState::Downloading | PreloadState::Ready) && p.infohash != r.infohash)
+        .filter(|p| {
+            matches!(
+                p.state,
+                PreloadState::Queued | PreloadState::Downloading | PreloadState::Ready
+            ) && p.infohash != r.infohash
+        })
         .count();
     if active_count >= MAX_ACTIVE_PRELOADS {
         return Err(AppError::new(
@@ -1307,6 +1375,7 @@ async fn add_preload(
         .is_some_and(|list| list.into_iter().any(|t| !t.failed()));
 
     if !already_in_qbit {
+        userdata::remember_preload_submission(&state.pool, user.0, &r).await?;
         if r.kind == MediaKind::Tv && r.episode > 0 && src.torrent.is_some() {
             qbit.add_with_options(&src, true).await.map_err(qbit_unavailable)?;
             let mut qfiles = Vec::new();
@@ -1322,7 +1391,11 @@ async fn add_preload(
             if !qfiles.is_empty() {
                 let entries: Vec<crate::torrent::files::FileEntry> = qfiles.iter().map(|f| f.as_file_entry()).collect();
                 if crate::torrent::files::pick(&entries, Some((r.season, r.episode))).is_none() {
-                    let _ = qbit.delete(&r.infohash).await;
+                    userdata::clear_preload_submission(&state.pool, user.0, &r).await?;
+                    let mut conn = state.pool.acquire().await?;
+                    userdata::queue_preload_cleanup(&mut conn, &r.infohash, &[]).await?;
+                    drop(conn);
+                    let _ = crate::jobs::reconcile_preload_cleanup(&state, &r.infohash).await;
                     return Err(missing_episode_error(&entries, r.season, r.episode));
                 }
             }
@@ -1332,9 +1405,14 @@ async fn add_preload(
     }
 
     let mut item = userdata::preload_add(&state.pool, user.0, &r).await?;
-    let _ = crate::jobs::sync_qbit_file_priorities(&state, &r.infohash).await;
-    if already_in_qbit || (r.kind == MediaKind::Tv && r.episode > 0 && src.torrent.is_some()) {
-        let _ = qbit.start(&r.infohash).await;
+    let priorities = crate::jobs::sync_qbit_file_priorities(&state, &r.infohash).await;
+    let started = if already_in_qbit || (r.kind == MediaKind::Tv && r.episode > 0 && src.torrent.is_some()) {
+        qbit.start(&r.infohash).await
+    } else {
+        Ok(())
+    };
+    if priorities.is_ok() && started.is_ok() {
+        userdata::clear_preload_submission(&state.pool, user.0, &r).await?;
     }
     let _ = crate::jobs::sync_preloads(&state).await;
     if let Ok(fresh) = userdata::preloads(&state.pool, user.0).await {
@@ -1359,11 +1437,8 @@ async fn apply_delete_preload_result(
             "Можно удалять только свои загрузки",
         )),
         userdata::DeletePreloadResult::Deleted(hash) => {
-            let wanted = userdata::preload_wanted_for_hash(&state.pool, &hash).await?;
-            if !wanted.whole_torrent && wanted.episodes.is_empty() {
-                crate::jobs::remove_files(state, &hash).await;
-            } else {
-                let _ = crate::jobs::sync_qbit_file_priorities(state, &hash).await;
+            if let Err(error) = crate::jobs::reconcile_preload_cleanup(state, &hash).await {
+                tracing::warn!(%error, "preload cleanup will retry");
             }
             Ok(StatusCode::NO_CONTENT)
         }
@@ -1375,6 +1450,7 @@ async fn delete_preload(
     user: CurrentUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, AppError> {
+    let _operation = state.media.preload_operations.lock().await;
     let is_admin = db::get_user(&state.pool, user.0)
         .await?
         .is_some_and(|u| u.role == kino_core::Role::Admin);
@@ -1390,6 +1466,7 @@ async fn delete_preload_episode(
     if season <= 0 || episode <= 0 {
         return Err(AppError::bad_request("season and episode must be positive"));
     }
+    let _operation = state.media.preload_operations.lock().await;
     let is_admin = db::get_user(&state.pool, user.0)
         .await?
         .is_some_and(|u| u.role == kino_core::Role::Admin);
@@ -1708,6 +1785,7 @@ async fn build_full_taste(
         personalize::exclusions_only(&signals)
     };
     taste.excluded.extend(extra_excluded);
+    taste.popular_movies = Some(state.media.popular_movies.snapshot());
     Ok(taste)
 }
 

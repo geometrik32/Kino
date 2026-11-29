@@ -160,12 +160,21 @@ pub fn MyView(
     items: Vec<TitleState>,
     filters: MyFilters,
     #[props(default)] section: MySection,
+    #[props(default)] items_loading: bool,
+    #[props(default)] items_failed: bool,
+    #[props(default)] on_retry_items: Option<EventHandler<()>>,
     #[props(default)] users: Vec<UserPublicProfile>,
+    #[props(default)] users_loading: bool,
+    #[props(default)] users_failed: bool,
+    #[props(default)] on_retry_users: Option<EventHandler<()>>,
     #[props(default)] selected_user_id: Option<i64>,
     #[props(default)] peer_library: Option<UserSocialLibrary>,
     #[props(default)] peer_loading: bool,
     #[props(default)] peer_error: Option<String>,
     #[props(default)] calendar: Vec<CalendarEntry>,
+    #[props(default)] calendar_loading: bool,
+    #[props(default)] calendar_failed: bool,
+    #[props(default)] on_retry_calendar: Option<EventHandler<()>>,
     #[props(default)] today_ymd: String,
     #[props(default)] on_section: Option<EventHandler<MySection>>,
     #[props(default)] on_select_user: Option<EventHandler<i64>>,
@@ -239,18 +248,25 @@ pub fn MyView(
                 div { class: "my-subtabs",
                     button {
                         class: if section == MySection::Lists { "pill-btn active" } else { "pill-btn outline" },
+                        "aria-label": "Мои списки",
                         onclick: move |_| on_sec.call(MySection::Lists),
                         Icon { svg: icons::BOOKMARK, class: "ic xs" }
                         span { "Мои списки" }
                     }
                     button {
                         class: if section == MySection::Users { "pill-btn active" } else { "pill-btn outline" },
+                        "aria-label": "Участники",
                         onclick: move |_| on_sec.call(MySection::Users),
                         Icon { svg: icons::USERS, class: "ic xs" }
-                        span { "Участники · {users.len()}" }
+                        if users.is_empty() && (users_loading || users_failed) {
+                            span { "Участники" }
+                        } else {
+                            span { "Участники · {users.len()}" }
+                        }
                     }
                     button {
                         class: if section == MySection::Calendar { "pill-btn active" } else { "pill-btn outline" },
+                        "aria-label": "Календарь",
                         onclick: move |_| on_sec.call(MySection::Calendar),
                         Icon { svg: icons::CALENDAR, class: "ic xs" }
                         if calendar.is_empty() {
@@ -263,7 +279,16 @@ pub fn MyView(
             }
 
             match section {
+                MySection::Lists if items_failed && items.is_empty() => rsx! {
+                    MySectionRetry { message: "Не удалось загрузить мои списки.", on_retry: on_retry_items }
+                },
+                MySection::Lists if items_loading => rsx! {
+                    p { class: "muted", role: "status", "Загружаем списки…" }
+                },
                 MySection::Lists => rsx! {
+                    if items_failed {
+                        MySectionRetry { message: "Не удалось обновить списки.", on_retry: on_retry_items }
+                    }
                     div { class: "unified-bar",
                         div { class: "pill-group status-pills",
                             button {
@@ -387,8 +412,15 @@ pub fn MyView(
                 MySection::Users => {
                     let active_id = selected_user_id.or_else(|| users.first().map(|u| u.id));
                     rsx! {
+                        if users_failed {
+                            MySectionRetry { message: "Не удалось загрузить участников.", on_retry: on_retry_users }
+                        }
                         if users.is_empty() {
-                            p { class: "muted", "Пока нет других участников." }
+                            if users_loading {
+                                p { class: "muted", role: "status", "Загружаем участников…" }
+                            } else if !users_failed {
+                                p { class: "muted", "Пока нет других участников." }
+                            }
                         } else {
                             div { class: "users-grid",
                                 for u in users {
@@ -569,9 +601,16 @@ pub fn MyView(
                         calendar.clone()
                     };
                     rsx! {
+                        if calendar_failed {
+                            MySectionRetry { message: "Не удалось загрузить календарь.", on_retry: on_retry_calendar }
+                        }
                         if calendar.is_empty() {
-                            div { class: "panel muted-box",
-                                "Пока нет запланированных премьер или новых серий для ваших отслеживаемых фильмов и сериалов."
+                            if calendar_loading {
+                                p { class: "muted", role: "status", "Загружаем календарь…" }
+                            } else if !calendar_failed {
+                                div { class: "panel muted-box",
+                                    "Пока нет запланированных премьер или новых серий для ваших отслеживаемых фильмов и сериалов."
+                                }
                             }
                         } else {
                             div { class: "cal-wrap",
@@ -750,6 +789,18 @@ pub fn MyView(
     }
 }
 
+#[component]
+fn MySectionRetry(message: &'static str, on_retry: Option<EventHandler<()>>) -> Element {
+    rsx! {
+        div { class: "panel muted-box",
+            p { role: "status", "{message}" }
+            if let Some(retry) = on_retry {
+                button { class: "btn glass sm", onclick: move |_| retry.call(()), "Повторить" }
+            }
+        }
+    }
+}
+
 fn parse_ymd_ym(ymd: &str) -> Option<(i32, u32)> {
     let mut parts = ymd.split('-');
     let y = parts.next()?.parse::<i32>().ok()?;
@@ -839,18 +890,9 @@ impl Theme {
 }
 
 fn device_quality_label(raw: Option<&str>) -> Option<String> {
-    match raw.map(str::trim).filter(|s| !s.is_empty())? {
-        "ask" => Some("Спрашивать".to_owned()),
-        other => Some(normalize_quality_key(other).to_owned()),
-    }
-}
-
-fn device_quality_value(lbl: Option<&str>) -> Option<String> {
-    match lbl?.trim() {
-        "Спрашивать" => Some("ask".to_owned()),
-        other if !other.is_empty() => Some(normalize_quality_key(other).to_owned()),
-        _ => None,
-    }
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "auto")
+        .map(|quality| normalize_quality_key(quality).to_owned())
 }
 
 fn prefs_summary(p: &UserPrefs) -> Vec<(String, bool)> {
@@ -932,6 +974,16 @@ pub fn ProfileView(
     history: Vec<HistoryEntry>,
     preloads: Vec<PreloadItem>,
     prefs: UserPrefs,
+    #[props(default)] history_loading: bool,
+    #[props(default)] downloads_loading: bool,
+    #[props(default)] prefs_loading: bool,
+    #[props(default)] history_error: Option<String>,
+    #[props(default)] prefs_error: Option<String>,
+    #[props(default)] on_retry_history: Option<EventHandler<()>>,
+    #[props(default)] on_retry_prefs: Option<EventHandler<()>>,
+    #[props(default)] saving_prefs: bool,
+    #[props(default)] prefs_save_failed: bool,
+    #[props(default)] on_retry_prefs_save: Option<EventHandler<()>>,
     theme: Theme,
     in_telegram: bool,
     #[props(default)] app_version: Option<String>,
@@ -957,6 +1009,8 @@ pub fn ProfileView(
     #[props(default)] on_toggle_jackett: Option<EventHandler<bool>>,
     on_open: EventHandler<(MediaKind, i64)>,
     on_logout: EventHandler<()>,
+    #[props(default)] signing_out: bool,
+    #[props(default)] logout_error: Option<String>,
 ) -> Element {
     let mut prefs_open = use_signal(|| initial_prefs_open);
     let mut hist_limit = use_signal(|| initial_hist_limit.unwrap_or(10));
@@ -1013,10 +1067,13 @@ pub fn ProfileView(
                             div { class: "muted profile-sub", "Синхронизация прогресса и раздач активна" }
                         }
                     }
-                    button { class: "btn glass sm", onclick: move |_| on_logout.call(()),
+                    button { class: "btn glass sm", disabled: signing_out, onclick: move |_| on_logout.call(()),
                         Icon { svg: icons::LOGOUT, class: "ic sm" }
-                        "Выйти"
+                        if signing_out { "Выходим…" } else { "Выйти" }
                     }
+                }
+                if let Some(error) = logout_error {
+                    p { class: "err-text", "{error}" }
                 }
             }
 
@@ -1177,10 +1234,12 @@ pub fn ProfileView(
                         }
                     }
                 }
-                if let Some(err) = dl_error {
+                if let Some(err) = &dl_error {
                     p { class: "err-text", "{err}" }
                 }
-                if preloads.is_empty() {
+                if downloads_loading {
+                    p { class: "muted", "Загружаем список загрузок…" }
+                } else if preloads.is_empty() && dl_error.is_none() {
                     div { class: "panel muted-box",
                         "Нет активных загрузок. Для редких раздач с малым числом сидов нажмите «Заранее» в списке раздач или значок загрузки напротив нужной серии."
                     }
@@ -1191,6 +1250,11 @@ pub fn ProfileView(
                         rsx! {
                             for entry in groups {
                                 match entry {
+                                    DownloadGroup::Removing(item) => rsx! {
+                                        div { key: "removing-{item.id}", class: "panel muted-box",
+                                            "{item.media_title.as_deref().or(item.title.as_deref()).unwrap_or(\"Загрузка\")} · Удаление ожидает подтверждения"
+                                        }
+                                    },
                                     DownloadGroup::Movie(item) => rsx! {
                                         PreloadRow {
                                             key: "m-{item.id}",
@@ -1251,19 +1315,36 @@ pub fn ProfileView(
                         Icon { svg: icons::CHEV_D, class: chev_cls }
                     }
                 }
-                if prefs_open() {
-                    div { class: "panel acc-body",
+                if let Some(err) = &prefs_error {
+                    p { class: "err-text", "{err}" }
+                    if let Some(retry) = on_retry_prefs {
+                        button { class: "chip sm", onclick: move |_| retry.call(()), "Повторить загрузку настроек" }
+                    }
+                } else if prefs_loading {
+                    p { class: "muted", "Загружаем настройки…" }
+                }
+                if saving_prefs {
+                    p { class: "muted", role: "status", "Сохраняем настройки…" }
+                }
+                if prefs_save_failed {
+                    p { class: "err-text", role: "alert", "Не удалось сохранить настройки. Действуют последние сохранённые значения." }
+                    if let Some(retry) = on_retry_prefs_save {
+                        button { class: "chip sm", onclick: move |_| retry.call(()), "Повторить сохранение" }
+                    }
+                }
+                if prefs_open() && prefs_error.is_none() && !prefs_loading {
+                    fieldset { class: "panel acc-body prefs-fields", disabled: saving_prefs,
                         p { class: "muted acc-note", "Эти фильтры сразу применяются при открытии списка раздач. Выбранный язык озвучки сохраняется всегда; если по остальным ограничениям ничего не нашлось, ослабляются только они." }
                         PrefRow {
                             name: "Качество на ПК",
                             any: "Авто (1080p)",
-                            options: ["2160p", "1080p", "720p", "SD", "Спрашивать"].map(String::from).to_vec(),
+                            options: ["2160p", "1080p", "720p", "SD"].map(String::from).to_vec(),
                             selected: device_quality_label(p.desktop_quality.as_deref()),
                             on_select: {
                                 let p = p.clone();
                                 move |v: Option<String>| {
                                     on_prefs.call(UserPrefs {
-                                        desktop_quality: device_quality_value(v.as_deref()),
+                                        desktop_quality: v,
                                         ..p.clone()
                                     })
                                 }
@@ -1272,13 +1353,13 @@ pub fn ProfileView(
                         PrefRow {
                             name: "Качество на телефоне",
                             any: "Авто (720p / SD)",
-                            options: ["720p", "SD", "1080p", "2160p", "Спрашивать"].map(String::from).to_vec(),
+                            options: ["720p", "SD", "1080p", "2160p"].map(String::from).to_vec(),
                             selected: device_quality_label(p.mobile_quality.as_deref()),
                             on_select: {
                                 let p = p.clone();
                                 move |v: Option<String>| {
                                     on_prefs.call(UserPrefs {
-                                        mobile_quality: device_quality_value(v.as_deref()),
+                                        mobile_quality: v,
                                         ..p.clone()
                                     })
                                 }
@@ -1317,9 +1398,17 @@ pub fn ProfileView(
                 div { class: "sec-head",
                     h2 { "История просмотров" }
                 }
-                if shown_history.is_empty() {
+                if let Some(err) = &history_error {
+                    p { class: "err-text", "{err}" }
+                    if let Some(retry) = on_retry_history {
+                        button { class: "chip sm", onclick: move |_| retry.call(()), "Повторить загрузку истории" }
+                    }
+                }
+                if history_loading {
+                    p { class: "muted", "Загружаем историю…" }
+                } else if shown_history.is_empty() && history_error.is_none() {
                     div { class: "panel muted-box", "Пока ничего не смотрели." }
-                } else {
+                } else if !shown_history.is_empty() {
                     div { class: "panel hist-panel",
                         for (i, h) in shown_history.into_iter().enumerate() {
                             {
@@ -1452,6 +1541,7 @@ fn retention_tag(
 }
 
 enum DownloadGroup {
+    Removing(Box<PreloadItem>),
     Movie(Box<PreloadItem>),
     Series { tmdb_id: i64, items: Vec<PreloadItem> },
 }
@@ -1460,6 +1550,10 @@ fn group_profile_downloads(preloads: Vec<PreloadItem>) -> Vec<DownloadGroup> {
     let mut out: Vec<DownloadGroup> = Vec::new();
     let mut tv_idx: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
     for item in preloads {
+        if item.state == PreloadState::Deleted {
+            out.push(DownloadGroup::Removing(Box::new(item)));
+            continue;
+        }
         if item.kind == MediaKind::Tv {
             if let Some(&pos) = tv_idx.get(&item.tmdb_id) {
                 if let DownloadGroup::Series { ref mut items, .. } = out[pos] {

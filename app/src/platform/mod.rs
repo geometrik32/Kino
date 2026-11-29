@@ -17,6 +17,8 @@ pub use native::*;
 #[cfg(target_os = "android")]
 pub(crate) mod android;
 pub mod video;
+#[cfg(all(target_os = "windows", feature = "desktop", not(feature = "mobile")))]
+pub(crate) mod player_window;
 
 /// Allows only `https://` or `tg://` external links without whitespace, control
 /// characters or shell/markup metacharacters.
@@ -131,7 +133,11 @@ pub fn toggle_fullscreen() {
     {
         let win = dioxus::desktop::window();
         let next = win.fullscreen().is_none();
+        #[cfg(target_os = "windows")]
+        player_window::suspend_for_fullscreen();
         win.set_fullscreen(next);
+        #[cfg(target_os = "windows")]
+        player_window::finish_fullscreen_change(win.fullscreen().is_some());
         video::sync_desktop_host();
         let _ = dioxus::document::eval(&format!(
             "window.__kinoDesktopFs = {next}; window.dispatchEvent(new Event('kino-fs'));"
@@ -198,12 +204,19 @@ pub fn player_mode(on: bool) {
     #[cfg(target_os = "android")]
     android::player_mode(on);
     #[cfg(all(feature = "desktop", not(feature = "mobile")))]
-    if !on {
+    {
         let win = dioxus::desktop::window();
-        if win.fullscreen().is_some() {
-            win.set_fullscreen(false);
+        if on {
+            #[cfg(target_os = "windows")]
+            player_window::enter(&win);
+        } else {
+            if win.fullscreen().is_some() {
+                win.set_fullscreen(false);
+            }
+            #[cfg(target_os = "windows")]
+            player_window::leave(&win);
+            let _ = dioxus::document::eval("window.__kinoDesktopFs = false; window.dispatchEvent(new Event('kino-fs'));");
         }
-        let _ = dioxus::document::eval("window.__kinoDesktopFs = false; window.dispatchEvent(new Event('kino-fs'));");
     }
     #[cfg(not(target_os = "android"))]
     {

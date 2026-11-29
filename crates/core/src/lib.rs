@@ -74,6 +74,9 @@ pub struct ProgressUpdate {
     /// Device name for the watch history, e.g. "Телефон" or "Chrome на Windows".
     #[serde(default)]
     pub device: Option<String>,
+    /// Server time at which this playback was opened, to reject updates from a completed viewing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_started_at_ms: Option<i64>,
 }
 
 /// One saved position.
@@ -848,6 +851,9 @@ pub struct TitleState {
     pub kind: MediaKind,
     pub tmdb_id: i64,
     pub status: Option<TitleStatus>,
+    /// Completed viewings of a film, including a first viewing confirmed by a rating or manual mark.
+    #[serde(default)]
+    pub completed_movie_views: i32,
     /// Explicit manual 1–5 star rating on the title itself.
     pub rating: Option<i16>,
     /// Displayed rating (manual or bottom-up arithmetic mean once >=80% below are rated).
@@ -990,12 +996,17 @@ pub struct UserPrefs {
     /// How the releases are sorted: "seeders", "size", "bitrate", "name", "source", "date", "watched".
     #[serde(default)]
     pub sort: Option<String>,
-    /// Default auto-selected quality on desktop ("1080p", "2160p", "720p", "SD", "ask").
-    #[serde(default)]
+    /// Default auto-selected quality on desktop ("1080p", "2160p", "720p", "SD").
+    #[serde(default, deserialize_with = "deserialize_device_quality")]
     pub desktop_quality: Option<String>,
-    /// Default auto-selected quality on phones ("auto", "720p", "SD", "1080p", "ask").
-    #[serde(default)]
+    /// Default auto-selected quality on phones ("auto", "720p", "SD", "1080p", "2160p").
+    #[serde(default, deserialize_with = "deserialize_device_quality")]
     pub mobile_quality: Option<String>,
+}
+
+fn deserialize_device_quality<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    // Older clients can still send the removed mode. Treat it as the default.
+    Ok(Option::<String>::deserialize(d)?.filter(|value| !value.trim().eq_ignore_ascii_case("ask")))
 }
 
 /// Recommended defaults applied to new users and when resetting profile preferences.

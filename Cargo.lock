@@ -3306,6 +3306,7 @@ dependencies = [
  "urlencoding",
  "wasm-bindgen",
  "web-sys",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

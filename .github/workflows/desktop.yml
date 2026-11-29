@@ -75,6 +75,18 @@ jobs:
           Copy-Item $dll.FullName stage/libmpv-2.dll
           Copy-Item target/release/kino-app.exe stage/orel-kino.exe
 
+      - name: Check native playback with the bundled libmpv
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "ffmpeg installation failed" }
+            $env:PATH = "$env:ChocolateyInstall\bin;$env:PATH"
+          }
+          $env:PATH = "$(Resolve-Path stage);$env:PATH"
+          cargo test -p kino-mpv --test playback --locked -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "native playback check failed" }
+
       - name: Installer
         shell: pwsh
         run: |

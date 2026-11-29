@@ -14,6 +14,60 @@ use serde_json::json;
 use sqlx::PgPool;
 
 #[sqlx::test(migrations = "./migrations")]
+async fn logout_revokes_only_the_current_session(pool: PgPool) {
+    let app = test_app(pool);
+    let first = login_ok(&app, ADMIN_TG, None).await;
+    let second = login_ok(&app, ADMIN_TG, None).await;
+    assert_ne!(first.token, second.token);
+    assert_eq!(first.me.id, second.me.id);
+
+    let (status, _) = call(&app, Method::POST, "/api/auth/logout", Some(&first.token), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&app, Method::GET, "/api/me", Some(&first.token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&app, Method::GET, "/api/me", Some(&second.token), None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn release_choice_and_quality_roll_back_together(pool: PgPool) {
+    let app = test_app(pool.clone());
+    let auth = login_ok(&app, ADMIN_TG, None).await;
+    sqlx::query("ALTER TABLE release_device_quality ADD CHECK (quality_key <> '2160p')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let choice = json!({
+        "kind": "movie", "tmdb_id": 603, "season": 0, "episode": 0,
+        "infohash": "a".repeat(40), "quality": "2160p"
+    });
+    let path = "/api/release-choice?is_mobile=false";
+    let (status, _) = call(&app, Method::PUT, path, Some(&auth.token), Some(choice.clone())).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (status, choices) = call(
+        &app,
+        Method::GET,
+        "/api/release-choice/movie/603",
+        Some(&auth.token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(choices, json!([]));
+
+    let mut choice = choice;
+    choice["quality"] = json!("1080p");
+    let (status, _) = call(&app, Method::PUT, path, Some(&auth.token), Some(choice)).await;
+    assert_eq!(status, StatusCode::OK);
+    let preference: String = sqlx::query_scalar("SELECT quality_key FROM release_device_quality WHERE user_id = $1")
+        .bind(auth.me.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(preference, "1080p");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn invite_only_access(pool: PgPool) {
     let app = test_app(pool);
 
@@ -94,6 +148,20 @@ async fn login_widget(pool: PgPool) {
 const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
 
 #[sqlx::test(migrations = "./migrations")]
+async fn removed_device_quality_uses_default(pool: PgPool) {
+    let app = test_app(pool);
+    let viewer = login_ok(&app, ADMIN_TG, None).await;
+    let prefs = json!({"desktop_quality": "ask", "mobile_quality": "720p", "language": "Русский"});
+    let (status, saved) = call(&app, Method::PUT, "/api/prefs", Some(&viewer.token), Some(prefs)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["desktop_quality"], json!(null));
+    assert_eq!(saved["mobile_quality"], "720p");
+    assert_eq!(saved["language"], "Русский");
+    let (_, reloaded) = call(&app, Method::GET, "/api/prefs", Some(&viewer.token), None).await;
+    assert_eq!(reloaded, saved);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn progress_resumes_same_release_on_any_device(pool: PgPool) {
     let app = test_app(pool);
     let phone = login_ok(&app, ADMIN_TG, None).await;
@@ -163,6 +231,72 @@ async fn progress_resumes_same_release_on_any_device(pool: PgPool) {
     )
     .await;
     assert_eq!(body["finished"], true);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn hidden_continue_title_preserves_progress_and_status(pool: PgPool) {
+    let app = test_app(pool);
+    let viewer = login_ok(&app, ADMIN_TG, None).await;
+    let second_device = login_ok(&app, ADMIN_TG, None).await;
+    let (_, invite) = call(&app, Method::POST, "/api/invites", Some(&viewer.token), None).await;
+    let other_viewer = login_ok(&app, 7, invite["code"].as_str()).await;
+    let progress = json!({
+        "kind": "movie", "tmdb_id": 603, "position_sec": 120.0, "duration_sec": 8000.0,
+        "release": { "infohash": HASH, "file_index": 1, "title": "The Matrix 1080p" }
+    });
+    for user in [&viewer, &other_viewer] {
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/api/progress",
+            Some(&user.token),
+            Some(progress.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    for _ in 0..2 {
+        let (status, _) = call(
+            &app,
+            Method::DELETE,
+            "/api/continue/movie/603",
+            Some(&viewer.token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (_, hidden) = call(&app, Method::GET, "/api/continue", Some(&second_device.token), None).await;
+    assert_eq!(hidden, json!([]));
+    let (_, other_list) = call(&app, Method::GET, "/api/continue", Some(&other_viewer.token), None).await;
+    assert_eq!(other_list.as_array().unwrap().len(), 1);
+    let (_, state) = call(
+        &app,
+        Method::GET,
+        "/api/title/movie/603/state",
+        Some(&viewer.token),
+        None,
+    )
+    .await;
+    assert_eq!(state["status"], "watching");
+    let (_, saved) = call(&app, Method::GET, "/api/progress/movie/603", Some(&viewer.token), None).await;
+    assert_eq!(saved[0]["position_sec"], 120.0);
+    assert_eq!(saved[0]["release"]["infohash"], HASH);
+
+    let mut resumed = progress;
+    resumed["position_sec"] = json!(150.0);
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        "/api/progress",
+        Some(&second_device.token),
+        Some(resumed),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, visible) = call(&app, Method::GET, "/api/continue", Some(&viewer.token), None).await;
+    assert_eq!(visible[0]["last"]["position_sec"], 150.0);
 }
 
 #[sqlx::test(migrations = "./migrations")]

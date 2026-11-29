@@ -344,13 +344,91 @@ fn progress_from_row(row: &sqlx::postgres::PgRow) -> Result<Progress, sqlx::Erro
     })
 }
 
+pub struct ProgressSave {
+    pub progress: Progress,
+    pub accepted: bool,
+    pub newly_finished: bool,
+}
+
 /// Saves the player position. A release given here replaces the stored one;
 /// `None` keeps whatever was stored.
-pub async fn save_progress(pool: &PgPool, user_id: i64, u: &ProgressUpdate) -> Result<Progress, sqlx::Error> {
+pub async fn save_progress(pool: &PgPool, user_id: i64, u: &ProgressUpdate) -> Result<ProgressSave, sqlx::Error> {
     let (season, episode) = match u.kind {
         MediaKind::Movie => (0, 0),
         MediaKind::Tv => (u.season, u.episode),
     };
+    let mut tx = pool.begin().await?;
+    let finished = is_finished(u.position_sec, u.duration_sec);
+    if u.kind == MediaKind::Movie {
+        sqlx::query(
+            "INSERT INTO title_state (user_id, media_kind, tmdb_id) VALUES ($1, 'movie', $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(u.tmdb_id)
+        .execute(&mut *tx)
+        .await?;
+        let (completed, closed_at): (i32, Option<i64>) = sqlx::query_as(
+            "SELECT completed_movie_views, movie_closed_at_ms FROM title_state
+             WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = $2 FOR UPDATE",
+        )
+        .bind(user_id)
+        .bind(u.tmdb_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let previous = sqlx::query(&format!(
+            "SELECT {PROGRESS_COLUMNS} FROM watch_progress
+             WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = $2 AND season = 0 AND episode = 0"
+        ))
+        .bind(user_id)
+        .bind(u.tmdb_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(previous) = previous {
+            let progress = progress_from_row(&previous)?;
+            let stale_playback = closed_at.is_some_and(|closed_at| {
+                u.playback_started_at_ms.is_none_or(|started_at| started_at <= closed_at)
+            });
+            let repeat_needs_start = progress.finished
+                && (u.playback_started_at_ms.is_none() || finished || u.position_sec < 1.0);
+            if stale_playback || repeat_needs_start {
+                tx.commit().await?;
+                return Ok(ProgressSave { progress, accepted: false, newly_finished: false });
+            }
+        } else if completed > 0 && (u.playback_started_at_ms.is_none() || u.position_sec < 1.0 || finished) {
+            // Legacy watched state may have no saved position. Do not count a repeat until it starts.
+            tx.commit().await?;
+            return Ok(ProgressSave {
+                progress: Progress {
+                    kind: u.kind,
+                    tmdb_id: u.tmdb_id,
+                    season,
+                    episode,
+                    position_sec: 0.0,
+                    duration_sec: 0.0,
+                    finished: true,
+                    release: None,
+                    updated_at: Utc::now(),
+                },
+                accepted: false,
+                newly_finished: false,
+            });
+        }
+        sqlx::query(
+            "UPDATE title_state
+             SET status = CASE WHEN $3 THEN 'watched' ELSE 'watching' END,
+                 completed_movie_views = completed_movie_views + $3::int,
+                 movie_closed_at_ms = CASE WHEN $3 THEN $4 ELSE movie_closed_at_ms END,
+                 updated_at = now()
+             WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = $2",
+        )
+        .bind(user_id)
+        .bind(u.tmdb_id)
+        .bind(finished)
+        .bind(Utc::now().timestamp_millis())
+        .execute(&mut *tx)
+        .await?;
+    }
     let row = sqlx::query(&format!(
         "INSERT INTO watch_progress
            (user_id, media_kind, tmdb_id, season, episode, position_sec, duration_sec, finished,
@@ -359,7 +437,7 @@ pub async fn save_progress(pool: &PgPool, user_id: i64, u: &ProgressUpdate) -> R
          ON CONFLICT (user_id, media_kind, tmdb_id, season, episode) DO UPDATE SET
            position_sec = EXCLUDED.position_sec,
            duration_sec = CASE WHEN EXCLUDED.duration_sec > 0 THEN EXCLUDED.duration_sec ELSE watch_progress.duration_sec END,
-           finished = watch_progress.finished OR EXCLUDED.finished,
+           finished = EXCLUDED.finished OR (EXCLUDED.media_kind = 'tv' AND watch_progress.finished),
            release_infohash = COALESCE(EXCLUDED.release_infohash, watch_progress.release_infohash),
            release_file = COALESCE(EXCLUDED.release_file, watch_progress.release_file),
            release_title = CASE WHEN EXCLUDED.release_infohash IS NULL
@@ -374,19 +452,21 @@ pub async fn save_progress(pool: &PgPool, user_id: i64, u: &ProgressUpdate) -> R
     .bind(episode)
     .bind(u.position_sec)
     .bind(u.duration_sec)
-    .bind(is_finished(u.position_sec, u.duration_sec))
+    .bind(finished)
     .bind(u.release.as_ref().map(|r| r.infohash.as_str()))
     .bind(u.release.as_ref().map(|r| r.file_index))
     .bind(u.release.as_ref().and_then(|r| r.title.as_deref()))
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
-    record_history(pool, user_id, u, season, episode).await?;
-    progress_from_row(&row)
+    record_history(&mut tx, user_id, u, season, episode).await?;
+    let progress = progress_from_row(&row)?;
+    tx.commit().await?;
+    Ok(ProgressSave { progress, accepted: true, newly_finished: finished })
 }
 
 /// Extends the current viewing session, or starts a new one after a 30-minute break.
 async fn record_history(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     user_id: i64,
     u: &ProgressUpdate,
     season: i32,
@@ -406,7 +486,7 @@ async fn record_history(
     .bind(episode)
     .bind(u.position_sec)
     .bind(u.device.as_deref())
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     if updated.rows_affected() == 0 {
         sqlx::query(
@@ -421,7 +501,7 @@ async fn record_history(
         .bind(episode)
         .bind(u.position_sec)
         .bind(u.device.as_deref())
-        .execute(pool)
+        .execute(conn)
         .await?;
     }
     Ok(())
@@ -448,32 +528,46 @@ pub async fn title_progress(
 
 /// After 60 days without progress, "Continue watching" marks the card as stale.
 pub const STALE_AFTER: chrono::Duration = chrono::Duration::days(60);
-/// After another 60 days (120 days total without activity), `watching` titles automatically become "Брошено".
+/// After 120 days without activity, the current viewing expires.
 pub const AUTO_DROP_AFTER: chrono::Duration = chrono::Duration::days(120);
 
-/// Moves stale `watching` titles (no activity for 120 days) to `dropped` ("Брошено").
+/// Expires inactive titles, restoring watched films and clearing the abandoned repeat position.
 pub async fn auto_drop_stale_titles(pool: &PgPool) -> Result<u64, sqlx::Error> {
     let days = AUTO_DROP_AFTER.num_days() as i32;
-    let res = sqlx::query(
-        "UPDATE title_state ts
-         SET status = 'dropped', updated_at = now()
-         WHERE ts.status = 'watching'
-           AND GREATEST(
-               ts.updated_at,
-               COALESCE(
-                   (SELECT MAX(wp.updated_at)
-                    FROM watch_progress wp
-                    WHERE wp.user_id = ts.user_id
-                      AND wp.media_kind = ts.media_kind
-                      AND wp.tmdb_id = ts.tmdb_id),
-                   ts.updated_at
-               )
-           ) < now() - make_interval(days => $1)",
+    let count: i64 = sqlx::query_scalar(
+        "WITH expired AS (
+             UPDATE title_state ts
+             SET status = CASE WHEN ts.media_kind = 'movie' AND ts.completed_movie_views > 0
+                               THEN 'watched' ELSE 'dropped' END,
+                 movie_closed_at_ms = CASE WHEN ts.media_kind = 'movie' AND ts.completed_movie_views > 0
+                     THEN floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint ELSE ts.movie_closed_at_ms END,
+                 updated_at = now()
+             WHERE ts.status = 'watching'
+               AND GREATEST(
+                   ts.updated_at,
+                   COALESCE(
+                       (SELECT MAX(wp.updated_at)
+                        FROM watch_progress wp
+                        WHERE wp.user_id = ts.user_id
+                          AND wp.media_kind = ts.media_kind
+                          AND wp.tmdb_id = ts.tmdb_id),
+                       ts.updated_at
+                   )
+               ) < now() - make_interval(days => $1)
+             RETURNING user_id, media_kind, tmdb_id, status
+         ), reset_rewatches AS (
+             UPDATE watch_progress wp
+             SET position_sec = 0, finished = TRUE, updated_at = now()
+             FROM expired e
+             WHERE e.media_kind = 'movie' AND e.status = 'watched'
+               AND wp.user_id = e.user_id AND wp.media_kind = e.media_kind AND wp.tmdb_id = e.tmdb_id
+         )
+         SELECT count(*) FROM expired",
     )
     .bind(days)
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
-    Ok(res.rows_affected())
+    Ok(count as u64)
 }
 
 /// "Continue watching": the latest position per title, newest first.
@@ -490,6 +584,10 @@ pub async fn continue_watching(pool: &PgPool, user_id: i64, limit: i64) -> Resul
              SELECT 1 FROM title_state ts
              WHERE ts.user_id = $1 AND ts.media_kind = latest.media_kind AND ts.tmdb_id = latest.tmdb_id
                AND ts.status IN ('dropped', 'watched', 'waiting_episode', 'waiting_release'))
+           AND NOT EXISTS (
+             SELECT 1 FROM hidden_continue_titles h
+             WHERE h.user_id = $1 AND h.media_kind = latest.media_kind AND h.tmdb_id = latest.tmdb_id
+               AND h.hidden_at >= latest.updated_at)
          ORDER BY updated_at DESC LIMIT $2"
     ))
     .bind(user_id)
@@ -509,6 +607,26 @@ pub async fn continue_watching(pool: &PgPool, user_id: i64, limit: i64) -> Resul
             })
         })
         .collect()
+}
+
+/// Hide a title from the continue list until another playback saves progress.
+pub async fn hide_continue_title(
+    pool: &PgPool,
+    user_id: i64,
+    kind: MediaKind,
+    tmdb_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO hidden_continue_titles (user_id, media_kind, tmdb_id)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (user_id, media_kind, tmdb_id) DO UPDATE SET hidden_at = EXCLUDED.hidden_at",
+    )
+    .bind(user_id)
+    .bind(kind.as_str())
+    .bind(tmdb_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// "Хочу посмотреть": titles with status `want`.
@@ -570,8 +688,8 @@ fn quality_key_of(c: &ReleaseChoiceUpdate) -> String {
 }
 
 /// Remembers the release picked for a film, series, season or episode under its quality bucket.
-pub async fn save_release_choice(
-    pool: &PgPool,
+pub async fn save_release_choice<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     user_id: i64,
     c: &ReleaseChoiceUpdate,
 ) -> Result<ReleaseChoice, sqlx::Error> {
@@ -599,7 +717,7 @@ pub async fn save_release_choice(
     .bind(c.title.as_deref())
     .bind(c.quality.as_deref())
     .bind(c.voice.as_deref())
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     Ok(ReleaseChoice {
         release: stored,
@@ -719,8 +837,8 @@ pub async fn release_pickers(
     Ok(map)
 }
 
-pub async fn save_device_quality(
-    pool: &PgPool,
+pub async fn save_device_quality<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     user_id: i64,
     (kind, tmdb_id, season, episode): (MediaKind, i64, i32, i32),
     device_kind: &str,
@@ -740,7 +858,7 @@ pub async fn save_device_quality(
     .bind(episode)
     .bind(device_kind)
     .bind(quality_key)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }

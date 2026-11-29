@@ -60,11 +60,7 @@ where
 }
 
 /// Checks "Жду" titles (movies and unreleased series) and transitions released ones to "Хочу посмотреть", notifying the user.
-pub async fn check_released_movies<F, Fut>(state: &AppState, send: F) -> anyhow::Result<usize>
-where
-    F: Fn(i64, String, String) -> Fut,
-    Fut: Future<Output = anyhow::Result<()>>,
-{
+pub async fn check_released_movies(state: &AppState) -> anyhow::Result<usize> {
     let msk = FixedOffset::east_opt(3 * 3600).expect("UTC+3");
     let today = Utc::now().with_timezone(&msk).format("%Y-%m-%d").to_string();
     let rows = sqlx::query(
@@ -88,18 +84,23 @@ where
             continue;
         };
         if !d.is_unreleased(&today) {
-            userdata::set_status(&state.pool, user_id, kind, tmdb_id, Some(TitleStatus::Want)).await?;
-            let noun = match kind {
-                MediaKind::Movie => "фильм",
-                MediaKind::Tv => "сериал",
-            };
-            let text = format!("Вышел {noun} «{}», который вы ждали.", d.summary.title);
-            let open_url = format!("{}/?open={}_{tmdb_id}", state.config.public_url, kind.as_str());
-            if let Err(e) = send(telegram_id, text, open_url).await {
-                tracing::warn!(error = %e, user = user_id, "release notification failed");
-            } else {
-                sent += 1;
-            }
+            let queued = sqlx::query(
+                "WITH moved AS (
+                    UPDATE title_state SET status = 'want', updated_at = now()
+                    WHERE user_id = $1 AND media_kind = $2 AND tmdb_id = $3 AND status = 'waiting_release'
+                    RETURNING user_id
+                )
+                INSERT INTO telegram_notification (telegram_id, media_kind, tmdb_id, title)
+                 SELECT $4::bigint, $2, $3, $5 FROM moved WHERE $4::bigint > 0",
+            )
+            .bind(user_id)
+            .bind(kind.as_str())
+            .bind(tmdb_id)
+            .bind(telegram_id)
+            .bind(&d.summary.title)
+            .execute(&state.pool)
+            .await?;
+            sent += queued.rows_affected() as usize;
         }
     }
     Ok(sent)
@@ -108,6 +109,7 @@ where
 /// Removes preloads and expired partial episodes past their removal time, with their files once nobody
 /// else keeps the same release.
 pub async fn expire_preloads(state: &AppState) -> anyhow::Result<usize> {
+    let _operation = state.media.preload_operations.lock().await;
     let mut removed = 0usize;
     let due_eps = userdata::preload_episodes_due(&state.pool).await?;
     let mut affected_hashes: Vec<String> = Vec::new();
@@ -119,20 +121,8 @@ pub async fn expire_preloads(state: &AppState) -> anyhow::Result<usize> {
         removed += 1;
     }
     for hash in affected_hashes {
-        match userdata::preload_in_use(&state.pool, &hash).await {
-            Ok(false) => {
-                if let Some(qbit) = &state.media.qbit {
-                    if let Err(e) = qbit.delete(&hash).await {
-                        tracing::warn!(error = %e, infohash = hash, "could not delete expired partial preload");
-                    }
-                }
-            }
-            Ok(true) => {
-                if let Err(e) = sync_qbit_file_priorities(state, &hash).await {
-                    tracing::warn!(error = %e, infohash = hash, "could not update qBittorrent file priorities");
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "preload lookup failed"),
+        if let Err(error) = reconcile_preload_cleanup(state, &hash).await {
+            tracing::warn!(%error, "expired preload cleanup will retry");
         }
     }
 
@@ -179,18 +169,88 @@ pub async fn prune_sources(state: &AppState) -> anyhow::Result<u64> {
     Ok(done.rows_affected())
 }
 
-/// Deletes a release from the downloader unless another preload still uses it.
-pub async fn remove_files(state: &AppState, infohash: &str) {
-    let Some(qbit) = &state.media.qbit else { return };
-    match userdata::preload_in_use(&state.pool, infohash).await {
-        Ok(false) => {
-            if let Err(e) = qbit.delete(infohash).await {
-                tracing::warn!(error = %e, infohash, "could not delete the preloaded files");
+/// A completed clean-up either removes the unowned torrent or preserves other users' files.
+pub(crate) async fn reconcile_preload_cleanup(state: &AppState, hash: &str) -> anyhow::Result<()> {
+    if let Some(qbit) = &state.media.qbit {
+        if userdata::preload_in_use(&state.pool, hash).await? {
+            sync_qbit_file_priorities(state, hash).await?;
+        } else if state.sync.has_playing_hash(hash) {
+            return Ok(());
+        } else {
+            qbit.delete(hash).await?;
+        }
+    }
+    sqlx::query("DELETE FROM preload_cleanup WHERE infohash = $1")
+        .bind(hash)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct PendingPreload {
+    user_id: i64,
+    infohash: String,
+    media_kind: String,
+    tmdb_id: i64,
+    season: i32,
+    episode: i32,
+    title: Option<String>,
+}
+
+pub async fn reconcile_preloads(state: &AppState) -> anyhow::Result<()> {
+    let _operation = state.media.preload_operations.lock().await;
+    if let Some(qbit) = &state.media.qbit {
+        let pending: Vec<PendingPreload> = sqlx::query_as(
+            "UPDATE preload_submission SET checked_at = now()
+             WHERE (user_id, infohash, season, episode) IN (
+                 SELECT user_id, infohash, season, episode FROM preload_submission ORDER BY checked_at LIMIT 32
+             )
+             RETURNING user_id, infohash, media_kind, tmdb_id, season, episode, title",
+        )
+        .fetch_all(&state.pool)
+        .await?;
+        if !pending.is_empty() {
+            let hashes: Vec<_> = pending.iter().map(|p| p.infohash.clone()).collect();
+            let accepted = qbit.info(&hashes).await?;
+            for p in pending {
+                if !accepted
+                    .iter()
+                    .any(|i| i.hash.eq_ignore_ascii_case(&p.infohash) && !i.failed())
+                {
+                    continue;
+                }
+                let Some(kind) = MediaKind::parse(&p.media_kind) else {
+                    continue;
+                };
+                let request = kino_core::PreloadRequest {
+                    kind,
+                    tmdb_id: p.tmdb_id,
+                    season: p.season,
+                    episode: p.episode,
+                    infohash: p.infohash,
+                    title: p.title,
+                };
+                userdata::preload_add(&state.pool, p.user_id, &request).await?;
+                sync_qbit_file_priorities(state, &request.infohash).await?;
+                qbit.start(&request.infohash).await?;
+                userdata::clear_preload_submission(&state.pool, p.user_id, &request).await?;
             }
         }
-        Ok(true) => {}
-        Err(e) => tracing::warn!(error = %e, "preload lookup failed"),
     }
+    let hashes: Vec<String> = sqlx::query_scalar(
+        "UPDATE preload_cleanup SET checked_at = now()
+         WHERE infohash IN (SELECT infohash FROM preload_cleanup ORDER BY checked_at LIMIT 32)
+         RETURNING infohash",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    for hash in hashes {
+        if let Err(error) = reconcile_preload_cleanup(state, &hash).await {
+            tracing::warn!(%error, "preload cleanup will retry");
+        }
+    }
+    Ok(())
 }
 
 /// Aligns qBittorrent's file priorities for `hash` with all active `preload` / `preload_episode` rows.
@@ -290,9 +350,7 @@ pub async fn sync_preloads(state: &AppState) -> anyhow::Result<()> {
     #[derive(Default)]
     struct ReadyGroup {
         users: Vec<i64>,
-        tg_users: Vec<(i64, i64)>,
         raw_title: Option<String>,
-        size_bytes: Option<i64>,
     }
     let mut ready_groups: HashMap<(MediaKind, i64, i32, i32, String), ReadyGroup> = HashMap::new();
 
@@ -362,14 +420,9 @@ pub async fn sync_preloads(state: &AppState) -> anyhow::Result<()> {
                     if !grp.users.contains(&row.user_id) {
                         grp.users.push(row.user_id);
                     }
-                    if !grp.tg_users.iter().any(|&(uid, _)| uid == row.user_id) {
-                        grp.tg_users.push((row.user_id, row.telegram_id));
-                    }
+
                     if grp.raw_title.is_none() {
                         grp.raw_title = row.title.clone();
-                    }
-                    if grp.size_bytes.is_none() {
-                        grp.size_bytes = tor_size;
                     }
                 }
                 continue;
@@ -421,14 +474,9 @@ pub async fn sync_preloads(state: &AppState) -> anyhow::Result<()> {
                     if !grp.users.contains(&row.user_id) {
                         grp.users.push(row.user_id);
                     }
-                    if !grp.tg_users.iter().any(|&(uid, _)| uid == row.user_id) {
-                        grp.tg_users.push((row.user_id, row.telegram_id));
-                    }
+
                     if grp.raw_title.is_none() {
                         grp.raw_title = row.title.clone();
-                    }
-                    if grp.size_bytes.is_none() {
-                        grp.size_bytes = tor_size;
                     }
                 }
             } else {
@@ -519,14 +567,9 @@ pub async fn sync_preloads(state: &AppState) -> anyhow::Result<()> {
                         if !grp.users.contains(&row.user_id) {
                             grp.users.push(row.user_id);
                         }
-                        if !grp.tg_users.iter().any(|&(uid, _)| uid == row.user_id) {
-                            grp.tg_users.push((row.user_id, row.telegram_id));
-                        }
+
                         if grp.raw_title.is_none() {
                             grp.raw_title = row.title.clone();
-                        }
-                        if grp.size_bytes.is_none() {
-                            grp.size_bytes = ep_sz;
                         }
                     }
                 }
@@ -576,46 +619,22 @@ pub async fn sync_preloads(state: &AppState) -> anyhow::Result<()> {
             quality.as_deref(),
             voice.as_deref(),
         );
-        spawn_preload_ready_telegram(
-            state,
-            PreloadReadyTelegramJob {
-                recipients: grp.tg_users,
-                kind,
-                tmdb_id,
-                season,
-                episode,
-                infohash: hash,
-                raw_title: grp.raw_title,
-                quality,
-                voice,
-                size_bytes: grp.size_bytes,
-            },
-        );
     }
 
     *state.media.preload_telemetry.write().await = telemetry_updates;
     if has_ready_tv {
         state.media.segment_notify.notify_one();
+        let notify_state = state.clone();
+        tokio::spawn(async move {
+            if let Err(error) = deliver_pending_telegram(&notify_state).await {
+                tracing::warn!(%error, "telegram notification delivery failed");
+            }
+        });
     }
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-struct PreloadReadyTelegramJob {
-    recipients: Vec<(i64, i64)>,
-    kind: MediaKind,
-    tmdb_id: i64,
-    season: i32,
-    episode: i32,
-    infohash: String,
-    raw_title: Option<String>,
-    quality: Option<String>,
-    voice: Option<String>,
-    size_bytes: Option<i64>,
-}
-
 const CATALOG_NOTIFY_TIMEOUT: Duration = Duration::from_secs(8);
-const TELEGRAM_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(6)];
 
 fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -721,19 +740,6 @@ pub fn format_preload_ready_episode_message(
     text
 }
 
-fn spawn_preload_ready_telegram(state: &AppState, job: PreloadReadyTelegramJob) {
-    let Some(api_base) = state.config.telegram_api_url.clone() else {
-        return;
-    };
-    if state.config.bot_token.trim().is_empty() || job.recipients.is_empty() {
-        return;
-    }
-    let state = state.clone();
-    tokio::spawn(async move {
-        send_preload_ready_telegram(&state, &api_base, job).await;
-    });
-}
-
 fn preload_ready_open_url_with_episode(
     public_url: &str,
     kind: MediaKind,
@@ -758,99 +764,111 @@ fn preload_ready_open_url(public_url: &str, kind: MediaKind, tmdb_id: i64, seaso
     preload_ready_open_url_with_episode(public_url, kind, tmdb_id, season, 0, infohash)
 }
 
-async fn send_preload_ready_telegram(state: &AppState, api_base: &str, job: PreloadReadyTelegramJob) {
-    let catalog_title =
-        match tokio::time::timeout(CATALOG_NOTIFY_TIMEOUT, state.catalog.details(job.kind, job.tmdb_id)).await {
-            Ok(Ok(d)) => {
-                let trimmed = d.summary.title.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_owned())
-            }
-            Ok(Err(e)) => {
-                tracing::debug!(error = %e, tmdb_id = job.tmdb_id, "catalog lookup failed for preload notification");
-                None
-            }
-            Err(_) => {
-                tracing::debug!(
-                    tmdb_id = job.tmdb_id,
-                    "catalog lookup timed out for preload notification"
-                );
-                None
-            }
-        };
-    let text = format_preload_ready_episode_message(
-        job.kind,
-        job.season,
-        job.episode,
-        catalog_title.as_deref(),
-        job.raw_title.as_deref(),
-        job.quality.as_deref(),
-        job.voice.as_deref(),
-        job.size_bytes,
-    );
-    let open_url = preload_ready_open_url_with_episode(
-        &state.config.public_url,
-        job.kind,
-        job.tmdb_id,
-        job.season,
-        job.episode,
-        &job.infohash,
-    );
-    for (user_id, telegram_id) in job.recipients {
-        if telegram_id <= 0 {
-            continue;
-        }
-        let mut attempt = 0usize;
-        loop {
-            match telegram_send_inner(
-                &state.telegram,
-                api_base,
-                &state.config.bot_token,
-                telegram_id,
-                &text,
-                &open_url,
-                "▶ Смотреть",
-                Some("HTML"),
-            )
-            .await
-            {
-                Ok(()) => {
-                    tracing::info!(
-                        user = user_id,
-                        telegram_id,
-                        kind = job.kind.as_str(),
-                        tmdb_id = job.tmdb_id,
-                        season = job.season,
-                        episode = job.episode,
-                        "sent preload-ready telegram notification"
-                    );
-                    break;
-                }
-                Err(SendError::Transient(e)) if attempt < TELEGRAM_RETRY_DELAYS.len() => {
-                    let delay = TELEGRAM_RETRY_DELAYS[attempt];
-                    attempt += 1;
-                    tracing::debug!(
-                        error = %e,
-                        user = user_id,
-                        telegram_id,
-                        attempt,
-                        "retrying preload-ready telegram message"
-                    );
-                    tokio::time::sleep(delay).await;
-                }
-                Err(SendError::Permanent(e) | SendError::Transient(e)) => {
-                    tracing::warn!(
-                        error = %e,
-                        user = user_id,
-                        telegram_id,
-                        kind = job.kind.as_str(),
-                        tmdb_id = job.tmdb_id,
-                        "preload-ready telegram message failed"
-                    );
-                    break;
-                }
-            }
-        }
+#[derive(sqlx::FromRow)]
+struct TelegramNotification {
+    id: i64,
+    telegram_id: i64,
+    media_kind: String,
+    tmdb_id: i64,
+    season: i32,
+    episode: i32,
+    infohash: Option<String>,
+    title: Option<String>,
+    size_bytes: Option<i64>,
+}
+
+pub async fn deliver_pending_telegram(state: &AppState) -> anyhow::Result<()> {
+    let Some(api_base) = &state.config.telegram_api_url else {
+        return Ok(());
+    };
+    if state.config.bot_token.trim().is_empty() {
+        return Ok(());
     }
+    for _ in 0..16 {
+        let mut tx = state.pool.begin().await?;
+        let next: Option<TelegramNotification> = sqlx::query_as(
+            "SELECT id, telegram_id, media_kind, tmdb_id, season, episode, infohash, title, size_bytes
+             FROM telegram_notification WHERE next_attempt_at <= now()
+             ORDER BY next_attempt_at, id LIMIT 1 FOR UPDATE SKIP LOCKED",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(job) = next else { break };
+        let kind =
+            MediaKind::parse(&job.media_kind).ok_or_else(|| anyhow::anyhow!("invalid notification media kind"))?;
+        let (text, url, label, parse_mode) = if let Some(hash) = &job.infohash {
+            let title = tokio::time::timeout(CATALOG_NOTIFY_TIMEOUT, state.catalog.details(kind, job.tmdb_id))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|d| d.summary.title);
+            let release = job.title.as_deref().map(crate::torrent::title::parse_title);
+            let msg = format_preload_ready_episode_message(
+                kind,
+                job.season,
+                job.episode,
+                title.as_deref(),
+                job.title.as_deref(),
+                release.as_ref().map(|r| r.quality.as_str()),
+                release.as_ref().map(|r| r.voice.as_str()).filter(|v| !v.is_empty()),
+                job.size_bytes,
+            );
+            let url = preload_ready_open_url_with_episode(
+                &state.config.public_url,
+                kind,
+                job.tmdb_id,
+                job.season,
+                job.episode,
+                hash,
+            );
+            (msg, url, "▶ Смотреть", Some("HTML"))
+        } else {
+            let noun = if kind == MediaKind::Movie {
+                "фильм"
+            } else {
+                "сериал"
+            };
+            let title = job.title.as_deref().unwrap_or_default();
+            let msg = format!("Вышел {noun} «{title}», который вы ждали.");
+            let url = format!("{}/?open={}_{}", state.config.public_url, kind.as_str(), job.tmdb_id);
+            (msg, url, "Смотреть", None)
+        };
+        let result = telegram_send_inner(
+            &state.telegram,
+            api_base,
+            &state.config.bot_token,
+            job.telegram_id,
+            &text,
+            &url,
+            label,
+            parse_mode,
+        )
+        .await;
+        match result {
+            Err(SendError::Transient(error)) => {
+                tracing::warn!(%error, notification = job.id, "Telegram delivery will retry");
+                sqlx::query(
+                    "UPDATE telegram_notification SET attempts = LEAST(attempts + 1, 7),
+                     next_attempt_at = now() + make_interval(secs => LEAST(3600, 30 * (1 << attempts)))
+                     WHERE id = $1",
+                )
+                .bind(job.id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            result => {
+                if let Err(SendError::Permanent(error)) = result {
+                    tracing::warn!(%error, notification = job.id, "Telegram delivery permanently rejected");
+                }
+                sqlx::query("DELETE FROM telegram_notification WHERE id = $1")
+                    .bind(job.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -915,6 +933,7 @@ pub async fn telegram_send(
 
 /// Runs the jobs forever: preload expiry hourly, the episode check every `every`.
 pub fn spawn(state: AppState, every: Duration) {
+    crate::popular_movies::spawn(&state);
     let client = crate::config::http_client(state.config.telegram_proxy.as_deref(), Duration::from_secs(30))
         .unwrap_or_else(|e| {
             tracing::error!(error = %e, "TELEGRAM_PROXY is wrong, sending to Telegram directly");
@@ -930,6 +949,16 @@ pub fn spawn(state: AppState, every: Duration) {
     );
     let sync_state = state.clone();
     let seg_state = state.clone();
+    let notify_state = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tick.tick().await;
+            if let Err(error) = deliver_pending_telegram(&notify_state).await {
+                tracing::warn!(%error, "telegram notification queue failed");
+            }
+        }
+    });
     tokio::spawn(async move {
         // Brief grace delay on startup so initial HTTP traffic settles before analyzing ready disk files.
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -946,6 +975,9 @@ pub fn spawn(state: AppState, every: Duration) {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
             tick.tick().await;
+            if let Err(e) = reconcile_preloads(&sync_state).await {
+                tracing::warn!(error = %e, "preload reconciliation failed");
+            }
             if let Err(e) = sync_preloads(&sync_state).await {
                 tracing::warn!(error = %e, "preload progress update failed");
             }
@@ -965,11 +997,17 @@ pub fn spawn(state: AppState, every: Duration) {
                 Err(e) => tracing::warn!(error = %e, "pruning old releases failed"),
             }
             match crate::db::auto_drop_stale_titles(&state.pool).await {
-                Ok(n) if n > 0 => tracing::info!(dropped = n, "stale watching titles auto-dropped"),
+                Ok(n) if n > 0 => tracing::info!(expired = n, "stale viewing sessions expired"),
                 Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "auto-dropping stale titles failed"),
+                Err(e) => tracing::warn!(error = %e, "expiring stale viewing sessions failed"),
             }
             state.media.pause_cache.prune().await;
+            if let Err(error) = sqlx::query("DELETE FROM revoked_session WHERE expires_at <= now()")
+                .execute(&state.pool)
+                .await
+            {
+                tracing::warn!(%error, "could not prune expired session revocations");
+            }
             since_check += Duration::from_secs(3600);
             if since_check >= every {
                 since_check = Duration::ZERO;
@@ -982,7 +1020,7 @@ pub fn spawn(state: AppState, every: Duration) {
                     Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "new-episode check failed"),
                 }
-                match check_released_movies(&state, &send).await {
+                match check_released_movies(&state).await {
                     Ok(n) if n > 0 => tracing::info!(sent = n, "movie-release notifications"),
                     Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "movie-release check failed"),

@@ -4,7 +4,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 #[derive(Serialize, Deserialize)]
 struct Claims {
@@ -12,6 +12,8 @@ struct Claims {
     uid: i64,
     /// Expiry, unix seconds.
     exp: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nonce: Option<u64>,
 }
 
 fn mac(secret: &[u8], payload: &str) -> Hmac<Sha256> {
@@ -24,6 +26,7 @@ pub fn issue(secret: &[u8], user_id: i64, expires_at: DateTime<Utc>) -> String {
     let claims = Claims {
         uid: user_id,
         exp: expires_at.timestamp(),
+        nonce: Some(rand::random()),
     };
     let payload = B64.encode(serde_json::to_vec(&claims).expect("claims serialize"));
     let sig = B64.encode(mac(secret, &payload).finalize().into_bytes());
@@ -31,12 +34,22 @@ pub fn issue(secret: &[u8], user_id: i64, expires_at: DateTime<Utc>) -> String {
 }
 
 /// Returns the user id when the token is authentic and not expired.
+#[cfg(test)]
 pub fn verify(secret: &[u8], token: &str, now: DateTime<Utc>) -> Option<i64> {
+    verified_session(secret, token, now).map(|(id, _)| id)
+}
+
+pub fn verified_session(secret: &[u8], token: &str, now: DateTime<Utc>) -> Option<(i64, DateTime<Utc>)> {
     let (payload, sig) = token.split_once('.')?;
     let sig = B64.decode(sig).ok()?;
     mac(secret, payload).verify_slice(&sig).ok()?;
     let claims: Claims = serde_json::from_slice(&B64.decode(payload).ok()?).ok()?;
-    (claims.exp > now.timestamp()).then_some(claims.uid)
+    let expires_at = DateTime::from_timestamp(claims.exp, 0)?;
+    (expires_at > now).then_some((claims.uid, expires_at))
+}
+
+pub fn fingerprint(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
 }
 
 #[cfg(test)]

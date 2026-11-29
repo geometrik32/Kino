@@ -30,6 +30,7 @@ use super::{
         rank_shelves, ShelfMeta, UserTaste, INITIAL_HOME_ROWS,
     },
     split_query_year, year_of, yo_query_variants, Catalog, CatalogError, RandomMovieFilter, RandomMoviePick,
+    POPULAR_MOVIES_SHELF,
 };
 
 const API: &str = "https://api.themoviedb.org/3";
@@ -411,6 +412,15 @@ impl TmdbCatalog {
         page: u32,
         taste: &UserTaste,
     ) -> Result<(Vec<TitleSummary>, u32, bool), CatalogError> {
+        if spec.meta.id == POPULAR_MOVIES_SHELF {
+            if let Some(movies) = &taste.popular_movies {
+                return Ok(crate::popular_movies::page(
+                    movies,
+                    &taste.excluded,
+                    page.clamp(1, MAX_SHELF_PAGE),
+                ));
+            }
+        }
         let mut page_num = page.clamp(1, MAX_SHELF_PAGE);
         let (raw, mut has_more) = self.fetch_shelf_raw(spec, page_num).await?;
         let mut items = filter_excluded(raw, &taste.excluded);
@@ -1064,7 +1074,7 @@ const TMDB_SHELVES: &[TmdbShelf] = &[
     },
     TmdbShelf {
         meta: ShelfMeta {
-            id: "trending_movie",
+            id: POPULAR_MOVIES_SHELF,
             title: "Популярные фильмы",
             subtitle: None,
             categories: &["for_you", "movies"],
@@ -1494,7 +1504,11 @@ fn find_tmdb_shelf(id: &str) -> Option<&'static TmdbShelf> {
 impl Catalog for TmdbCatalog {
     async fn home_for(&self, taste: &UserTaste) -> Result<HomeFeed, CatalogError> {
         let metas: Vec<ShelfMeta> = TMDB_SHELVES.iter().map(|s| s.meta).collect();
-        let ranked = rank_shelves(&metas, taste);
+        let mut ranked = rank_shelves(&metas, taste);
+        if let Some(movies) = &taste.popular_movies {
+            let has_popular_movies = movies.iter().any(|movie| movie.is_visible(&taste.excluded));
+            ranked.retain(|meta| meta.id != POPULAR_MOVIES_SHELF || has_popular_movies);
+        }
         let initial_needed = INITIAL_HOME_ROWS.saturating_sub(taste.personal_rows.len());
 
         let (initial_metas, deferred_metas) = ranked.split_at(initial_needed.min(ranked.len()));

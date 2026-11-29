@@ -50,6 +50,12 @@ pub struct PlayStart {
     pub episode_ratings: Vec<EpisodeRating>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartyStart {
+    pub request: kino_core::WatchPartyJoin,
+    pub response: kino_core::SyncJoinResponse,
+}
+
 fn next_target_episode(
     cur_season: i32,
     cur_ep: i32,
@@ -602,6 +608,7 @@ impl Drop for NativePlayerGuard {
 pub fn Player(
     token: String,
     start: PlayStart,
+    #[props(default)] party: Option<PartyStart>,
     #[props(default)] window_chrome: Option<WindowChrome>,
     on_scale: EventHandler<VideoScale>,
     on_close: EventHandler<bool>,
@@ -612,7 +619,10 @@ pub fn Player(
 ) -> Element {
     let kind = start.kind;
     let id = start.tmdb_id;
-    let client_id = use_hook(platform::random_id);
+    let joining_party = party.is_some();
+    let client_id = use_hook(|| {
+        party.as_ref().map(|p| p.request.client_id.clone()).unwrap_or_else(platform::random_id)
+    });
     let device = use_hook(device_name);
 
     let rewatch_mode = start.rewatch_mode;
@@ -763,6 +773,9 @@ pub fn Player(
     let switch_sync_sound = {
         let self_cid = client_id.clone();
         move |target_cid: String| {
+            if !ui.peek().sync_members.iter().any(|m| m.same_account && m.client_id == target_cid) {
+                return;
+            }
             last_sound_cmd_ms.set(platform::now_ms());
             let target_is_self = target_cid == self_cid;
             if target_is_self {
@@ -1072,10 +1085,12 @@ pub fn Player(
                     title: rel.title.clone(),
                 }),
                 device: Some(device.clone()),
+                playback_started_at_ms: i.playback_started_at_ms,
             };
             last_saved.set(s.position);
             let t = token.clone();
-            spawn(async move {
+            // Closing the player unmounts this component before a pending save may finish.
+            dioxus::core::spawn_forever(async move {
                 let _ = api::save_progress(&t, &u).await;
             });
         }
@@ -1213,7 +1228,11 @@ pub fn Player(
                             sync_state
                                 .peek()
                                 .as_ref()
-                                .filter(|st| should_align_start_to_sync(st, kind, season, episode))
+                                .filter(|st| {
+                                    should_align_start_to_sync(st, kind, season, episode)
+                                        || (joining_party && (kind == MediaKind::Movie
+                                            || (st.season, st.episode) == (season, episode)))
+                                })
                                 .map(|st| clock.peek().expected_position(st, platform::now_ms()))
                         })
                         .unwrap_or_else(|| f64::from(i.start_at));
@@ -1739,6 +1758,7 @@ pub fn Player(
         let device = device.clone();
         let explicit_ep_initial = start.explicit_episode;
         let explicit_rel_initial = start.explicit_release;
+        let party = party.clone();
         let mut start_play_fetch = start_play_fetch.clone();
         move |join_sync: bool| {
             let (season, episode) = *target.peek();
@@ -1783,6 +1803,7 @@ pub fn Player(
             let cid = client_id.clone();
             let dev = device.clone();
             let mut start_play_fetch = start_play_fetch.clone();
+            let party = party.clone();
             spawn(async move {
                 let mut cur_season = season;
                 let mut cur_episode = episode;
@@ -1802,7 +1823,12 @@ pub fn Player(
                     reconnect_pos: None,
                     paused: (*desired_paused.peek()).then_some(true),
                 };
-                if let Ok(resp) = api::sync_join(&t, &join_req).await {
+                let joined = if let Some(party) = &party {
+                    Ok(party.response.clone())
+                } else {
+                    api::sync_join(&t, &join_req).await
+                };
+                if let Ok(resp) = joined {
                     if play_gen() != my_gen || closing() {
                         return;
                     }
@@ -2266,7 +2292,12 @@ pub fn Player(
                                     reconnect_pos: Some(ui.peek().position),
                                     paused: Some(*desired_paused.peek()),
                                 };
-                                match api::sync_join(&ws_token, &rejoin_req).await {
+                                let rejoined = if let Some(party) = &party {
+                                    api::join_watch_party(&ws_token, &party.request).await
+                                } else {
+                                    api::sync_join(&ws_token, &rejoin_req).await
+                                };
+                                match rejoined {
                                     Ok(rejoin) => {
                                         clock.with_mut(|c| {
                                             c.seed_from_server(rejoin.state.server_now_ms, platform::now_ms());
@@ -2316,6 +2347,21 @@ pub fn Player(
                                         }
                                         ticket = rejoin.ticket;
                                         reconnected = true;
+                                        break;
+                                    }
+                                    Err(e) if party.is_some() && e.code == "watch_party_closed" => {
+                                        pause_video();
+                                        stop_video_element();
+                                        play_gen.set(play_gen() + 1);
+                                        desired_paused.set(true);
+                                        connecting.set(false);
+                                        ui.with_mut(|s| {
+                                            s.src.clear();
+                                            s.waiting = false;
+                                            s.paused = true;
+                                            s.status = None;
+                                            s.error = Some(e.message);
+                                        });
                                         break;
                                     }
                                     Err(_) => {
@@ -3545,10 +3591,13 @@ pub fn Player(
             None => "auto",
         };
         spawn(async move {
+            let track_window_aspect = cfg!(all(target_os = "windows", feature = "desktop", not(feature = "mobile")));
             let mut bridge = dioxus::document::eval(&format!(
                 "if (window.__kinoPlayerScaleStop) {{ try {{ window.__kinoPlayerScaleStop(); }} catch (e) {{}} }}
                  window.__kinoVideoScaleMode = window.__kinoVideoScaleMode || '{initial_js_mode}';
                  var lastSent = '';
+                 var lastAspect = 0;
+                 var aspectVideo = null;
                  var ro = null;
                  var observed = false;
                  var ensureObs = function() {{
@@ -3561,6 +3610,10 @@ pub fn Player(
                    ensureObs();
                    var mode = window.__kinoVideoScaleMode || 'auto';
                    var v = document.getElementById('kino-video');
+                   if (aspectVideo !== v) {{
+                     aspectVideo = v;
+                     lastAspect = 0;
+                   }}
                    if (!v || v.tagName !== 'VIDEO') return;
                    var vw = v.videoWidth || 0;
                    var vh = v.videoHeight || 0;
@@ -3583,9 +3636,12 @@ pub fn Player(
                      }}
                    }}
                    if (v.style.objectFit !== fit) v.style.objectFit = fit;
-                   if (mode === 'auto' && eff !== lastSent) {{
-                     lastSent = eff;
-                     dioxus.send(eff);
+                   var scale = mode === 'auto' && eff !== lastSent ? eff : null;
+                   var aspect = {track_window_aspect} && vw > 0 && vh > 0 ? vw / vh : 0;
+                   if (scale || aspect !== lastAspect) {{
+                     if (scale) lastSent = scale;
+                     lastAspect = aspect;
+                     dioxus.send([scale, aspect]);
                    }}
                  }};
                  window.__kinoSyncVideoScale = sync;
@@ -3627,9 +3683,13 @@ pub fn Player(
                    delete window.__kinoVideoScaleMode;
                  }};"
             ));
-            while let Ok(eff) = bridge.recv::<String>().await {
+            while let Ok((eff, _aspect)) = bridge.recv::<(Option<String>, f64)>().await {
+                #[cfg(all(target_os = "windows", feature = "desktop", not(feature = "mobile")))]
+                if !ui.peek().native_video {
+                    platform::player_window::set_aspect(_aspect);
+                }
                 if saved_scale.peek().is_none() {
-                    if let Some(s) = VideoScale::parse(&eff) {
+                    if let Some(s) = eff.as_deref().and_then(VideoScale::parse) {
                         active_scale.set(s);
                     }
                 }
@@ -3837,12 +3897,12 @@ pub fn Player(
                             show_controls();
                         }
                         "vol_up" => {
-                            set_vol(*volume.peek() + 0.1);
-                            show_controls();
+                            let current = *volume.peek();
+                            set_vol(current + 0.1);
                         }
                         "vol_dn" => {
-                            set_vol(*volume.peek() - 0.1);
-                            show_controls();
+                            let current = *volume.peek();
+                            set_vol(current - 0.1);
                         }
                         "mute" => {
                             toggle_mute();
@@ -3994,8 +4054,9 @@ pub fn Player(
     let switch_save_tracks = save_tracks.clone();
     let switch_token = token.clone();
     let qual_token = token.clone();
-    let mut start_fetch_qual = start_play_fetch.clone();
-    let mut save_qual = save.clone();
+    let mut saving_quality = use_signal(|| false);
+    let start_fetch_qual = start_play_fetch.clone();
+    let save_qual = save.clone();
 
     rsx! {
         native::BackButton { on_back: move |_| close.call(()) }
@@ -4281,9 +4342,9 @@ pub fn Player(
                 clear_disk_ready_prompt();
             })),
             on_pick_quality: Some(Callback::new(move |rel: ReleaseOption| {
-                let cur_pos = ui.peek().position;
-                save_qual(false);
-                override_seek.set(Some(cur_pos));
+                if *saving_quality.peek() {
+                    return;
+                }
                 let (cur_s, cur_e) = *target.peek();
                 let (scope_s, scope_e) = if kind == MediaKind::Movie {
                     (0, 0)
@@ -4301,38 +4362,48 @@ pub fn Player(
                     infohash: rel.infohash.clone(),
                     title: Some(rel.title.clone()),
                     quality: Some(rel.quality.clone()),
-                    quality_key: Some(qk.clone()),
+                    quality_key: Some(qk),
                     voice: (!rel.voice.is_empty()).then(|| rel.voice.clone()),
                 };
-                choices.with_mut(|v| upsert_choice(v, new_choice.clone()));
-                release.set(new_choice.clone());
-                invalidate_prefetch();
-                let my_gen = play_gen() + 1;
-                play_gen.set(my_gen);
-                ui.with_mut(|s| {
-                    s.menu = None;
-                    s.active_infohash = Some(new_choice.infohash.clone());
-                });
                 let tok = qual_token.clone();
-                let choice_to_save = new_choice.clone();
-                let req_q = api::SetDeviceQualityRequest {
-                    kind,
-                    tmdb_id: id,
-                    season: scope_s,
-                    episode: scope_e,
-                    is_mobile: telegram::is_mobile(),
-                    quality_key: qk,
-                };
+                let is_mobile = telegram::is_mobile();
+                let requested_gen = *play_gen.peek();
+                let mut save_qual = save_qual.clone();
+                let mut start_fetch_qual = start_fetch_qual.clone();
+                saving_quality.set(true);
+                ui.with_mut(|s| s.download_note = None);
                 spawn(async move {
-                    let _ = api::save_release_choice(&tok, &choice_to_save).await;
-                    let _ = api::set_release_quality(&tok, &req_q).await;
+                    let result = api::save_release_and_quality(&tok, &new_choice, is_mobile).await;
+                    saving_quality.set(false);
+                    if *play_gen.peek() != requested_gen {
+                        return;
+                    }
+                    let new_choice = match result {
+                        Ok(saved) => saved.release,
+                        Err(e) => {
+                            ui.with_mut(|s| s.download_note = Some(format!("Не удалось запомнить качество. {}", e.message)));
+                            return;
+                        }
+                    };
+                    let cur_pos = ui.peek().position;
+                    save_qual(false);
+                    override_seek.set(Some(cur_pos));
+                    choices.with_mut(|v| upsert_choice(v, new_choice.clone()));
+                    release.set(new_choice.clone());
+                    invalidate_prefetch();
+                    let my_gen = requested_gen + 1;
+                    play_gen.set(my_gen);
+                    ui.with_mut(|s| {
+                        s.menu = None;
+                        s.active_infohash = Some(new_choice.infohash.clone());
+                    });
+                    sync::send(&SyncClientMsg::Episode {
+                        season: cur_s,
+                        episode: cur_e,
+                        release: Some(new_choice.clone()),
+                    });
+                    start_fetch_qual(cur_s, cur_e, new_choice, cur_pos, my_gen);
                 });
-                sync::send(&SyncClientMsg::Episode {
-                    season: cur_s,
-                    episode: cur_e,
-                    release: Some(new_choice.clone()),
-                });
-                start_fetch_qual(cur_s, cur_e, new_choice, cur_pos, my_gen);
             })),
             on_jump_episode: Some(Callback::new({
                 let mut jump_fetch = start_play_fetch.clone();
@@ -4532,6 +4603,7 @@ mod tests {
             audio_track: Some(0),
             subtitle_track: None,
             start_at: 0,
+            playback_started_at_ms: None,
             next: Some((1, 3)),
             preloaded,
             native: false,

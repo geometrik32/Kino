@@ -59,6 +59,7 @@ pub struct UserTaste {
     pub genre_scores: HashMap<String, i32>,
     pub movie_bias: i32,
     pub tv_bias: i32,
+    pub(crate) popular_movies: Option<std::sync::Arc<[crate::popular_movies::VerifiedMovie]>>,
 }
 
 /// Builds fast exclusion sets from DB signals without making catalog API calls.

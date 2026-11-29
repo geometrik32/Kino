@@ -50,6 +50,7 @@ pub enum Event {
     Shutdown,
     StartFile,
     FileLoaded,
+    VideoReconfig,
     PlaybackRestart,
     EndFile(EndReason),
     Property {
@@ -169,6 +170,7 @@ impl Mpv {
             sys::EV_SHUTDOWN => Event::Shutdown,
             sys::EV_START_FILE => Event::StartFile,
             sys::EV_FILE_LOADED => Event::FileLoaded,
+            sys::EV_VIDEO_RECONFIG => Event::VideoReconfig,
             sys::EV_PLAYBACK_RESTART => Event::PlaybackRestart,
             sys::EV_END_FILE => {
                 // SAFETY: END_FILE carries an mpv_event_end_file.
