@@ -408,11 +408,6 @@ pub fn MyView(
                                                             hide_status_badge: filters.status.is_some(),
                                                             on_open,
                                                         }
-                                                        if let Some(st) = item.status.filter(|st| filters.status.is_none() && *st != TitleStatus::Watched) {
-                                                            div { class: "mine-meta",
-                                                                span { class: "{status_tag_class(st)}", "{st.label()}" }
-                                                            }
-                                                        }
                                                     }
                                                 }
                                             }
@@ -579,13 +574,6 @@ pub fn MyView(
                                                                         hide_status_badge: true,
                                                                         rating_tooltip: Some(peer_tip),
                                                                         on_open,
-                                                                    }
-                                                                    if item.status.is_some() {
-                                                                        div { class: "mine-meta",
-                                                                            if let Some(st) = item.status {
-                                                                                span { class: "{status_tag_class(st)}", "{st.label()}" }
-                                                                            }
-                                                                        }
                                                                     }
                                                                 }
                                                             }

@@ -590,13 +590,20 @@ pub fn PosterCard(
     let eff_status = status_badge.or(if hide_status_badge { None } else { item.user_status });
     let has_my_rating = item.user_rating.is_some_and(|r| r > 0.0);
     let is_watched = eff_status == Some(TitleStatus::Watched) && !has_my_rating;
+    let is_watching = eff_status == Some(TitleStatus::Watching);
     let is_dropped = eff_status == Some(TitleStatus::Dropped);
     let is_want = eff_status == Some(TitleStatus::Want);
     let is_wait_ep = eff_status == Some(TitleStatus::WaitingEpisode);
     let is_wait_rel = eff_status == Some(TitleStatus::WaitingRelease);
     let peer_chip = peer_card_chip(&item.peers);
-    let has_dots =
-        item.preloaded || is_watched || is_dropped || is_want || is_wait_ep || is_wait_rel || peer_chip.is_some();
+    let has_dots = item.preloaded
+        || is_watched
+        || is_watching
+        || is_dropped
+        || is_want
+        || is_wait_ep
+        || is_wait_rel
+        || peer_chip.is_some();
     let watched_tip = if item.kind == MediaKind::Tv {
         "Вы уже посмотрели этот сериал"
     } else {
@@ -640,6 +647,14 @@ pub fn PosterCard(
                                 onmounted: move |e| tip.mount(1, e.data()),
                                 onmouseenter: move |_| tip.show(1, watched_tip),
                                 onmouseleave: move |_| tip.hide(1),
+                            }
+                        }
+                        if is_watching {
+                            span {
+                                class: "p-dot watching",
+                                onmounted: move |e| tip.mount(16, e.data()),
+                                onmouseenter: move |_| tip.show(16, "Смотрю сейчас"),
+                                onmouseleave: move |_| tip.hide(16),
                             }
                         }
                         if is_dropped {
@@ -743,6 +758,16 @@ pub fn PosterCard(
                             onmouseleave: move |_| tip.hide(6),
                             span { class: "p-chip-dot" }
                             span { "Просмотрен" }
+                        }
+                    }
+                    if is_watching {
+                        span {
+                            class: "p-chip watching",
+                            onmounted: move |e| tip.mount(17, e.data()),
+                            onmouseenter: move |_| tip.show(17, "Смотрю сейчас"),
+                            onmouseleave: move |_| tip.hide(17),
+                            span { class: "p-chip-dot" }
+                            span { "Смотрю" }
                         }
                     }
                     if is_dropped {
