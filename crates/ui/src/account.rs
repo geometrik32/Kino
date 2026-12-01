@@ -14,7 +14,8 @@ use crate::icons::{self, Icon};
 use crate::releases::{ReleaseSort, BITRATE_STEPS, CODECS, SEEDER_STEPS, SIZE_STEPS};
 use crate::tooltip::use_tip;
 use crate::{
-    fallback_bg, handle_aux_click, is_plain_primary_click, plural, ru_date, title_href, AvatarContent, PosterCard,
+    fallback_bg, handle_aux_click, is_plain_primary_click, plural, ru_date, title_href, AvatarContent, GridSkeleton,
+    ListSkeleton, PosterCard,
 };
 
 /// Sub-section inside "Мои".
@@ -189,6 +190,12 @@ pub fn MyView(
     on_open: EventHandler<TitleSummary>,
 ) -> Element {
     let mut open_dd = use_signal(|| None::<MyDropdown>);
+    let mut visible_limit = use_signal(|| 30usize);
+    let mut last_filters = use_signal(|| filters);
+    if *last_filters.peek() != filters {
+        last_filters.set(filters);
+        visible_limit.set(30);
+    }
     let mut peer_status_filter = use_signal(|| initial_peer_status);
     let mut cal_month = use_signal(|| initial_cal_month);
     let mut cal_day = use_signal(|| initial_cal_day);
@@ -283,7 +290,7 @@ pub fn MyView(
                     MySectionRetry { message: "Не удалось загрузить мои списки.", on_retry: on_retry_items }
                 },
                 MySection::Lists if items_loading => rsx! {
-                    p { class: "muted", role: "status", "Загружаем списки…" }
+                    GridSkeleton {}
                 },
                 MySection::Lists => rsx! {
                     if items_failed {
@@ -382,26 +389,42 @@ pub fn MyView(
                             }
                         }
                     } else {
-                        div { class: "grid",
-                            for item in shown {
-                                if let Some(mut t) = item.title.clone() {
-                                    {
-                                        let r_val = item.effective_rating.or_else(|| item.rating.map(f32::from));
-                                        t.user_rating = r_val.or(t.user_rating);
-                                        rsx! {
-                                            div { key: "{item.kind.as_str()}{item.tmdb_id}", class: "mine",
-                                                PosterCard {
-                                                    item: t,
-                                                    status_badge: if filters.status.is_none() { item.status } else { None },
-                                                    hide_status_badge: filters.status.is_some(),
-                                                    on_open,
-                                                }
-                                                if let Some(st) = item.status.filter(|st| filters.status.is_none() && *st != TitleStatus::Watched) {
-                                                    div { class: "mine-meta",
-                                                        span { class: "{status_tag_class(st)}", "{st.label()}" }
+                        {
+                            let limit = visible_limit();
+                            let total_shown = shown.len();
+                            let has_more_shown = total_shown > limit;
+                            rsx! {
+                                div { class: "grid",
+                                    for item in shown.into_iter().take(limit) {
+                                        if let Some(mut t) = item.title.clone() {
+                                            {
+                                                let r_val = item.effective_rating.or_else(|| item.rating.map(f32::from));
+                                                t.user_rating = r_val.or(t.user_rating);
+                                                rsx! {
+                                                    div { key: "{item.kind.as_str()}{item.tmdb_id}", class: "mine",
+                                                        PosterCard {
+                                                            item: t,
+                                                            status_badge: if filters.status.is_none() { item.status } else { None },
+                                                            hide_status_badge: filters.status.is_some(),
+                                                            on_open,
+                                                        }
+                                                        if let Some(st) = item.status.filter(|st| filters.status.is_none() && *st != TitleStatus::Watched) {
+                                                            div { class: "mine-meta",
+                                                                span { class: "{status_tag_class(st)}", "{st.label()}" }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
+                                        }
+                                    }
+                                }
+                                if has_more_shown {
+                                    div { class: "home-more",
+                                        button {
+                                            class: "btn glass",
+                                            onclick: move |_| visible_limit.set(limit + 30),
+                                            "Показать ещё ({total_shown - limit})"
                                         }
                                     }
                                 }
@@ -417,7 +440,7 @@ pub fn MyView(
                         }
                         if users.is_empty() {
                             if users_loading {
-                                p { class: "muted", role: "status", "Загружаем участников…" }
+                                ListSkeleton { count: 3 }
                             } else if !users_failed {
                                 p { class: "muted", "Пока нет других участников." }
                             }
@@ -473,7 +496,7 @@ pub fn MyView(
                                 }
                             }
                             if peer_loading {
-                                p { class: "muted", "Загружаем коллекцию участника…" }
+                                GridSkeleton {}
                             } else if let Some(err) = peer_error {
                                 p { class: "err-text", "{err}" }
                             } else if let Some(lib) = peer_library {
@@ -606,7 +629,7 @@ pub fn MyView(
                         }
                         if calendar.is_empty() {
                             if calendar_loading {
-                                p { class: "muted", role: "status", "Загружаем календарь…" }
+                                ListSkeleton { count: 4 }
                             } else if !calendar_failed {
                                 div { class: "panel muted-box",
                                     "Пока нет запланированных премьер или новых серий для ваших отслеживаемых фильмов и сериалов."
@@ -1238,7 +1261,7 @@ pub fn ProfileView(
                     p { class: "err-text", "{err}" }
                 }
                 if downloads_loading {
-                    p { class: "muted", "Загружаем список загрузок…" }
+                    ListSkeleton { count: 3 }
                 } else if preloads.is_empty() && dl_error.is_none() {
                     div { class: "panel muted-box",
                         "Нет активных загрузок. Для редких раздач с малым числом сидов нажмите «Заранее» в списке раздач или значок загрузки напротив нужной серии."
@@ -1405,7 +1428,7 @@ pub fn ProfileView(
                     }
                 }
                 if history_loading {
-                    p { class: "muted", "Загружаем историю…" }
+                    ListSkeleton { count: 4 }
                 } else if shown_history.is_empty() && history_error.is_none() {
                     div { class: "panel muted-box", "Пока ничего не смотрели." }
                 } else if !shown_history.is_empty() {

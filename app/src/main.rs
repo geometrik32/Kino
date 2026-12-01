@@ -30,10 +30,10 @@ use kino_core::{
     TitleSummary, UserPrefs, UserPublicProfile, UserSocialLibrary, VideoScale, WidgetAuthRequest,
 };
 use kino_ui::{
-    icons, play_target, AppUpdateUi, DesktopDragStrip, HomeView, Icon, LoginView, MyFilters, MyKindFilter, MySection,
-    MyView, PersonView, PickerPanel, PlayTarget, ProfileView, ReleaseFilter, ReleaseOption, ReleasePicker, ReleaseSort,
-    SearchView, ShelfView, Shell, Tab, Theme, TitleExtrasView, TitleView, UpdateBanner, WindowChrome, WindowControls,
-    FAVICON_URI, STYLE,
+    icons, play_target, AppUpdateUi, DesktopDragStrip, GridSkeleton, HomeView, Icon, LoginView, MyFilters,
+    MyKindFilter, MySection, MyView, PersonView, PickerPanel, PlayTarget, ProfileView, ReleaseFilter, ReleaseOption,
+    ReleasePicker, ReleaseSort, SearchView, ShelfView, Shell, Tab, Theme, TitleExtrasView, TitleSkeleton, TitleView,
+    UpdateBanner, WindowChrome, WindowControls, FAVICON_URI, STYLE,
 };
 
 const FONTS_URL: &str = "https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&display=swap";
@@ -1118,8 +1118,9 @@ fn Main(
         telegram::init_history(has_initial_trail, (init_url != "/").then_some(init_url.as_str()));
     });
     let mut home_category = use_signal(|| init_category);
-    let mut home_epoch = use_signal(|| 0u64);
+    let home_epoch = use_signal(|| 0u64);
     let mut home_alive = use_signal(|| matches!(initial_view, View::Tab(Tab::Home)));
+    let mut mine_alive = use_signal(|| matches!(initial_view, View::Tab(Tab::Mine)));
     let mut my_filters = use_signal(MyFilters::default);
     let t_mine = token.clone();
     let mut mine_items = use_resource(move || {
@@ -1497,17 +1498,16 @@ fn Main(
                     query.set(String::new());
                 }
                 if t == Tab::Home {
-                    home_category.set("for_you".to_owned());
-                    cache.with_mut(|c| {
-                        if let Some(home) = &mut c.home {
-                            home.feed = None;
-                            home.row_scrolls.clear();
-                            home.cats_scroll = 0.0;
+                    if view() == View::Tab(Tab::Home) {
+                        if !telegram::is_telegram() && api::reload_for_web_update(false) {
+                            return;
                         }
-                    });
-                    clear_home_snapshot();
-                    let next = *home_epoch.peek() + 1;
-                    home_epoch.set(next);
+                        if *home_category.peek() != "for_you" {
+                            home_category.set("for_you".to_owned());
+                        }
+                        schedule_scroll(scroll_req, 0.0);
+                        return;
+                    }
                     trail.set(Vec::new());
                     view.set(View::Tab(Tab::Home));
                     schedule_scroll(scroll_req, 0.0);
@@ -1630,8 +1630,12 @@ fn Main(
             {
                 let cur_view = view();
                 let is_home = matches!(cur_view, View::Tab(Tab::Home));
+                let is_mine = matches!(cur_view, View::Tab(Tab::Mine));
                 if is_home && !*home_alive.peek() {
                     home_alive.set(true);
+                }
+                if is_mine && !*mine_alive.peek() {
+                    mine_alive.set(true);
                 }
                 let stage_key = match &cur_view {
                     View::Tab(Tab::Home) => "tab-home-empty".to_owned(),
@@ -1666,31 +1670,34 @@ fn Main(
                             }
                         }
                     }
-                    if !is_home {
+                    if mine_alive() {
+                        div {
+                            style: if is_mine { "" } else { "display: none;" },
+                            Mine {
+                                token: token.clone(),
+                                items_res: mine_items,
+                                section: my_section,
+                                filters: my_filters,
+                                cache,
+                                on_section: move |s: MySection| {
+                                    my_section.set(s);
+                                    telegram::replace_history(&view_url(&View::Tab(Tab::Mine), s, &query.peek()));
+                                },
+                                on_filters: move |f: MyFilters| {
+                                    telegram::haptic(telegram::Haptic::Select);
+                                    my_filters.set(f);
+                                    platform::storage_set(MY_FILTERS_KEY, &f.encode());
+                                },
+                                on_open: open,
+                                on_open_id: move |(k, id)| open_title(k, id, false),
+                            }
+                        }
+                    }
+                    if !is_home && !is_mine {
                         div { key: "{stage_key}",
                             match cur_view {
-                                View::Tab(Tab::Home) => rsx! {},
+                                View::Tab(Tab::Home) | View::Tab(Tab::Mine) => rsx! {},
                             View::Tab(Tab::Search) => rsx! { Search { token: token.clone(), query, cache, on_open: open } },
-                            View::Tab(Tab::Mine) => rsx! {
-                                Mine {
-                                    token: token.clone(),
-                                    items_res: mine_items,
-                                    section: my_section,
-                                    filters: my_filters,
-                                    cache,
-                                    on_section: move |s: MySection| {
-                                        my_section.set(s);
-                                        telegram::replace_history(&view_url(&View::Tab(Tab::Mine), s, &query.peek()));
-                                    },
-                                    on_filters: move |f: MyFilters| {
-                                        telegram::haptic(telegram::Haptic::Select);
-                                        my_filters.set(f);
-                                        platform::storage_set(MY_FILTERS_KEY, &f.encode());
-                                    },
-                                    on_open: open,
-                                    on_open_id: move |(k, id)| open_title(k, id, false),
-                                }
-                            },
                             View::Tab(Tab::Profile) => rsx! {
                                 Profile {
                                     token: token.clone(),
@@ -1788,7 +1795,7 @@ fn error_text(message: &str) -> Element {
 }
 
 fn loading() -> Element {
-    rsx! { p { class: "muted section", "Загрузка…" } }
+    rsx! { TitleSkeleton {} }
 }
 
 #[component]
@@ -1810,7 +1817,7 @@ fn Person(token: String, id: i64, cache: Signal<AppCache>, on_open: EventHandler
     }
     let state = data.read().clone();
     match state {
-        None => loading(),
+        None => rsx! { section { class: "section", GridSkeleton {} } },
         Some(Err(e)) => error_text(&e.message),
         Some(Ok(person)) => rsx! { PersonView { person, on_open } },
     }
@@ -2524,8 +2531,8 @@ fn Search(
                 button { class: "btn glass sm", onclick: move |_| results.restart(), "Повторить" }
             }
         } else if shown.is_none() && !current_query.is_empty() {
-            section { class: "section",
-                p { class: "muted", role: "status", "Ищем «{current_query}»…" }
+            section { class: "section search-section",
+                GridSkeleton {}
             }
         } else {
             SearchView {

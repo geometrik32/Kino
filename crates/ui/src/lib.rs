@@ -1289,6 +1289,50 @@ pub fn PosterRow(
 }
 
 #[component]
+pub fn GridSkeleton(#[props(default = 12)] count: usize) -> Element {
+    rsx! {
+        div { class: "grid",
+            for i in 0..count {
+                div { key: "grid-skel-{i}", class: "poster skel",
+                    div { class: "img skel-box" }
+                    div { class: "skel-line" }
+                    div { class: "skel-line short" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn ListSkeleton(#[props(default = 4)] count: usize) -> Element {
+    rsx! {
+        div { class: "skel-list",
+            for i in 0..count {
+                div { key: "list-skel-{i}", class: "skel-row",
+                    div { class: "skel-title" }
+                    div { class: "skel-line" }
+                    div { class: "skel-line short" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn TitleSkeleton() -> Element {
+    rsx! {
+        section { class: "section",
+            div { class: "skel-box", style: "height: 220px; border-radius: 16px; margin-bottom: 18px;" }
+            div { class: "skel-title" }
+            div { class: "skel-line" }
+            div { class: "skel-line" }
+            div { class: "skel-line short" }
+        }
+        ShelfSkeleton {}
+    }
+}
+
+#[component]
 fn ShelfSkeleton() -> Element {
     rsx! {
         section { class: "section",
@@ -1540,15 +1584,7 @@ pub fn ShelfView(
                 p { class: "muted small", "{sub}" }
             }
             if items.is_empty() && loading {
-                div { class: "grid",
-                    for i in 0..12 {
-                        div { key: "grid-skel-{i}", class: "poster skel",
-                            div { class: "img skel-box" }
-                            div { class: "skel-line" }
-                            div { class: "skel-line short" }
-                        }
-                    }
-                }
+                GridSkeleton {}
             } else if items.is_empty() {
                 p { class: "muted", "В этой подборке пока нет новых тайтлов." }
             } else {
