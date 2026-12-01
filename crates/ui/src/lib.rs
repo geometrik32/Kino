@@ -561,7 +561,7 @@ fn peer_card_chip(peers: &[PeerBadge]) -> Option<(&'static str, String)> {
         .iter()
         .any(|p| p.status == Some(TitleStatus::Watched) || p.rating.is_some())
     {
-        "Смотрели"
+        "У друзей"
     } else {
         "Смотрят"
     };
@@ -3579,10 +3579,10 @@ mod tests {
         assert!(tip.contains("Артём · просмотрено · ★ 4.5"));
         assert!(tip.contains("Лена · смотрит сейчас"));
 
-        // Watched without high rating -> "Смотрели".
+        // Watched without high rating -> "У друзей".
         let (lbl, _) = peer_card_chip(&[peer("Олег", Some(TitleStatus::Watched), Some(3.0), false)])
             .expect("watched peer should produce chip");
-        assert_eq!(lbl, "Смотрели");
+        assert_eq!(lbl, "У друзей");
 
         // Actively watching -> "Смотрят".
         let (lbl, _) = peer_card_chip(&[peer("Лена", Some(TitleStatus::Watching), None, true)])
