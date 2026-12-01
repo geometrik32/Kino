@@ -388,6 +388,11 @@ impl TitleDetails {
         self.is_unreleased_movie(today_ymd) || self.is_unreleased_series(today_ymd)
     }
 
+    /// True when a movie's release date is unknown or on/after `cutoff_ymd` (`YYYY-MM-DD`).
+    pub fn is_recent_movie(&self, cutoff_ymd: &str) -> bool {
+        self.summary.kind == MediaKind::Movie && self.release_date.as_deref().is_none_or(|d| d >= cutoff_ymd)
+    }
+
     /// Human-readable Russian label for TMDB project status (`Продолжается`, `Завершён`, `Закрыт`, ...).
     pub fn localized_status(&self) -> Option<&'static str> {
         localized_project_status(self.summary.kind, self.series_status.as_deref())
@@ -711,10 +716,10 @@ impl TitleStatus {
 
     pub fn label(self) -> &'static str {
         match self {
-            TitleStatus::Watching => "Смотрю",
+            TitleStatus::Watching => "В процессе",
             TitleStatus::WaitingEpisode => "Жду следующей серии",
             TitleStatus::Watched => "Просмотрено",
-            TitleStatus::Want => "Хочу посмотреть",
+            TitleStatus::Want => "В планах",
             TitleStatus::WaitingRelease => "Жду",
             TitleStatus::Dropped => "Брошено",
         }
@@ -1015,6 +1020,9 @@ pub struct UserPrefs {
     /// Default auto-selected quality on phones ("auto", "720p", "SD", "1080p", "2160p").
     #[serde(default, deserialize_with = "deserialize_device_quality")]
     pub mobile_quality: Option<String>,
+    /// `Some(false)` hides theater copies (TS / CamRip / Screener); `None` shows all.
+    #[serde(default)]
+    pub theater_copy: Option<bool>,
 }
 
 fn deserialize_device_quality<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -1028,6 +1036,7 @@ impl UserPrefs {
         Self {
             language: Some(DEFAULT_PREF_LANGUAGE.to_owned()),
             max_bitrate_mbps: Some(DEFAULT_MAX_BITRATE_MBPS),
+            theater_copy: Some(false),
             ..Self::default()
         }
     }

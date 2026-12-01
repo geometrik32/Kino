@@ -654,7 +654,7 @@ pub fn PosterCard(
                             span {
                                 class: "p-dot watching",
                                 onmounted: move |e| tip.mount(16, e.data()),
-                                onmouseenter: move |_| tip.show(16, "Смотрю сейчас"),
+                                onmouseenter: move |_| tip.show(16, "В процессе просмотра"),
                                 onmouseleave: move |_| tip.hide(16),
                             }
                         }
@@ -670,7 +670,7 @@ pub fn PosterCard(
                             span {
                                 class: "p-dot want",
                                 onmounted: move |e| tip.mount(9, e.data()),
-                                onmouseenter: move |_| tip.show(9, "Хочу посмотреть"),
+                                onmouseenter: move |_| tip.show(9, "В планах"),
                                 onmouseleave: move |_| tip.hide(9),
                             }
                         }
@@ -712,9 +712,10 @@ pub fn PosterCard(
                             Some(prefix) => format!("{prefix}: ★ {r_txt} из 5"),
                             None => format!("Моя оценка: ★ {r_txt} из 5"),
                         };
+                        let rate_cls = if rating_tooltip.is_some() { "p-badge rate peer" } else { "p-badge rate mine" };
                         rsx! {
                             span {
-                                class: "p-badge rate mine",
+                                class: "{rate_cls}",
                                 onmounted: move |e| tip.mount(3, e.data()),
                                 onmouseenter: move |_| tip.show(3, r_tip.clone()),
                                 onmouseleave: move |_| tip.hide(3),
@@ -765,10 +766,10 @@ pub fn PosterCard(
                         span {
                             class: "p-chip watching",
                             onmounted: move |e| tip.mount(17, e.data()),
-                            onmouseenter: move |_| tip.show(17, "Смотрю сейчас"),
+                            onmouseenter: move |_| tip.show(17, "В процессе просмотра"),
                             onmouseleave: move |_| tip.hide(17),
                             span { class: "p-chip-dot" }
-                            span { "Смотрю" }
+                            span { "В процессе" }
                         }
                     }
                     if is_dropped {
@@ -785,10 +786,10 @@ pub fn PosterCard(
                         span {
                             class: "p-chip want",
                             onmounted: move |e| tip.mount(11, e.data()),
-                            onmouseenter: move |_| tip.show(11, "Хочу посмотреть"),
+                            onmouseenter: move |_| tip.show(11, "В планах"),
                             onmouseleave: move |_| tip.hide(11),
                             span { class: "p-chip-dot" }
-                            span { "Хочу посмотреть" }
+                            span { "В планах" }
                         }
                     }
                     if is_wait_ep {
@@ -1883,9 +1884,10 @@ pub fn TitleView(
     let movie_views_label = (s.kind == MediaKind::Movie && completed_movie_views > 0).then(|| {
         if status == Some(TitleStatus::Watching) {
             format!("{}-й просмотр", i64::from(completed_movie_views) + 1)
+        } else if completed_movie_views > 1 {
+            format!("Просмотрено ×{completed_movie_views}")
         } else {
-            let unit = plural(completed_movie_views as usize, "раз", "раза", "раз");
-            format!("Просмотрено {completed_movie_views} {unit}")
+            "Просмотрено 1 раз".to_owned()
         }
     });
     let (target, play_label) = play_target(&details, &progress);
@@ -1893,7 +1895,8 @@ pub fn TitleView(
         .iter()
         .max_by_key(|p| p.updated_at)
         .map(|p| (p.season, p.episode));
-    let is_unreleased = !today_ymd.is_empty() && details.is_unreleased(&today_ymd);
+    let is_unreleased =
+        status == Some(TitleStatus::WaitingRelease) || (!today_ymd.is_empty() && details.is_unreleased(&today_ymd));
     let selectable_statuses = TitleStatus::selectable_for(s.kind, is_unreleased);
     let fav5 = rewatch_targets(&episode_ratings, RewatchMode::Only5);
     let fav4 = rewatch_targets(&episode_ratings, RewatchMode::FourPlus);
@@ -2937,7 +2940,11 @@ fn EpisodeRow(
                     {
                         let count = viewing.completed_at.len();
                         let label = if done {
-                            format!("Просмотрено {count} {}", plural(count, "раз", "раза", "раз"))
+                            if count > 1 {
+                                format!("Просмотрено ×{count}")
+                            } else {
+                                "Просмотрено 1 раз".to_owned()
+                            }
                         } else {
                             format!("{}-й просмотр", count + 1)
                         };

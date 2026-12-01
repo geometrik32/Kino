@@ -494,6 +494,11 @@ html.tg.tg-light:not([data-theme]) .tag.wait { background: #F0E4CC; color: var(-
   border-color: rgba(245, 196, 81, .48);
   color: #F5C451;
 }
+.p-badge.rate.peer {
+  background: rgba(14, 20, 32, .92);
+  border-color: rgba(126, 168, 248, .55);
+  color: #9BB8FF;
+}
 .p-badge.status { left: 8px; width: 26px; height: 26px; padding: 0; display: grid; place-items: center; }
 .p-badge.status.seen { color: #7EE0B0; }
 .p-badge.status.want { color: #58DAD2; }
