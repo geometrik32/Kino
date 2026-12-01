@@ -220,20 +220,23 @@ pub(crate) fn TooltipLayer(host: TooltipHost) -> Element {
     }
 }
 
-/// Single-line title that shows ellipsis when clipped and smoothly scrolls the full text on hover.
+/// Single-line title that shows ellipsis when clipped and smoothly scrolls the full text automatically.
 #[component]
-pub(crate) fn ScrollTitle(title: String, #[props(default = "name".to_owned())] class: String) -> Element {
+pub(crate) fn ScrollTitle(
+    title: String,
+    #[props(default = "name".to_owned())] class: String,
+) -> Element {
     let mut el = use_signal(|| None::<Rc<MountedData>>);
-    let mut hovered = use_signal(|| false);
     let mut scroll_px = use_signal(|| 0.0f64);
     let mut dur_s = use_signal(|| 0.0f64);
 
-    let active = hovered() && scroll_px() > 0.0;
+    let active = scroll_px() > 0.0;
     let cls = if active { format!("{class} scrolling") } else { class };
     let track_style = if active {
         format!(
-            "--scroll-x: -{:.1}px; animation-duration: {:.2}s;",
+            "--scroll-x: -{:.1}px; --scroll-dur: {:.2}s; animation-duration: {:.2}s;",
             scroll_px(),
+            dur_s(),
             dur_s()
         )
     } else {
@@ -243,15 +246,11 @@ pub(crate) fn ScrollTitle(title: String, #[props(default = "name".to_owned())] c
     rsx! {
         div {
             class: "{cls}",
-            onmounted: move |e| el.set(Some(e.data())),
-            onmouseenter: move |_| {
-                hovered.set(true);
-                let Some(node) = el() else { return };
+            onmounted: move |e| {
+                let node = e.data();
+                el.set(Some(node.clone()));
                 spawn(async move {
                     if let (Ok(sz), Ok(rect)) = (node.get_scroll_size().await, node.get_client_rect().await) {
-                        if !*hovered.peek() {
-                            return;
-                        }
                         let overflow = sz.width - rect.width();
                         if overflow > 2.0 {
                             let dist = (overflow + 8.0).ceil();
@@ -263,10 +262,6 @@ pub(crate) fn ScrollTitle(title: String, #[props(default = "name".to_owned())] c
                         }
                     }
                 });
-            },
-            onmouseleave: move |_| {
-                hovered.set(false);
-                scroll_px.set(0.0);
             },
             span { class: "scroll-title-track", style: "{track_style}", "{title}" }
         }

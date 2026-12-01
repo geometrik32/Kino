@@ -574,7 +574,9 @@ async fn put_status(
         let msk = FixedOffset::east_opt(3 * 3600).expect("UTC+3");
         let today = Utc::now().with_timezone(&msk).format("%Y-%m-%d").to_string();
         let details = state.catalog.details(kind, tmdb_id).await?;
-        let unreleased = details.is_unreleased(&today);
+        let unreleased = details.is_unreleased(&today)
+            || (kind == MediaKind::Movie
+                && matches!(crate::popular_movies::has_release(&state, tmdb_id).await, Ok(false)));
         if u.status == Some(TitleStatus::WaitingRelease) && !unreleased {
             return Err(AppError::bad_request(
                 "Статус «Жду» доступен только для ещё не вышедших фильмов и сериалов",

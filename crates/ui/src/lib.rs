@@ -1876,6 +1876,7 @@ pub fn TitleView(
     #[props(default)] on_external: Option<EventHandler<String>>,
 ) -> Element {
     let mut rewatch_open = use_signal(|| false);
+    let mut overview_expanded = use_signal(|| false);
     let tip = use_tip();
     let s = &details.summary;
     let movie_views_label = (s.kind == MediaKind::Movie && completed_movie_views > 0).then(|| {
@@ -2070,8 +2071,26 @@ pub fn TitleView(
                         p { class: "tagline", "{t}" }
                     }
                     if let Some(o) = s.overview.as_deref().filter(|o| !o.is_empty()) {
-                        p { class: "overview", "{o}" }
+                        {
+                            let is_long = o.chars().count() > 140;
+                            let expanded = overview_expanded();
+                            let p_cls = if !is_long || expanded { "overview" } else { "overview clamped" };
+                            rsx! {
+                                div { class: "overview-wrap",
+                                    p { class: "{p_cls}", "{o}" }
+                                    if is_long {
+                                        button {
+                                            class: "overview-more",
+                                            r#type: "button",
+                                            onclick: move |_| overview_expanded.toggle(),
+                                            if expanded { "Свернуть" } else { "Развернуть" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                    div { class: "hero-actions",
                     div { class: "cta-row",
                         if has_rewatch_modes {
                             {
@@ -2249,6 +2268,7 @@ pub fn TitleView(
                             show_caption: true,
                             on_rate,
                         }
+                    }
                     }
                     if !peers.is_empty() {
                         div { class: "peers-strip",
