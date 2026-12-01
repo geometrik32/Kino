@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use kino_core::{
-    is_finished, normalize_quality_key, ContinueItem, Me, MediaKind, Progress, ProgressUpdate, ReleaseChoice,
-    ReleaseChoiceUpdate, ReleaseRef, Role, WatchlistItem,
+    normalize_quality_key, ContinueItem, Me, MediaKind, Progress, ProgressUpdate, ReleaseChoice, ReleaseChoiceUpdate,
+    ReleaseRef, Role, WatchlistItem,
 };
 use rand::{distr::Alphanumeric, Rng};
 use sqlx::{PgPool, Row};
@@ -358,74 +358,65 @@ pub async fn save_progress(pool: &PgPool, user_id: i64, u: &ProgressUpdate) -> R
         MediaKind::Tv => (u.season, u.episode),
     };
     let mut tx = pool.begin().await?;
-    let finished = is_finished(u.position_sec, u.duration_sec);
-    if u.kind == MediaKind::Movie {
-        sqlx::query(
-            "INSERT INTO title_state (user_id, media_kind, tmdb_id) VALUES ($1, 'movie', $2)
-             ON CONFLICT DO NOTHING",
-        )
+    sqlx::query("INSERT INTO title_state (user_id, media_kind, tmdb_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
         .bind(user_id)
+        .bind(u.kind.as_str())
         .bind(u.tmdb_id)
         .execute(&mut *tx)
         .await?;
-        let (completed, closed_at): (i32, Option<i64>) = sqlx::query_as(
-            "SELECT completed_movie_views, movie_closed_at_ms FROM title_state
-             WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = $2 FOR UPDATE",
-        )
+    sqlx::query("SELECT user_id FROM title_state WHERE user_id=$1 AND media_kind=$2 AND tmdb_id=$3 FOR UPDATE")
         .bind(user_id)
+        .bind(u.kind.as_str())
         .bind(u.tmdb_id)
         .fetch_one(&mut *tx)
         .await?;
+    let viewing = crate::viewing::record(&mut tx, user_id, u, season, episode).await?;
+    let finished = viewing.finished;
+    if !viewing.accepted {
         let previous = sqlx::query(&format!(
             "SELECT {PROGRESS_COLUMNS} FROM watch_progress
-             WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = $2 AND season = 0 AND episode = 0"
+             WHERE user_id=$1 AND media_kind=$2 AND tmdb_id=$3 AND season=$4 AND episode=$5"
         ))
         .bind(user_id)
+        .bind(u.kind.as_str())
         .bind(u.tmdb_id)
+        .bind(season)
+        .bind(episode)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(previous) = previous {
             let progress = progress_from_row(&previous)?;
-            let stale_playback = closed_at.is_some_and(|closed_at| {
-                u.playback_started_at_ms
-                    .is_none_or(|started_at| started_at <= closed_at)
-            });
-            let repeat_needs_start =
-                progress.finished && (u.playback_started_at_ms.is_none() || finished || u.position_sec < 1.0);
-            if stale_playback || repeat_needs_start {
-                tx.commit().await?;
-                return Ok(ProgressSave {
-                    progress,
-                    accepted: false,
-                    newly_finished: false,
-                });
-            }
-        } else if completed > 0 && (u.playback_started_at_ms.is_none() || u.position_sec < 1.0 || finished) {
-            // Legacy watched state may have no saved position. Do not count a repeat until it starts.
             tx.commit().await?;
             return Ok(ProgressSave {
-                progress: Progress {
-                    kind: u.kind,
-                    tmdb_id: u.tmdb_id,
-                    season,
-                    episode,
-                    position_sec: 0.0,
-                    duration_sec: 0.0,
-                    finished: true,
-                    release: None,
-                    updated_at: Utc::now(),
-                },
+                progress,
                 accepted: false,
                 newly_finished: false,
             });
         }
+        tx.commit().await?;
+        return Ok(ProgressSave {
+            progress: Progress {
+                kind: u.kind,
+                tmdb_id: u.tmdb_id,
+                season,
+                episode,
+                position_sec: 0.0,
+                duration_sec: 0.0,
+                finished,
+                release: None,
+                updated_at: Utc::now(),
+            },
+            accepted: false,
+            newly_finished: false,
+        });
+    }
+    if u.kind == MediaKind::Movie {
         sqlx::query(
-            "UPDATE title_state
-             SET status = CASE WHEN $3 THEN 'watched' ELSE 'watching' END,
-                 completed_movie_views = completed_movie_views + $3::int,
-                 movie_closed_at_ms = CASE WHEN $3 THEN $4 ELSE movie_closed_at_ms END,
-                 updated_at = now()
-             WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = $2",
+            "UPDATE title_state SET status=CASE WHEN $3 THEN 'watched' ELSE 'watching' END,
+             completed_movie_views=(SELECT cardinality(completed_at) FROM viewing_state
+                 WHERE user_id=$1 AND media_kind='movie' AND tmdb_id=$2 AND season=0 AND episode=0),
+             movie_closed_at_ms=CASE WHEN $3 THEN $4 ELSE movie_closed_at_ms END, updated_at=now()
+             WHERE user_id=$1 AND media_kind='movie' AND tmdb_id=$2",
         )
         .bind(user_id)
         .bind(u.tmdb_id)
@@ -442,7 +433,7 @@ pub async fn save_progress(pool: &PgPool, user_id: i64, u: &ProgressUpdate) -> R
          ON CONFLICT (user_id, media_kind, tmdb_id, season, episode) DO UPDATE SET
            position_sec = EXCLUDED.position_sec,
            duration_sec = CASE WHEN EXCLUDED.duration_sec > 0 THEN EXCLUDED.duration_sec ELSE watch_progress.duration_sec END,
-           finished = EXCLUDED.finished OR (EXCLUDED.media_kind = 'tv' AND watch_progress.finished),
+           finished = EXCLUDED.finished,
            release_infohash = COALESCE(EXCLUDED.release_infohash, watch_progress.release_infohash),
            release_file = COALESCE(EXCLUDED.release_file, watch_progress.release_file),
            release_title = CASE WHEN EXCLUDED.release_infohash IS NULL
@@ -469,7 +460,7 @@ pub async fn save_progress(pool: &PgPool, user_id: i64, u: &ProgressUpdate) -> R
     Ok(ProgressSave {
         progress,
         accepted: true,
-        newly_finished: finished,
+        newly_finished: viewing.newly_finished,
     })
 }
 
@@ -564,6 +555,11 @@ pub async fn auto_drop_stale_titles(pool: &PgPool) -> Result<u64, sqlx::Error> {
                    )
                ) < now() - make_interval(days => $1)
              RETURNING user_id, media_kind, tmdb_id, status
+         ), reset_viewing_time AS (
+             UPDATE viewing_state v SET watched_sec=0,finished=TRUE,
+                 closed_at_ms=floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+             FROM expired e WHERE e.media_kind='movie' AND e.status='watched'
+                 AND v.user_id=e.user_id AND v.media_kind=e.media_kind AND v.tmdb_id=e.tmdb_id
          ), reset_rewatches AS (
              UPDATE watch_progress wp
              SET position_sec = 0, finished = TRUE, updated_at = now()
@@ -792,7 +788,7 @@ pub async fn shared_release_choices(
     let rows = sqlx::query(
         "SELECT rc.season, rc.episode, rc.quality_key, rc.infohash, rc.release_title,
                 rc.quality, rc.voice, rc.chosen_at, rc.manual,
-                COALESCE(NULLIF(u.first_name, ''), NULLIF(u.username, ''), 'Участник') AS picker_name,
+                COALESCE(NULLIF(TRIM(u.username), ''), NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(u.first_name), ''), NULLIF(TRIM(u.last_name), ''))), ''), 'Участник') AS picker_name,
                 COUNT(*) OVER (PARTITION BY rc.infohash) AS pick_count
          FROM release_choice rc
          JOIN users u ON u.id = rc.user_id
@@ -821,7 +817,7 @@ pub async fn release_pickers(
 ) -> Result<HashMap<String, Vec<String>>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT COALESCE(NULLIF(ts.infohash, ''), rc.infohash) AS infohash,
-                COALESCE(NULLIF(u.first_name, ''), NULLIF(u.username, ''), 'Участник') AS picker_name
+                COALESCE(NULLIF(TRIM(u.username), ''), NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(u.first_name), ''), NULLIF(TRIM(u.last_name), ''))), ''), 'Участник') AS picker_name
          FROM release_choice rc
          JOIN users u ON u.id = rc.user_id
          LEFT JOIN torrent_source ts ON ts.key = rc.infohash

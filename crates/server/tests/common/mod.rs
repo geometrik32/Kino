@@ -18,6 +18,25 @@ use tower::ServiceExt;
 pub const BOT_TOKEN: &str = "123456:TEST-token";
 pub const ADMIN_TG: i64 = 1000;
 
+/// Exercises progress with a measured playback total, advancing only the isolated test clock.
+pub async fn watch_for(pool: &PgPool, app: &Router, token: &str, mut body: Value, seconds: f64) -> Value {
+    if body.get("playback_started_at_ms").is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        body["playback_started_at_ms"] = json!(chrono::Utc::now().timestamp_millis());
+    }
+    body["watched_sec"] = json!(0.0);
+    let (code, response) = call(app, Method::PUT, "/api/progress", Some(token), Some(body.clone())).await;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    sqlx::query("UPDATE viewing_meter SET updated_at=now()-interval '4 hours'")
+        .execute(pool)
+        .await
+        .unwrap();
+    body["watched_sec"] = json!(seconds);
+    let (code, response) = call(app, Method::PUT, "/api/progress", Some(token), Some(body)).await;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    response
+}
+
 pub fn test_state(pool: PgPool) -> AppState {
     test_state_with(pool, Default::default())
 }

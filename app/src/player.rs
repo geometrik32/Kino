@@ -657,6 +657,7 @@ pub fn Player(
     let mut seeking_target = use_signal(|| None::<f64>);
     let mut force_transcode = use_signal(|| false);
     let mut last_saved = use_signal(|| 0.0_f64);
+    let mut viewing_meter = use_signal(crate::viewing::ViewingMeter::default);
 
     platform::video::use_bridge();
     // Finger or mouse: a tap on the picture shows the controls on a phone, pauses on a computer.
@@ -1094,6 +1095,7 @@ pub fn Player(
                 }),
                 device: Some(device.clone()),
                 playback_started_at_ms: i.playback_started_at_ms,
+                watched_sec: Some(viewing_meter.peek().total(i.playback_started_at_ms)),
             };
             last_saved.set(s.position);
             let t = token.clone();
@@ -2759,9 +2761,7 @@ pub fn Player(
             invalidate_prefetch();
             ws_gen.set(ws_gen() + 1);
             let s = ui.peek().clone();
-            if !sync_connected() {
-                save(false);
-            }
+            save(false);
             pause_video();
             ui.with_mut(|s| {
                 s.src.clear();
@@ -3060,6 +3060,23 @@ pub fn Player(
         let ep_ratings_ev = ep_ratings.clone();
         move |ev: &'static str| {
             let Some(v) = video() else { return };
+            let playback = info.peek().as_ref().and_then(|i| i.playback_started_at_ms);
+            let running = ev == "time"
+                && !v.paused()
+                && !ui.peek().waiting
+                && !ui.peek().is_sync_muted()
+                && !desired_paused()
+                && pending_seek.peek().is_none()
+                && seeking_target.peek().is_none();
+            viewing_meter.with_mut(|meter| {
+                meter.observe(
+                    playback,
+                    platform::now_ms(),
+                    offset() + v.current_time(),
+                    f64::from(rate()),
+                    running,
+                )
+            });
             match ev {
                 "time" => {
                     if pending_seek.peek().is_some() || seeking_target.peek().is_some() {
@@ -3400,9 +3417,7 @@ pub fn Player(
             invalidate_prefetch();
             ws_gen.set(ws_gen() + 1);
             let s = ui.peek().clone();
-            if !sync_connected() {
-                save(false);
-            }
+            save(false);
             pause_video();
             ui.with_mut(|s| {
                 s.src.clear();

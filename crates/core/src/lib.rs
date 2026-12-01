@@ -77,6 +77,9 @@ pub struct ProgressUpdate {
     /// Server time at which this playback was opened, to reject updates from a completed viewing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playback_started_at_ms: Option<i64>,
+    /// Cumulative media seconds actually reproduced by this playback.
+    #[serde(default)]
+    pub watched_sec: Option<f64>,
 }
 
 /// One saved position.
@@ -845,6 +848,14 @@ impl RewatchMode {
     }
 }
 
+/// Completed viewings of a film (0, 0), or of one episode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Viewing {
+    pub season: i32,
+    pub episode: i32,
+    pub completed_at: Vec<DateTime<Utc>>,
+}
+
 /// Everything the user has set or the server has derived for one title.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TitleState {
@@ -854,6 +865,8 @@ pub struct TitleState {
     /// Completed viewings of a film, including a first viewing confirmed by a rating or manual mark.
     #[serde(default)]
     pub completed_movie_views: i32,
+    #[serde(default)]
+    pub viewings: Vec<Viewing>,
     /// Explicit manual 1–5 star rating on the title itself.
     pub rating: Option<i16>,
     /// Displayed rating (manual or bottom-up arithmetic mean once >=80% below are rated).

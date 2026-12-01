@@ -334,6 +334,7 @@ impl Room {
                 }),
                 device: Some(device),
                 playback_started_at_ms,
+                watched_sec: None,
             },
         })
     }
@@ -360,7 +361,7 @@ impl SyncHub {
         Self::default()
     }
 
-    pub fn watch_parties(&self, viewer_id: i64) -> Vec<(kino_core::WatchPartyTarget, i32, i32)> {
+    pub fn watch_parties(&self, viewer_id: i64) -> Vec<(kino_core::WatchPartyTarget, i32, i32, f64, Option<f64>)> {
         let now_ms = Self::now_ms();
         let rooms = self.rooms.lock().expect("sync rooms lock");
         let mut parties = Vec::new();
@@ -378,6 +379,8 @@ impl SyncHub {
                     },
                     room.season,
                     room.episode,
+                    room.current_pos(now_ms),
+                    room.duration_sec,
                 ));
             }
         }
@@ -1625,7 +1628,7 @@ mod tests {
         };
         hub.handle_ws_msg(key, "host", host_conn, ready.clone(), None, now);
         assert!(hub.watch_parties(1).is_empty());
-        let (target, _, _) = hub.watch_parties(2).pop().unwrap();
+        let (target, _, _, _, _) = hub.watch_parties(2).pop().unwrap();
         let join = kino_core::WatchPartyJoin {
             target,
             client_id: "party-friend".into(),
@@ -1901,6 +1904,7 @@ mod tests {
                 release: None,
                 device: None,
                 playback_started_at_ms: None,
+                watched_sec: None,
             }
         ));
 

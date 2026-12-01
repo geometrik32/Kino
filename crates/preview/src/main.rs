@@ -363,6 +363,7 @@ async fn main() -> anyhow::Result<()> {
             tmdb_id: id,
             status: Some(st),
             completed_movie_views: i32::from(k == MediaKind::Movie && st == TitleStatus::Watched),
+            viewings: Vec::new(),
             rating,
             effective_rating: rating.map(f32::from),
             season_ratings: Vec::new(),

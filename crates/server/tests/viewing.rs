@@ -1,0 +1,125 @@
+#[path = "common/mod.rs"]
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::*;
+use serde_json::json;
+use sqlx::PgPool;
+
+async fn elapse(pool: &PgPool) {
+    sqlx::query("UPDATE viewing_meter SET updated_at=now()-interval '10 minutes'")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn viewing_time_counts_once_for_movies_and_episodes(pool: PgPool) {
+    let app = test_app(pool.clone());
+    let user = login_ok(&app, ADMIN_TG, None).await;
+    for kind in ["movie", "tv"] {
+        let started = chrono::Utc::now().timestamp_millis();
+        let update = |position, watched| {
+            json!({
+                "kind": kind, "tmdb_id": 603, "season": if kind == "tv" { 1 } else { 0 },
+                "episode": if kind == "tv" { 1 } else { 0 }, "position_sec": position,
+                "duration_sec": 100.0, "playback_started_at_ms": started, "watched_sec": watched
+            })
+        };
+        let send = |body| call(&app, Method::PUT, "/api/progress", Some(&user.token), Some(body));
+        let (code, saved) = send(update(0.0, 0.0)).await;
+        assert_eq!(code, StatusCode::OK, "{saved}");
+        elapse(&pool).await;
+        let (_, saved) = send(update(99.0, 2.0)).await;
+        assert_eq!(saved["finished"], false, "a seek to the end must not count");
+        elapse(&pool).await;
+        let (_, saved) = send(update(99.0, 2.0)).await;
+        assert_eq!(saved["finished"], false, "waiting or retrying adds no credit");
+        elapse(&pool).await;
+        let (_, saved) = send(update(40.0, 69.0)).await;
+        assert_eq!(saved["finished"], false);
+        elapse(&pool).await;
+        let (a, b) = tokio::join!(send(update(41.0, 70.0)), send(update(41.0, 70.0)));
+        assert_eq!(a.0, StatusCode::OK, "{:?}", a.1);
+        assert_eq!(b.0, StatusCode::OK, "{:?}", b.1);
+        assert_eq!(a.1["finished"], true);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT cardinality(completed_at)::bigint FROM viewing_state WHERE media_kind=$1 AND tmdb_id=603",
+        )
+        .bind(kind)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        let (_, saved) = send(update(1.0, 80.0)).await;
+        assert_eq!(
+            saved["finished"], true,
+            "late messages cannot restart a completed viewing"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn manual_mark_has_a_date_and_is_idempotent(pool: PgPool) {
+    let app = test_app(pool);
+    let user = login_ok(&app, ADMIN_TG, None).await;
+    for kind in ["movie", "tv"] {
+        let body = json!({"kind":kind,"tmdb_id":603,"season":1,"episodes":[1],"watched":true});
+        for _ in 0..2 {
+            let (code, response) = call(&app, Method::POST, "/api/marks", Some(&user.token), Some(body.clone())).await;
+            assert_eq!(code, StatusCode::NO_CONTENT, "{response}");
+        }
+        let (code, state) = call(
+            &app,
+            Method::GET,
+            &format!("/api/title/{kind}/603/state"),
+            Some(&user.token),
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{state}");
+        assert_eq!(state["viewings"][0]["completed_at"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn viewing_time_survives_a_new_session_and_stays_private(pool: PgPool) {
+    let app = test_app(pool.clone());
+    let owner = login_ok(&app, ADMIN_TG, None).await;
+    let (_, invite) = call(&app, Method::POST, "/api/invites", Some(&owner.token), None).await;
+    let guest = login_ok(&app, 90210, invite["code"].as_str()).await;
+    let started = chrono::Utc::now().timestamp_millis();
+    for (token, watched, session) in [
+        (&owner.token, 40.0, started),
+        (&guest.token, 2.0, started),
+        (&owner.token, 30.0, started + 1),
+    ] {
+        let body = |total| {
+            json!({"kind":"movie","tmdb_id":603,"position_sec":99.0,
+            "duration_sec":100.0,"playback_started_at_ms":session,"watched_sec":total})
+        };
+        call(&app, Method::PUT, "/api/progress", Some(token), Some(body(0.0))).await;
+        elapse(&pool).await;
+        let (code, response) = call(&app, Method::PUT, "/api/progress", Some(token), Some(body(watched))).await;
+        assert_eq!(code, StatusCode::OK, "{response}");
+    }
+    let (_, owner_state) = call(
+        &app,
+        Method::GET,
+        "/api/title/movie/603/state",
+        Some(&owner.token),
+        None,
+    )
+    .await;
+    let (_, guest_state) = call(
+        &app,
+        Method::GET,
+        "/api/title/movie/603/state",
+        Some(&guest.token),
+        None,
+    )
+    .await;
+    assert_eq!(owner_state["completed_movie_views"], 1);
+    assert_eq!(guest_state["completed_movie_views"], 0);
+    assert_eq!(guest_state["status"], "watching");
+}

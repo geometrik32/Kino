@@ -609,6 +609,15 @@ async fn downloaded_movie_resumes_an_unfinished_rewatch(pool: PgPool) {
     )
     .await;
     assert_eq!(code, StatusCode::OK);
+    watch_for(
+        &pool,
+        &app,
+        &user.token,
+        json!({"kind":"movie","tmdb_id":603,"position_sec":269.0,"duration_sec":8000.0,
+               "playback_started_at_ms":first["playback_started_at_ms"]}),
+        269.0,
+    )
+    .await;
     let (code, reopened) = call(&app, Method::POST, "/api/play", token, Some(request)).await;
     assert_eq!(code, StatusCode::OK, "{reopened}");
     assert_eq!(reopened["preloaded"], true);

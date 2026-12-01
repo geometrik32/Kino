@@ -1037,7 +1037,7 @@ async fn play(
     user: CurrentUser,
     Json(req): Json<PlayRequest>,
 ) -> Result<Json<PlayInfo>, AppError> {
-    let playback_started_at_ms = (req.kind == MediaKind::Movie).then(|| Utc::now().timestamp_millis());
+    let playback_started_at_ms = Some(Utc::now().timestamp_millis());
     let key = req.release.to_ascii_lowercase();
     if !kino_core::is_release_key(&key) || req.tmdb_id <= 0 || req.season < 0 || req.episode < 0 {
         return Err(AppError::bad_request(

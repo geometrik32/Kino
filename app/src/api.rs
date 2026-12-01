@@ -244,7 +244,25 @@ pub async fn hide_continue_title(token: &str, kind: MediaKind, id: i64) -> Resul
 }
 
 pub async fn home(token: &str) -> Result<HomeFeed, Failure> {
-    get("/api/catalog/home", token).await
+    get("/api/catalog/home?separate_preloaded=true", token).await
+}
+
+pub async fn home_preloaded(token: &str) -> Result<Option<CatalogRow>, Failure> {
+    match shelf_page(token, "preloaded", 1).await {
+        Ok(page) if !page.items.is_empty() => Ok(Some(CatalogRow {
+            id: page.id,
+            title: page.title,
+            subtitle: page.subtitle,
+            categories: vec!["for_you".into(), "preloaded".into()],
+            loaded: true,
+            has_more: page.has_more,
+            page: page.page,
+            items: page.items,
+        })),
+        Ok(_) => Ok(None),
+        Err(err) if err.code == "not_found" => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 pub async fn home_shelves(token: &str, ids: &[String]) -> Result<Vec<CatalogRow>, Failure> {

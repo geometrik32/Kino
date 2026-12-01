@@ -163,7 +163,7 @@ async fn removed_device_quality_uses_default(pool: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn progress_resumes_same_release_on_any_device(pool: PgPool) {
-    let app = test_app(pool);
+    let app = test_app(pool.clone());
     let phone = login_ok(&app, ADMIN_TG, None).await;
 
     // Phone: start a film from a chosen release.
@@ -205,6 +205,14 @@ async fn progress_resumes_same_release_on_any_device(pool: PgPool) {
     assert_eq!(release.file_index, 1);
     assert_eq!(release.title.as_deref(), Some("The Matrix 1080p"));
 
+    watch_for(
+        &pool,
+        &app,
+        &computer.token,
+        json!({"kind":"movie","tmdb_id":603,"position_sec":7800.0,"duration_sec":8160.0}),
+        7800.0,
+    )
+    .await;
     // Watching to the end removes the film from "Continue watching".
     call(
         &app,
@@ -301,7 +309,7 @@ async fn hidden_continue_title_preserves_progress_and_status(pool: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn series_points_to_next_episode(pool: PgPool) {
-    let app = test_app(pool);
+    let app = test_app(pool.clone());
     let u = login_ok(&app, ADMIN_TG, None).await;
     for (ep, pos) in [(5, 3000.0), (6, 600.0)] {
         let (status, body) = call(
@@ -323,6 +331,22 @@ async fn series_points_to_next_episode(pool: PgPool) {
     assert_eq!((list[0].last.season, list[0].last.episode), (2, 6));
     assert_eq!(list[0].next_episode, None);
 
+    watch_for(
+        &pool,
+        &app,
+        &u.token,
+        json!({"kind":"tv","tmdb_id":1399,"season":2,"episode":5,"position_sec":3000.0,"duration_sec":3200.0}),
+        3000.0,
+    )
+    .await;
+    watch_for(
+        &pool,
+        &app,
+        &u.token,
+        json!({"kind":"tv","tmdb_id":1399,"season":2,"episode":6,"position_sec":3100.0,"duration_sec":3200.0}),
+        3100.0,
+    )
+    .await;
     // Finish episode 6: the card now points at episode 7.
     call(
         &app,

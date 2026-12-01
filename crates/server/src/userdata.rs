@@ -37,6 +37,7 @@ fn state_from_row(row: &PgRow) -> Result<TitleState, sqlx::Error> {
             None => None,
         },
         completed_movie_views: row.try_get("completed_movie_views")?,
+        viewings: Vec::new(),
         rating,
         effective_rating: effective_rating.or_else(|| rating.map(|r| r as f32)),
         season_ratings: Vec::new(),
@@ -120,6 +121,7 @@ pub async fn get_state(pool: &PgPool, user_id: i64, kind: MediaKind, tmdb_id: i6
             tmdb_id,
             status: None,
             completed_movie_views: 0,
+            viewings: Vec::new(),
             rating: None,
             effective_rating: None,
             season_ratings: Vec::new(),
@@ -138,6 +140,25 @@ pub async fn get_state(pool: &PgPool, user_id: i64, kind: MediaKind, tmdb_id: i6
         state.season_ratings = seasons;
         state.episode_ratings = episodes;
     }
+    let rows = sqlx::query(
+        "SELECT season, episode, completed_at FROM viewing_state
+         WHERE user_id = $1 AND media_kind = $2 AND tmdb_id = $3",
+    )
+    .bind(user_id)
+    .bind(kind.as_str())
+    .bind(tmdb_id)
+    .fetch_all(pool)
+    .await?;
+    state.viewings = rows
+        .iter()
+        .map(|row| {
+            Ok(kino_core::Viewing {
+                season: row.try_get("season")?,
+                episode: row.try_get("episode")?,
+                completed_at: row.try_get("completed_at")?,
+            })
+        })
+        .collect::<Result<_, sqlx::Error>>()?;
     Ok(state)
 }
 
@@ -706,6 +727,37 @@ async fn mark_many_tx(
         return Ok(());
     }
     let (seasons, episodes): (Vec<i32>, Vec<i32>) = unique.into_iter().unzip();
+    sqlx::query(
+        "INSERT INTO viewing_state (user_id,media_kind,tmdb_id,season,episode,finished,completed_at,closed_at_ms)
+         SELECT $1,$2,$3,s,e,$6,
+             CASE WHEN $6 THEN ARRAY[now()] ELSE ARRAY[]::timestamptz[] END,
+             floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+         FROM UNNEST($4::int[],$5::int[]) AS t(s,e)
+         ON CONFLICT (user_id,media_kind,tmdb_id,season,episode) DO UPDATE SET
+             completed_at=CASE WHEN $6 AND NOT viewing_state.finished
+                 THEN array_append(viewing_state.completed_at,now()) ELSE viewing_state.completed_at END,
+             finished=$6,watched_sec=0,
+             closed_at_ms=floor(extract(epoch FROM clock_timestamp())*1000)::bigint",
+    )
+    .bind(user_id)
+    .bind(kind.as_str())
+    .bind(tmdb_id)
+    .bind(&seasons)
+    .bind(&episodes)
+    .bind(watched)
+    .execute(&mut *conn)
+    .await?;
+    if kind == MediaKind::Movie {
+        sqlx::query(
+            "UPDATE title_state SET completed_movie_views=(SELECT cardinality(completed_at)
+             FROM viewing_state WHERE user_id=$1 AND media_kind='movie' AND tmdb_id=$2 AND season=0 AND episode=0)
+             WHERE user_id=$1 AND media_kind='movie' AND tmdb_id=$2",
+        )
+        .bind(user_id)
+        .bind(tmdb_id)
+        .execute(&mut *conn)
+        .await?;
+    }
     if watched {
         sqlx::query(
             "INSERT INTO watch_progress
@@ -1210,7 +1262,7 @@ pub async fn all_server_preloads(
         "SELECT p.id, p.user_id, p.media_kind, p.tmdb_id, p.season, p.infohash, p.title,
                 p.state, p.progress, p.size_bytes, p.requested_at, p.ready_at, p.delete_after,
                 p.owner_watched_at, p.whole_torrent,
-                COALESCE(NULLIF(u.first_name, ''), NULLIF(u.username, ''), 'Участник') AS requester_name
+                COALESCE(NULLIF(TRIM(u.username), ''), NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(u.first_name), ''), NULLIF(TRIM(u.last_name), ''))), ''), 'Участник') AS requester_name
          FROM preload p
          JOIN users u ON u.id = p.user_id
          WHERE p.state <> 'deleted' OR (

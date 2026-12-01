@@ -128,12 +128,10 @@ class MainActivity : WryActivity() {
         applyWindowBarAppearance()
         val cb = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
-                mWebViewRef?.post {
-                    mWebViewRef?.evaluateJavascript(
-                        "if(window.__kinoNativeBack){window.__kinoNativeBack();}",
-                        null
-                    )
-                }
+                mWebViewRef?.evaluateJavascript(
+                    "if(window.__kinoNativeBack){window.__kinoNativeBack();}",
+                    null
+                )
             }
         }
         backCallback = cb
@@ -580,6 +578,7 @@ class MainActivity : WryActivity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (exo.mediaItemCount == 0) return
                 val isIoError = error.errorCode in 2000..2999
                 if (isIoError && ioRetryCount < MAX_IO_RETRIES) {
                     ioRetryCount += 1
@@ -838,10 +837,16 @@ class MainActivity : WryActivity() {
         ioRetryCount = 0
         openSeq = seq
         runOnUiThread {
+            if (seq != openSeq) return@runOnUiThread
             tickerRunning = false
             mainHandler.removeCallbacks(tickRunnable)
-            player?.release()
-            player = null
+            // Keep the idle player for the next film. Releasing it here waits for
+            // the playback thread while Android is handling back navigation.
+            player?.let { exo ->
+                exo.pause()
+                exo.stop()
+                exo.clearMediaItems()
+            }
             subtitleView?.setCues(emptyList())
             playerContainer?.keepScreenOn = false
             playerContainer?.visibility = View.GONE

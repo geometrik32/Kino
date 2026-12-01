@@ -588,9 +588,14 @@ pub fn PosterCard(
     };
     let rate = rating(&item);
     let eff_status = status_badge.or(if hide_status_badge { None } else { item.user_status });
-    let is_watched = eff_status == Some(TitleStatus::Watched);
+    let has_my_rating = item.user_rating.is_some_and(|r| r > 0.0);
+    let is_watched = eff_status == Some(TitleStatus::Watched) && !has_my_rating;
+    let is_dropped = eff_status == Some(TitleStatus::Dropped);
+    let is_want = eff_status == Some(TitleStatus::Want);
+    let is_wait_ep = eff_status == Some(TitleStatus::WaitingEpisode);
+    let is_wait_rel = eff_status == Some(TitleStatus::WaitingRelease);
     let peer_chip = peer_card_chip(&item.peers);
-    let has_dots = item.preloaded || is_watched || peer_chip.is_some();
+    let has_dots = item.preloaded || is_watched || is_dropped || is_want || is_wait_ep || is_wait_rel || peer_chip.is_some();
     let watched_tip = if item.kind == MediaKind::Tv {
         "Вы уже посмотрели этот сериал"
     } else {
@@ -634,6 +639,38 @@ pub fn PosterCard(
                                 onmounted: move |e| tip.mount(1, e.data()),
                                 onmouseenter: move |_| tip.show(1, watched_tip),
                                 onmouseleave: move |_| tip.hide(1),
+                            }
+                        }
+                        if is_dropped {
+                            span {
+                                class: "p-dot dropped",
+                                onmounted: move |e| tip.mount(8, e.data()),
+                                onmouseenter: move |_| tip.show(8, "Вы бросили этот тайтл"),
+                                onmouseleave: move |_| tip.hide(8),
+                            }
+                        }
+                        if is_want {
+                            span {
+                                class: "p-dot want",
+                                onmounted: move |e| tip.mount(9, e.data()),
+                                onmouseenter: move |_| tip.show(9, "Хочу посмотреть"),
+                                onmouseleave: move |_| tip.hide(9),
+                            }
+                        }
+                        if is_wait_ep {
+                            span {
+                                class: "p-dot waitep",
+                                onmounted: move |e| tip.mount(12, e.data()),
+                                onmouseenter: move |_| tip.show(12, "Жду следующую серию"),
+                                onmouseleave: move |_| tip.hide(12),
+                            }
+                        }
+                        if is_wait_rel {
+                            span {
+                                class: "p-dot waitrel",
+                                onmounted: move |e| tip.mount(13, e.data()),
+                                onmouseenter: move |_| tip.show(13, "Жду выхода"),
+                                onmouseleave: move |_| tip.hide(13),
                             }
                         }
                         if let Some((_, ref peer_tip)) = peer_chip {
@@ -705,6 +742,46 @@ pub fn PosterCard(
                             onmouseleave: move |_| tip.hide(6),
                             span { class: "p-chip-dot" }
                             span { "Просмотрен" }
+                        }
+                    }
+                    if is_dropped {
+                        span {
+                            class: "p-chip dropped",
+                            onmounted: move |e| tip.mount(10, e.data()),
+                            onmouseenter: move |_| tip.show(10, "Вы бросили этот тайтл"),
+                            onmouseleave: move |_| tip.hide(10),
+                            span { class: "p-chip-dot" }
+                            span { "Брошен" }
+                        }
+                    }
+                    if is_want {
+                        span {
+                            class: "p-chip want",
+                            onmounted: move |e| tip.mount(11, e.data()),
+                            onmouseenter: move |_| tip.show(11, "Хочу посмотреть"),
+                            onmouseleave: move |_| tip.hide(11),
+                            span { class: "p-chip-dot" }
+                            span { "Хочу посмотреть" }
+                        }
+                    }
+                    if is_wait_ep {
+                        span {
+                            class: "p-chip waitep",
+                            onmounted: move |e| tip.mount(14, e.data()),
+                            onmouseenter: move |_| tip.show(14, "Жду следующую серию"),
+                            onmouseleave: move |_| tip.hide(14),
+                            span { class: "p-chip-dot" }
+                            span { "Жду серию" }
+                        }
+                    }
+                    if is_wait_rel {
+                        span {
+                            class: "p-chip waitrel",
+                            onmounted: move |e| tip.mount(15, e.data()),
+                            onmouseenter: move |_| tip.show(15, "Жду выхода"),
+                            onmouseleave: move |_| tip.hide(15),
+                            span { class: "p-chip-dot" }
+                            span { "Жду выхода" }
                         }
                     }
                     if let Some((peer_lbl, peer_tip)) = peer_chip {
@@ -1058,7 +1135,24 @@ pub fn PosterRow(
     #[props(default)] initial_scroll_left: f64,
     #[props(default)] on_scroll_left: Option<EventHandler<f64>>,
 ) -> Element {
-    let items_len = items.len();
+    let raw_len = items.len();
+    let mut card_limit = use_signal(|| if initial_scroll_left > 1.0 { usize::MAX } else { 6usize });
+    let mut expanding = use_signal(|| false);
+    use_effect(use_reactive!(|raw_len| {
+        let cur = card_limit();
+        if raw_len > cur && !*expanding.peek() {
+            expanding.set(true);
+            spawn(async move {
+                let _ = document::eval(
+                    "await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))); return 0;",
+                )
+                .await;
+                card_limit.set(cur.saturating_add(7));
+                expanding.set(false);
+            });
+        }
+    }));
+    let items_len = raw_len.min(card_limit());
     let has_open_all = on_open_all.is_some() || (on_open_shelf.is_some() && !shelf_id.is_empty());
     let sid_more = shelf_id.clone();
     let near_end = use_callback(move |_: ()| {
@@ -1124,8 +1218,15 @@ pub fn PosterRow(
                 has_more,
                 on_near_end: near_end_opt,
                 initial_scroll_left,
-                on_scroll_left,
-                for item in items {
+                on_scroll_left: Some(Callback::new(move |left: f64| {
+                    if left > 4.0 && *card_limit.peek() < raw_len {
+                        card_limit.set(usize::MAX);
+                    }
+                    if let Some(cb) = on_scroll_left {
+                        cb.call(left);
+                    }
+                })),
+                for item in items.into_iter().take(items_len) {
                     PosterCard { key: "{item.kind.as_str()}{item.tmdb_id}", item, on_open }
                 }
                 if loading_more {
@@ -1214,11 +1315,12 @@ fn ShelfSkeleton() -> Element {
 pub fn HomeView(
     feed: Option<HomeFeed>,
     continue_items: Vec<ContinueItem>,
+    #[props(default)] catalog_loading: bool,
     #[props(default)] hide_error: bool,
     #[props(default = "for_you".to_owned())] active_category: String,
-    #[props(default)] loading_shelves: Vec<String>,
     #[props(default)] loading_row_pages: Vec<String>,
     #[props(default)] loading_more_rows: bool,
+    #[props(default)] more_rows_error: bool,
     on_open: EventHandler<TitleSummary>,
     on_play: EventHandler<ContinueItem>,
     on_drop: EventHandler<ContinueItem>,
@@ -1234,6 +1336,25 @@ pub fn HomeView(
 ) -> Element {
     let cont_len = continue_items.len();
     let mut cats_restored = use_signal(|| false);
+    let total_loaded = feed.as_ref().map_or(0, |f| {
+        f.rows
+            .iter()
+            .filter(|r| r.loaded && (active_category == "for_you" || r.categories.iter().any(|c| c == &active_category)))
+            .count()
+    });
+    let mut row_limit = use_signal(|| 3usize);
+    let mut expanding = use_signal(|| false);
+    use_effect(use_reactive!(|total_loaded| {
+        let cur = row_limit();
+        if total_loaded > cur && !*expanding.peek() {
+            expanding.set(true);
+            spawn(async move {
+                let _ = document::eval("await new Promise(r => requestAnimationFrame(() => r())); return 0;").await;
+                row_limit.set(cur + 2);
+                expanding.set(false);
+            });
+        }
+    }));
     let cont_scroll = row_scrolls.get("__continue__").copied().unwrap_or(0.0);
     let on_cont_scroll = on_row_scroll.map(|cb| {
         Callback::new(move |left: f64| {
@@ -1340,7 +1461,7 @@ pub fn HomeView(
                         ShelfSkeleton {}
                         ShelfSkeleton {}
                     }
-                    for row in loaded_rows {
+                    for row in loaded_rows.into_iter().take(row_limit()) {
                         {
                             let row_loading = loading_row_pages.iter().any(|id| id == &row.id);
                             let row_init_scroll = row_scrolls.get(&row.id).copied().unwrap_or(0.0);
@@ -1368,11 +1489,14 @@ pub fn HomeView(
                             }
                         }
                     }
+                    if catalog_loading {
+                        ShelfSkeleton {}
+                    }
                     if hidden_count > 0 {
-                        if loading_more_rows || !loading_shelves.is_empty() {
-                            ShelfSkeleton {}
-                        }
-                        div { id: "home-lazy-sentinel", class: "home-more",
+                        div { class: "home-more",
+                            if more_rows_error {
+                                p { role: "status", "Не удалось загрузить подборки. Попробуйте ещё раз." }
+                            }
                             if !hint.is_empty() {
                                 p { class: "muted small", "{hint}" }
                             }
@@ -1651,6 +1775,7 @@ pub fn TitleView(
     progress: Vec<Progress>,
     status: Option<TitleStatus>,
     #[props(default)] completed_movie_views: i32,
+    #[props(default)] viewings: Vec<kino_core::Viewing>,
     /// The user's own 1–5 rating.
     my_rating: Option<i16>,
     /// Effective 1–5 rating (e.g. derived bottom-up average once ≥80% is rated).
@@ -1847,7 +1972,11 @@ pub fn TitleView(
                             }
                         }
                         if let Some(label) = movie_views_label {
-                            span { class: "proj-pill", "{label}" }
+                            ViewingBadge {
+                                label,
+                                dates: viewings.iter().find(|v| v.season == 0 && v.episode == 0)
+                                    .map(|v| v.completed_at.clone()).unwrap_or_default(),
+                            }
                         }
                         for m in meta { span { "{m}" } }
                         if let Some(id) = details.imdb_id.as_deref().filter(|id| is_valid_imdb_id(id)) {
@@ -2209,6 +2338,7 @@ pub fn TitleView(
                                             progress: progress.iter().find(|p| p.season == season.number && p.episode == ep.number).cloned(),
                                             current: current == Some((season.number, ep.number)),
                                             rating: ep_r,
+                                            viewing: viewings.iter().find(|v| v.season == season.number && v.episode == ep.number).cloned(),
                                             download: ep_dl,
                                             download_starting: ep_dl_starting,
                                             on_play,
@@ -2540,6 +2670,28 @@ fn episode_download_info(downloads: &[PreloadItem], season: i32, episode: i32) -
 }
 
 #[component]
+fn ViewingBadge(label: String, dates: Vec<chrono::DateTime<chrono::Utc>>) -> Element {
+    let moscow = chrono::FixedOffset::east_opt(3 * 3600).expect("UTC+3");
+    let mut open = use_signal(|| false);
+    rsx! {
+        div { class: if open() { "viewing-dates is-open" } else { "viewing-dates" },
+            button {
+                class: "proj-pill",
+                "aria-expanded": open(),
+                onclick: move |_| open.toggle(),
+                onblur: move |_| open.set(false),
+                "{label}"
+            }
+            div { class: "viewing-dates-list",
+                for date in dates {
+                    div { "{date.with_timezone(&moscow).format(\"%d.%m.%Y\")}" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 fn EpisodeRow(
     tmdb_id: i64,
     season: i32,
@@ -2552,6 +2704,7 @@ fn EpisodeRow(
     progress: Option<Progress>,
     current: bool,
     #[props(default)] rating: Option<i16>,
+    #[props(default)] viewing: Option<kino_core::Viewing>,
     #[props(default)] download: Option<EpisodeDownloadInfo>,
     #[props(default)] download_starting: bool,
     on_play: EventHandler<PlayTarget>,
@@ -2584,6 +2737,7 @@ fn EpisodeRow(
     let target_rel = target.clone();
     let target_dl = target.clone();
     let done = progress.as_ref().is_some_and(|p| p.finished);
+    let has_viewings = viewing.as_ref().is_some_and(|v| !v.completed_at.is_empty());
     let in_prog_pct = progress
         .as_ref()
         .filter(|p| !p.finished && p.duration_sec > 0.0 && p.position_sec > 0.0)
@@ -2694,8 +2848,20 @@ fn EpisodeRow(
                 }
             }
             div { class: "ep-right",
+                if let Some(viewing) = viewing.filter(|v| !v.completed_at.is_empty()) {
+                    {
+                        let count = viewing.completed_at.len();
+                        let label = if done {
+                            format!("Просмотрено {count} {}", plural(count, "раз", "раза", "раз"))
+                        } else {
+                            format!("{}-й просмотр", count + 1)
+                        };
+                        rsx! { ViewingBadge { label, dates: viewing.completed_at } }
+                    }
+                }
                 match &progress {
-                    Some(p) if p.finished => rsx! { div { class: "ep-state done", "Просмотрено" } },
+                    Some(p) if p.finished && !has_viewings => rsx! { div { class: "ep-state done", "Просмотрено" } },
+                    Some(p) if p.finished => rsx! {},
                     Some(p) if p.duration_sec > 0.0 => rsx! { div { class: "ep-state", "{clock(p.position_sec)} из {clock(p.duration_sec)}" } },
                     Some(p) if p.position_sec > 0.0 => rsx! { div { class: "ep-state", "на {clock(p.position_sec)}" } },
                     _ => rsx! {},

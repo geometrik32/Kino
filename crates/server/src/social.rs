@@ -12,12 +12,19 @@ use sqlx::{PgPool, Row};
 
 use crate::{avatar, catalog::Catalog, sync::SyncHub, userdata};
 
-pub fn display_name(first_name: Option<&str>, username: Option<&str>) -> String {
-    if let Some(f) = first_name.map(str::trim).filter(|s| !s.is_empty()) {
-        return f.to_owned();
-    }
+pub fn display_name(first_name: Option<&str>, last_name: Option<&str>, username: Option<&str>) -> String {
     if let Some(u) = username.map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("@{u}");
+        return u.to_owned();
+    }
+    let name = [first_name, last_name]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !name.is_empty() {
+        return name;
     }
     "Участник".to_owned()
 }
@@ -122,7 +129,7 @@ pub async fn enrich_summaries(
     let Ok(rows) = sqlx::query(
         "SELECT ts.user_id, ts.media_kind, ts.tmdb_id, ts.status,
                 COALESCE(ts.effective_rating, ts.rating::real) AS score,
-                u.first_name, u.username, u.avatar_hash
+                u.first_name, u.last_name, u.username, u.avatar_hash
          FROM title_state ts
          JOIN users u ON u.id = ts.user_id
          JOIN UNNEST($1::text[], $2::bigint[]) AS q(k, id)
@@ -168,11 +175,12 @@ pub async fn enrich_summaries(
             continue;
         }
         let first_name: Option<String> = r.try_get("first_name").ok().flatten();
+        let last_name: Option<String> = r.try_get("last_name").ok().flatten();
         let username: Option<String> = r.try_get("username").ok().flatten();
         let avatar_hash: Option<String> = r.try_get("avatar_hash").ok().flatten();
         peers_map.entry((kind, tmdb_id)).or_default().push(PeerBadge {
             user_id: uid,
-            name: display_name(first_name.as_deref(), username.as_deref()),
+            name: display_name(first_name.as_deref(), last_name.as_deref(), username.as_deref()),
             avatar_url: avatar_url_for(secret, uid, avatar_hash.as_deref()),
             status,
             rating,
@@ -193,7 +201,7 @@ pub async fn enrich_summaries(
         .map(|(&uid, _)| uid)
         .collect();
     if !active_missing.is_empty() {
-        if let Ok(urows) = sqlx::query("SELECT id, first_name, username, avatar_hash FROM users WHERE id = ANY($1)")
+        if let Ok(urows) = sqlx::query("SELECT id, first_name, last_name, username, avatar_hash FROM users WHERE id = ANY($1)")
             .bind(&active_missing)
             .fetch_all(pool)
             .await
@@ -202,11 +210,12 @@ pub async fn enrich_summaries(
                 let Ok(uid) = r.try_get::<i64, _>("id") else { continue };
                 let Some(w) = active.get(&uid) else { continue };
                 let first_name: Option<String> = r.try_get("first_name").ok().flatten();
+                let last_name: Option<String> = r.try_get("last_name").ok().flatten();
                 let username: Option<String> = r.try_get("username").ok().flatten();
                 let avatar_hash: Option<String> = r.try_get("avatar_hash").ok().flatten();
                 peers_map.entry((w.kind, w.tmdb_id)).or_default().push(PeerBadge {
                     user_id: uid,
-                    name: display_name(first_name.as_deref(), username.as_deref()),
+                    name: display_name(first_name.as_deref(), last_name.as_deref(), username.as_deref()),
                     avatar_url: avatar_url_for(secret, uid, avatar_hash.as_deref()),
                     status: Some(TitleStatus::Watching),
                     rating: None,
@@ -340,7 +349,7 @@ pub async fn list_users_public(
 ) -> Result<Vec<UserPublicProfile>, sqlx::Error> {
     let active = active_watchers_map(pool, sync).await;
     let rows = sqlx::query(
-        "SELECT u.id, u.first_name, u.username, u.avatar_hash,
+        "SELECT u.id, u.first_name, u.last_name, u.username, u.avatar_hash,
                 COUNT(*) FILTER (WHERE ts.status = 'watched') AS watched_count,
                 COUNT(*) FILTER (WHERE ts.status = 'watching') AS watching_count,
                 COUNT(*) FILTER (WHERE ts.status = 'want') AS want_count,
@@ -360,6 +369,7 @@ pub async fn list_users_public(
     for r in rows {
         let uid: i64 = r.try_get("id")?;
         let first_name: Option<String> = r.try_get("first_name")?;
+        let last_name: Option<String> = r.try_get("last_name")?;
         let username: Option<String> = r.try_get("username")?;
         let avatar_hash: Option<String> = r.try_get("avatar_hash")?;
         let watching_now = active.get(&uid).map(|w| WatchingNowItem {
@@ -375,7 +385,7 @@ pub async fn list_users_public(
         }
         profiles.push(UserPublicProfile {
             id: uid,
-            name: display_name(first_name.as_deref(), username.as_deref()),
+            name: display_name(first_name.as_deref(), last_name.as_deref(), username.as_deref()),
             username,
             avatar_url: avatar_url_for(secret, uid, avatar_hash.as_deref()),
             watching_now,
@@ -412,18 +422,18 @@ pub async fn watch_parties(
     if parties.is_empty() {
         return Ok(Vec::new());
     }
-    let host_ids: Vec<_> = parties.iter().map(|(target, _, _)| target.host_id).collect();
-    let names: HashMap<_, _> = sqlx::query_as::<_, (i64, Option<String>, Option<String>)>(
-        "SELECT id, first_name, username FROM users WHERE id = ANY($1)",
+    let host_ids: Vec<_> = parties.iter().map(|(target, _, _, _, _)| target.host_id).collect();
+    let names: HashMap<_, _> = sqlx::query_as::<_, (i64, Option<String>, Option<String>, Option<String>)>(
+        "SELECT id, first_name, last_name, username FROM users WHERE id = ANY($1)",
     )
     .bind(&host_ids)
     .fetch_all(pool)
     .await?
     .into_iter()
-    .map(|(id, first_name, username)| (id, display_name(first_name.as_deref(), username.as_deref())))
+    .map(|(id, first_name, last_name, username)| (id, display_name(first_name.as_deref(), last_name.as_deref(), username.as_deref())))
     .collect();
     Ok(
-        stream::iter(parties.into_iter().filter_map(|(target, season, episode)| {
+        stream::iter(parties.into_iter().filter_map(|(target, season, episode, position_sec, duration_sec)| {
             let host_name = names.get(&target.host_id)?.clone();
             Some(async move {
                 let title = catalog
@@ -436,6 +446,8 @@ pub async fn watch_parties(
                     host_name,
                     season,
                     episode,
+                    position_sec,
+                    duration_sec,
                     title,
                 }
             })
@@ -455,7 +467,7 @@ pub async fn user_public_library(
     target_user_id: i64,
 ) -> Result<Option<UserSocialLibrary>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT u.id, u.first_name, u.username, u.avatar_hash,
+        "SELECT u.id, u.first_name, u.last_name, u.username, u.avatar_hash,
                 COUNT(*) FILTER (WHERE ts.status = 'watched') AS watched_count,
                 COUNT(*) FILTER (WHERE ts.status = 'watching') AS watching_count,
                 COUNT(*) FILTER (WHERE ts.status = 'want') AS want_count,
@@ -473,6 +485,7 @@ pub async fn user_public_library(
     };
     let active = active_watchers_map(pool, sync).await;
     let first_name: Option<String> = r.try_get("first_name")?;
+    let last_name: Option<String> = r.try_get("last_name")?;
     let username: Option<String> = r.try_get("username")?;
     let avatar_hash: Option<String> = r.try_get("avatar_hash")?;
     let mut watching_now = active.get(&target_user_id).map(|w| WatchingNowItem {
@@ -488,7 +501,7 @@ pub async fn user_public_library(
     }
     let profile = UserPublicProfile {
         id: target_user_id,
-        name: display_name(first_name.as_deref(), username.as_deref()),
+        name: display_name(first_name.as_deref(), last_name.as_deref(), username.as_deref()),
         username,
         avatar_url: avatar_url_for(secret, target_user_id, avatar_hash.as_deref()),
         watching_now,

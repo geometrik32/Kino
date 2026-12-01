@@ -12,6 +12,7 @@ mod api;
 mod native;
 mod platform;
 mod player;
+mod viewing;
 mod sync;
 mod telegram;
 mod updater;
@@ -22,11 +23,11 @@ use std::collections::{HashMap, VecDeque};
 
 use dioxus::prelude::*;
 use kino_core::{
-    image_url, normalize_quality_key, AuthResponse, CalendarEntry, ContinueItem, HistoryEntry, HomeFeed, ImageSize,
-    MarkWatched, MediaKind, PersonDetails, PreloadItem, PreloadRequest, PreloadState, Progress, ReleaseChoice,
-    ReleaseChoiceUpdate, ResolveReleaseRequest, ResolveReleaseResponse, RewatchMode, SearchResults,
-    SearchSourcesSettings, Season, TitleDetails, TitleExtras, TitleState, TitleStatus, TitleSummary, UserPrefs,
-    UserPublicProfile, UserSocialLibrary, VideoScale, WidgetAuthRequest,
+    image_url, normalize_quality_key, AuthResponse, CalendarEntry, CatalogRow, ContinueItem, HistoryEntry,
+    HomeCategory, HomeFeed, ImageSize, MarkWatched, MediaKind, PersonDetails, PreloadItem, PreloadRequest,
+    PreloadState, Progress, ReleaseChoice, ReleaseChoiceUpdate, ResolveReleaseRequest, ResolveReleaseResponse,
+    RewatchMode, SearchResults, SearchSourcesSettings, Season, TitleDetails, TitleExtras, TitleState, TitleStatus,
+    TitleSummary, UserPrefs, UserPublicProfile, UserSocialLibrary, VideoScale, WidgetAuthRequest,
 };
 use kino_ui::{
     icons, play_target, AppUpdateUi, DesktopDragStrip, HomeView, Icon, LoginView, MyFilters, MyKindFilter, MySection,
@@ -130,6 +131,13 @@ fn use_window_chrome() -> Option<WindowChrome> {
                 | WindowEvent::Moved(_)
                 | WindowEvent::Focused(_)
                 | WindowEvent::ScaleFactorChanged { .. } => {
+                    #[cfg(target_os = "windows")]
+                    let now_max = if platform::player_window::active() {
+                        win_for_ev.fullscreen().is_some()
+                    } else {
+                        win_for_ev.is_maximized()
+                    };
+                    #[cfg(not(target_os = "windows"))]
                     let now_max = win_for_ev.is_maximized();
                     if *maximized.peek() != now_max {
                         maximized.set(now_max);
@@ -182,6 +190,7 @@ fn use_window_chrome() -> Option<WindowChrome> {
         on_toggle_maximize: Callback::new(move |_| {
             #[cfg(target_os = "windows")]
             if platform::player_window::active() {
+                platform::toggle_fullscreen();
                 return;
             }
             w_max.toggle_maximized();
@@ -634,6 +643,7 @@ const HOME_SNAPSHOT_KEY: &str = "kino.home_snapshot.v1";
 #[derive(Clone, Default)]
 struct HomeCache {
     feed: Option<HomeFeed>,
+    preloaded: Option<CatalogRow>,
     continue_items: Vec<ContinueItem>,
     row_scrolls: HashMap<String, f64>,
     cats_scroll: f64,
@@ -747,6 +757,11 @@ impl AppCache {
             }
         };
         if let Some(home) = &mut self.home {
+            if let Some(row) = &mut home.preloaded {
+                for item in &mut row.items {
+                    patch_summary(item);
+                }
+            }
             if let Some(feed) = &mut home.feed {
                 for row in &mut feed.rows {
                     for item in &mut row.items {
@@ -833,6 +848,8 @@ struct HomeSessionSnapshot {
     cats_scroll: f64,
     row_scrolls: HashMap<String, f64>,
     feed: Option<HomeFeed>,
+    #[serde(default)]
+    preloaded: Option<CatalogRow>,
     continue_items: Vec<ContinueItem>,
 }
 
@@ -844,6 +861,7 @@ fn save_home_snapshot(category: &str, scroll_y: f64, home: &HomeCache) {
         cats_scroll: home.cats_scroll,
         row_scrolls: home.row_scrolls.clone(),
         feed: home.feed.clone(),
+        preloaded: home.preloaded.clone(),
         continue_items: home.continue_items.clone(),
     };
     if let Ok(json) = serde_json::to_string(&snap) {
@@ -1073,6 +1091,7 @@ fn Main(
         if let Some(snap) = &restored_snap {
             c.home = Some(HomeCache {
                 feed: snap.feed.clone(),
+                preloaded: snap.preloaded.clone(),
                 continue_items: snap.continue_items.clone(),
                 row_scrolls: snap.row_scrolls.clone(),
                 cats_scroll: snap.cats_scroll,
@@ -1099,7 +1118,23 @@ fn Main(
     });
     let mut home_category = use_signal(|| init_category);
     let mut home_epoch = use_signal(|| 0u64);
+    let mut home_alive = use_signal(|| matches!(initial_view, View::Tab(Tab::Home)));
     let mut my_filters = use_signal(MyFilters::default);
+    let t_mine = token.clone();
+    let mut mine_items = use_resource(move || {
+        let token = t_mine.clone();
+        async move { api::my(&token).await }
+    });
+    use_effect(move || {
+        if let Some(Ok(items)) = &*mine_items.read() {
+            cache.with_mut(|c| c.mine.get_or_insert_with(MineCache::default).items = Some(items.clone()));
+        }
+    });
+    use_effect(move || {
+        if view() == View::Tab(Tab::Mine) && *mine_items.state().peek() == UseResourceState::Ready {
+            mine_items.restart();
+        }
+    });
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut live_scroll_y = use_signal(|| 0.0f64);
     let scroll_req = use_signal(|| ScrollRequest {
@@ -1462,7 +1497,13 @@ fn Main(
                 }
                 if t == Tab::Home {
                     home_category.set("for_you".to_owned());
-                    cache.with_mut(|c| c.home = None);
+                    cache.with_mut(|c| {
+                        if let Some(home) = &mut c.home {
+                            home.feed = None;
+                            home.row_scrolls.clear();
+                            home.cats_scroll = 0.0;
+                        }
+                    });
                     clear_home_snapshot();
                     let next = *home_epoch.peek() + 1;
                     home_epoch.set(next);
@@ -1587,8 +1628,12 @@ fn Main(
             },
             {
                 let cur_view = view();
+                let is_home = matches!(cur_view, View::Tab(Tab::Home));
+                if is_home && !*home_alive.peek() {
+                    home_alive.set(true);
+                }
                 let stage_key = match &cur_view {
-                    View::Tab(Tab::Home) => format!("tab-home-{}", home_epoch()),
+                    View::Tab(Tab::Home) => "tab-home-empty".to_owned(),
                     View::Tab(Tab::Search) => "tab-search".to_owned(),
                     View::Tab(Tab::Mine) => "tab-mine".to_owned(),
                     View::Tab(Tab::Profile) => "tab-profile".to_owned(),
@@ -1598,29 +1643,37 @@ fn Main(
                     View::Shelf { id, .. } => format!("shelf-{id}"),
                 };
                 rsx! {
-                    div { key: "{stage_key}",
-                        match cur_view {
-                            View::Tab(Tab::Home) => rsx! {
-                                Home {
-                                    key: "home-{home_epoch()}",
-                                    token: token.clone(),
-                                    active_category: home_category,
-                                    cache,
-                                    on_open: open,
-                                    on_open_title: move |(k, id)| open_title(k, id, false),
-                                    on_play: move |(k, id)| open_title(k, id, true),
-                                    on_join_party: move |party: kino_core::WatchParty| {
-                                        telegram::haptic(telegram::Haptic::Tap);
-                                        push_view(view, trail, home_category, cache, scroll_req,
-                                            live_scroll_y, View::WatchParty(party), None, true);
-                                    },
-                                    on_open_shelf: open_shelf,
-                                }
-                            },
+                    if home_alive() {
+                        div {
+                            key: "tab-home-{home_epoch()}",
+                            style: if is_home { "" } else { "display: none;" },
+                            Home {
+                                key: "home-{home_epoch()}",
+                                token: token.clone(),
+                                active: is_home,
+                                active_category: home_category,
+                                cache,
+                                on_open: open,
+                                on_open_title: move |(k, id)| open_title(k, id, false),
+                                on_play: move |(k, id)| open_title(k, id, true),
+                                on_join_party: move |party: kino_core::WatchParty| {
+                                    telegram::haptic(telegram::Haptic::Tap);
+                                    push_view(view, trail, home_category, cache, scroll_req,
+                                        live_scroll_y, View::WatchParty(party), None, true);
+                                },
+                                on_open_shelf: open_shelf,
+                            }
+                        }
+                    }
+                    if !is_home {
+                        div { key: "{stage_key}",
+                            match cur_view {
+                                View::Tab(Tab::Home) => rsx! {},
                             View::Tab(Tab::Search) => rsx! { Search { token: token.clone(), query, cache, on_open: open } },
                             View::Tab(Tab::Mine) => rsx! {
                                 Mine {
                                     token: token.clone(),
+                                    items_res: mine_items,
                                     section: my_section,
                                     filters: my_filters,
                                     cache,
@@ -1713,6 +1766,7 @@ fn Main(
                                     on_open: open,
                                 }
                             },
+                            }
                         }
                     }
                 }
@@ -1761,12 +1815,21 @@ fn Person(token: String, id: i64, cache: Signal<AppCache>, on_open: EventHandler
     }
 }
 
-const HOME_LAZY_BATCH: usize = 4;
+const HOME_SHELVES_REQUEST_LIMIT: usize = 12;
 const MAX_ROW_AUTO_PAGES: u32 = 4;
+
+fn take_home_preloaded(feed: &mut HomeFeed) -> Option<CatalogRow> {
+    feed.categories.retain(|cat| cat.id != "preloaded");
+    let index = feed.rows.iter().position(|row| row.id == "preloaded")?;
+    Some(feed.rows.remove(index))
+}
+
+fn position_home_rewatch(_feed: &mut HomeFeed) {}
 
 #[component]
 fn Home(
     token: String,
+    active: bool,
     active_category: Signal<String>,
     cache: Signal<AppCache>,
     on_open: EventHandler<TitleSummary>,
@@ -1775,7 +1838,15 @@ fn Home(
     on_join_party: EventHandler<kino_core::WatchParty>,
     on_open_shelf: EventHandler<(String, String, Option<String>)>,
 ) -> Element {
-    let cached_home = use_hook(|| cache.peek().home.clone());
+    let cached_home = use_hook(|| {
+        let mut home = cache.peek().home.clone()?;
+        if let Some(feed) = &mut home.feed {
+            let legacy_row = take_home_preloaded(feed);
+            home.preloaded = home.preloaded.or(legacy_row);
+            position_home_rewatch(feed);
+        }
+        Some(home)
+    });
     let has_cached_feed = cached_home.as_ref().and_then(|c| c.feed.as_ref()).is_some();
     let initial_cont = cached_home
         .as_ref()
@@ -1810,8 +1881,7 @@ fn Home(
     });
     let mut hide_error = use_signal(|| false);
     let mut feed_state = use_signal(|| cached_home.as_ref().and_then(|c| c.feed.clone()));
-    let mut need_feed_fetch = use_signal(|| !has_cached_feed);
-
+    let mut preloaded_state = use_signal(|| cached_home.as_ref().and_then(|c| c.preloaded.clone()));
     let token_cont = token.clone();
     let mut cont_res = use_resource(move || {
         let t = token_cont.clone();
@@ -1820,18 +1890,30 @@ fn Home(
     let token_feed = token.clone();
     let feed_res = use_resource(move || {
         let t = token_feed.clone();
-        let should_fetch = need_feed_fetch();
         async move {
-            if !should_fetch {
+            if has_cached_feed {
                 return Ok(None);
             }
             api::home(&t).await.map(Some)
         }
     });
+    let token_preloaded = token.clone();
+    let mut preloaded_res = use_resource(move || {
+        let t = token_preloaded.clone();
+        async move { api::home_preloaded(&t).await }
+    });
+    let mut was_active = use_signal(|| active);
+    if active != *was_active.peek() {
+        was_active.set(active);
+        if active {
+            cont_res.restart();
+            preloaded_res.restart();
+        }
+    }
 
     let mut loading_shelves = use_signal(Vec::<String>::new);
     let mut loading_row_pages = use_signal(Vec::<String>::new);
-    let mut loading_more_rows = use_signal(|| false);
+    let mut more_rows_error = use_signal(|| None::<String>);
 
     use_effect(move || {
         if let Some(Ok(items)) = &*cont_res.read() {
@@ -1843,26 +1925,45 @@ fn Home(
     });
 
     use_effect(move || {
+        if let Some(Ok(row)) = &*preloaded_res.read() {
+            if !loading_row_pages.peek().iter().any(|id| id == "preloaded")
+                && (row.is_none() || !preloaded_state.peek().as_ref().is_some_and(|row| row.page > 1))
+            {
+                preloaded_state.set(row.clone());
+                cache.with_mut(|c| c.home.get_or_insert_with(HomeCache::default).preloaded = row.clone());
+                if row.is_none() && active_category.peek().as_str() == "preloaded" {
+                    active_category.set("for_you".into());
+                }
+            }
+        }
+    });
+
+    use_effect(move || {
         if let Some(Ok(Some(f))) = &*feed_res.read() {
-            need_feed_fetch.set(false);
+            let mut f = f.clone();
+            if let Some(row) = take_home_preloaded(&mut f) {
+                // Older servers still include this shelf in the main response.
+                if !matches!(&*preloaded_res.peek(), Some(Ok(_))) && preloaded_state.peek().is_none() {
+                    preloaded_state.set(Some(row.clone()));
+                    cache.with_mut(|c| c.home.get_or_insert_with(HomeCache::default).preloaded = Some(row));
+                }
+            }
+            position_home_rewatch(&mut f);
             feed_state.set(Some(f.clone()));
-            loading_shelves.set(Vec::new());
-            loading_row_pages.set(Vec::new());
-            loading_more_rows.set(false);
             cache.with_mut(|ca| {
-                ca.home.get_or_insert_with(HomeCache::default).feed = Some(f.clone());
+                ca.home.get_or_insert_with(HomeCache::default).feed = Some(f);
             });
         }
     });
 
-    let mut lazy_backoff_until_ms = use_signal(|| 0i64);
     let mut init_cat_loaded = use_signal(|| cat_already_has_rows);
 
     let load_batch = {
         let token = token.clone();
         move |limit: usize, cat: String| {
             let batch_ids: Vec<String> = {
-                let Some(feed) = feed_state.peek().as_ref().cloned() else {
+                let feed = feed_state.peek();
+                let Some(feed) = feed.as_ref() else {
                     return;
                 };
                 let busy = loading_shelves.peek();
@@ -1884,37 +1985,36 @@ fn Home(
                     }
                 }
             });
-            loading_more_rows.set(true);
+            more_rows_error.set(None);
             let t = token.clone();
             spawn(async move {
-                match api::home_shelves(&t, &batch_ids).await {
-                    Ok(loaded) => {
-                        lazy_backoff_until_ms.set(0);
-                        feed_state.with_mut(|maybe| {
-                            let Some(feed) = maybe.as_mut() else { return };
-                            for id in &batch_ids {
-                                if let Some(pos) = feed.rows.iter().position(|r| &r.id == id) {
-                                    if let Some(fresh) = loaded.iter().find(|r| &r.id == id) {
-                                        feed.rows[pos] = fresh.clone();
-                                    } else {
-                                        feed.rows[pos].loaded = true;
-                                        feed.rows[pos].has_more = false;
-                                    }
-                                }
-                            }
-                            feed.rows.retain(|r| !r.loaded || !r.items.is_empty());
-                        });
-                        cache.with_mut(|ca| {
-                            ca.home.get_or_insert_with(HomeCache::default).feed = feed_state.peek().clone();
-                        });
-                    }
-                    Err(_) => {
-                        // Cool down for 10s after a transient failure so scroll observers don't storm the server.
-                        lazy_backoff_until_ms.set(platform::now_ms() + 10_000);
-                    }
+                let mut loaded = HashMap::new();
+                for ids in batch_ids.chunks(HOME_SHELVES_REQUEST_LIMIT) {
+                    let Ok(rows) = api::home_shelves(&t, ids).await else {
+                        more_rows_error.set(Some(cat));
+                        loading_shelves.with_mut(|v| v.retain(|id| !batch_ids.contains(id)));
+                        return;
+                    };
+                    loaded.extend(rows.into_iter().map(|row| (row.id.clone(), row)));
                 }
+                feed_state.with_mut(|maybe| {
+                    let Some(feed) = maybe.as_mut() else { return };
+                    for row in &mut feed.rows {
+                        if batch_ids.contains(&row.id) {
+                            if let Some(fresh) = loaded.remove(&row.id) {
+                                *row = fresh;
+                            } else {
+                                row.loaded = true;
+                                row.has_more = false;
+                            }
+                        }
+                    }
+                    feed.rows.retain(|r| !r.loaded || !r.items.is_empty());
+                });
+                cache.with_mut(|ca| {
+                    ca.home.get_or_insert_with(HomeCache::default).feed = feed_state.peek().clone();
+                });
                 loading_shelves.with_mut(|v| v.retain(|id| !batch_ids.contains(id)));
-                loading_more_rows.set(false);
             });
         }
     };
@@ -1932,69 +2032,19 @@ fn Home(
         });
     }
 
-    // Auto-load next deferred shelf batch when scrolling near the bottom sentinel.
-    {
-        let mut load_batch = load_batch.clone();
-        use_hook(move || {
-            struct HomeScrollGuard;
-            impl Drop for HomeScrollGuard {
-                fn drop(&mut self) {
-                    let _ = dioxus::document::eval(
-                        "if (window.__kinoHomeStop) { try { window.__kinoHomeStop(); } catch (e) {} window.__kinoHomeStop = null; }",
-                    );
-                }
-            }
-            spawn(async move {
-                let mut bridge = dioxus::document::eval(
-                    "if (window.__kinoHomeStop) { try { window.__kinoHomeStop(); } catch (e) {} }
-                     var obs = null, mo = null, lastSent = 0, observedEl = null;
-                     var emit = function() {
-                       var now = Date.now();
-                       if (now - lastSent > 500) {
-                         lastSent = now;
-                         dioxus.send(true);
-                       }
-                     };
-                     var attach = function() {
-                       var el = document.getElementById('home-lazy-sentinel');
-                       if (el === observedEl) return;
-                       if (obs && observedEl) obs.unobserve(observedEl);
-                       observedEl = el;
-                       if (obs && el) obs.observe(el);
-                     };
-                     if (typeof IntersectionObserver !== 'undefined') {
-                       obs = new IntersectionObserver(function(entries) {
-                         if (entries.some(function(e) { return e.isIntersecting; })) emit();
-                       }, { rootMargin: '350px 0px' });
-                     }
-                     if (typeof MutationObserver !== 'undefined') {
-                       mo = new MutationObserver(attach);
-                       mo.observe(document.body, { childList: true, subtree: true });
-                     }
-                     attach();
-                     window.__kinoHomeStop = function() {
-                       if (obs) obs.disconnect();
-                       if (mo) mo.disconnect();
-                     };",
-                );
-                while let Ok(true) = bridge.recv::<bool>().await {
-                    if !*loading_more_rows.peek() && platform::now_ms() >= *lazy_backoff_until_ms.peek() {
-                        load_batch(HOME_LAZY_BATCH, active_category.peek().clone());
-                    }
-                }
-            });
-            std::rc::Rc::new(HomeScrollGuard)
-        });
-    }
-
     let load_more_items = {
         let token = token.clone();
         move |shelf_id: String| {
             let next_page = {
-                let Some(feed) = feed_state.peek().as_ref().cloned() else {
-                    return;
+                let feed = feed_state.peek();
+                let preloaded = preloaded_state.peek();
+                let row = if shelf_id == "preloaded" {
+                    preloaded.as_ref()
+                } else {
+                    feed.as_ref()
+                        .and_then(|feed| feed.rows.iter().find(|row| row.id == shelf_id))
                 };
-                let Some(row) = feed.rows.iter().find(|r| r.id == shelf_id) else {
+                let Some(row) = row else {
                     return;
                 };
                 if !row.loaded || !row.has_more || row.page >= MAX_ROW_AUTO_PAGES {
@@ -2010,11 +2060,7 @@ fn Home(
             let sid = shelf_id.clone();
             spawn(async move {
                 if let Ok(page) = api::shelf_page(&t, &sid, next_page).await {
-                    feed_state.with_mut(|maybe| {
-                        let Some(feed) = maybe.as_mut() else { return };
-                        let Some(row) = feed.rows.iter_mut().find(|r| r.id == sid) else {
-                            return;
-                        };
+                    let append_page = |row: &mut CatalogRow| {
                         for item in page.items {
                             if !row
                                 .items
@@ -2026,10 +2072,29 @@ fn Home(
                         }
                         row.page = page.page;
                         row.has_more = page.has_more;
-                    });
-                    cache.with_mut(|ca| {
-                        ca.home.get_or_insert_with(HomeCache::default).feed = feed_state.peek().clone();
-                    });
+                    };
+                    if sid == "preloaded" {
+                        preloaded_state.with_mut(|row| {
+                            if let Some(row) = row {
+                                append_page(row);
+                            }
+                        });
+                        cache.with_mut(|c| {
+                            c.home.get_or_insert_with(HomeCache::default).preloaded = preloaded_state.peek().clone();
+                        });
+                    } else {
+                        feed_state.with_mut(|feed| {
+                            if let Some(row) = feed
+                                .as_mut()
+                                .and_then(|feed| feed.rows.iter_mut().find(|r| r.id == sid))
+                            {
+                                append_page(row);
+                            }
+                        });
+                        cache.with_mut(|ca| {
+                            ca.home.get_or_insert_with(HomeCache::default).feed = feed_state.peek().clone();
+                        });
+                    }
                 }
                 loading_row_pages.with_mut(|v| v.retain(|id| id != &sid));
             });
@@ -2045,20 +2110,43 @@ fn Home(
         Some(Err(e)) => Some(e.message.clone()),
         _ => None,
     };
-    let feed_for_view = match (feed_state(), &feed_err) {
-        (Some(f), _) => Some(f),
-        (None, Some(_)) => Some(HomeFeed {
+    let catalog_loading = feed_state.peek().is_none() && feed_err.is_none();
+    let mut feed_for_view = feed_state();
+    if let Some(row) = preloaded_state() {
+        let feed = feed_for_view.get_or_insert_with(|| HomeFeed {
             rows: Vec::new(),
             categories: Vec::new(),
             demo: false,
-        }),
-        (None, None) => None,
-    };
+        });
+        if feed.categories.first().is_none_or(|cat| cat.id != "for_you") {
+            feed.categories.insert(
+                0,
+                HomeCategory {
+                    id: "for_you".into(),
+                    label: "Для вас".into(),
+                },
+            );
+        }
+        feed.categories.insert(
+            1,
+            HomeCategory {
+                id: row.id.clone(),
+                label: row.title.clone(),
+            },
+        );
+        feed.rows.insert(0, row);
+    }
+    if feed_for_view.is_none() && feed_err.is_some() {
+        feed_for_view = Some(HomeFeed {
+            rows: Vec::new(),
+            categories: Vec::new(),
+            demo: false,
+        });
+    }
     let t_hide = token.clone();
     let mut lb_cat = load_batch.clone();
     let mut lb_more = load_batch;
     rsx! {
-        div { id: "home-active-marker", style: "display:none" }
         if !watch_parties.read().is_empty() {
             section { class: "section",
                 div { class: "sec-head", h2 { "Сейчас смотрят" } }
@@ -2070,6 +2158,9 @@ fn Home(
                             let poster = party.title.as_ref().and_then(|t| t.poster_path.as_deref())
                                 .map(|path| image_url(path, ImageSize::Poster));
                             let join = party.clone();
+                            let position = kino_core::clock(party.position_sec);
+                            let duration = party.duration_sec.filter(|d| d.is_finite() && *d > 0.0);
+                            let percent = duration.map(|d| (party.position_sec / d * 100.0).clamp(0.0, 100.0));
                             rsx! {
                                 button {
                                     key: "{party.target.room_id}",
@@ -2084,6 +2175,18 @@ fn Home(
                                         if party.target.kind == MediaKind::Tv {
                                             span { class: "muted", "Сезон {party.season}, серия {party.episode}" }
                                         }
+                                        span { class: "muted",
+                                            if let Some(duration) = duration {
+                                                "{position} / {kino_core::clock(duration)}"
+                                            } else {
+                                                "{position}"
+                                            }
+                                        }
+                                        if let Some(percent) = percent {
+                                            span { class: "watch-party-progress", "aria-hidden": "true",
+                                                span { style: "width: {percent}%" }
+                                            }
+                                        }
                                     }
                                     span { class: "watch-party-join", "Присоединиться" }
                                 }
@@ -2093,17 +2196,15 @@ fn Home(
                 }
             }
         }
-        if let Some(err) = feed_err.as_deref().filter(|_| cont_items.is_empty() && feed_state.read().is_none()) {
-            {error_text(err)}
-        }
         HomeView {
             feed: feed_for_view,
+            catalog_loading,
             continue_items: cont_items,
             hide_error: hide_error(),
             active_category: active_category(),
-            loading_shelves: loading_shelves(),
             loading_row_pages: loading_row_pages(),
-            loading_more_rows: loading_more_rows(),
+            loading_more_rows: !loading_shelves.read().is_empty(),
+            more_rows_error: more_rows_error.read().as_ref() == Some(&*active_category.read()),
             on_open,
             on_open_title,
             // Plays at once from where the user stopped, without the title page in between.
@@ -2127,13 +2228,15 @@ fn Home(
             on_category: move |cat: String| {
                 telegram::haptic(telegram::Haptic::Select);
                 active_category.set(cat.clone());
-                lb_cat(6, cat);
+                if cat != "for_you" {
+                    lb_cat(6, cat);
+                }
             },
             on_load_more_items: load_more_items,
             on_open_shelf,
             on_load_more_rows: move |_| {
-                if !*loading_more_rows.peek() {
-                    lb_more(HOME_LAZY_BATCH, active_category.peek().clone());
+                if loading_shelves.peek().is_empty() {
+                    lb_more(usize::MAX, active_category.peek().clone());
                 }
             },
             row_scrolls: initial_row_scrolls.clone(),
@@ -2445,6 +2548,7 @@ fn Search(
 #[component]
 fn Mine(
     token: String,
+    mut items_res: Resource<Result<Vec<TitleState>, api::Failure>>,
     section: Signal<MySection>,
     filters: Signal<MyFilters>,
     cache: Signal<AppCache>,
@@ -2455,16 +2559,10 @@ fn Mine(
 ) -> Element {
     let cached = use_hook(|| cache.peek().mine.clone().unwrap_or_default());
     let mut selected_user_id = use_signal(|| cached.selected_user_id);
-    let mut items_state = use_signal(|| cached.items.clone());
     let mut users_state = use_signal(|| cached.users.clone().unwrap_or_default());
     let mut calendar_state = use_signal(|| cached.calendar.clone().unwrap_or_default());
     let mut peer_libs = use_signal(|| cached.peer_libraries.clone());
 
-    let t_items = token.clone();
-    let mut items_res = use_resource(move || {
-        let t = t_items.clone();
-        async move { api::my(&t).await }
-    });
     let t_users = token.clone();
     let mut users_res = use_resource(move || {
         let t = t_users.clone();
@@ -2487,12 +2585,6 @@ fn Mine(
         }
     });
 
-    use_effect(move || {
-        if let Some(Ok(list)) = &*items_res.read() {
-            items_state.set(Some(list.clone()));
-            cache.with_mut(|c| c.mine.get_or_insert_with(MineCache::default).items = Some(list.clone()));
-        }
-    });
     use_effect(move || {
         if let Some(Ok(list)) = &*users_res.read() {
             users_state.set(list.clone());
@@ -2520,7 +2612,7 @@ fn Mine(
         }
     });
 
-    let items = items_state();
+    let items = cache.read().mine.as_ref().and_then(|mine| mine.items.clone());
     let items_ready = *items_res.state().read() == UseResourceState::Ready;
     let users_ready = *users_res.state().read() == UseResourceState::Ready;
     let calendar_ready = *calendar_res.state().read() == UseResourceState::Ready;
@@ -2538,7 +2630,7 @@ fn Mine(
     let calendar = calendar_state();
     rsx! {
         MyView {
-            items_loading: items.is_none() && !items_ready,
+            items_loading: items.is_none() && !items_failed,
             items_failed,
             on_retry_items: move |_| items_res.restart(),
             items: items.unwrap_or_default(),
@@ -4032,6 +4124,7 @@ fn Title(
             progress: progress.clone(),
             status,
             completed_movie_views: st.completed_movie_views,
+            viewings: st.viewings.clone(),
             my_rating,
             effective_rating: st.effective_rating,
             season_ratings: st.season_ratings.clone(),

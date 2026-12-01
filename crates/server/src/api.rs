@@ -351,7 +351,7 @@ pub(crate) fn infohash_ok(h: &str) -> bool {
 
 fn validate(u: &ProgressUpdate) -> Result<(), AppError> {
     let ok_num = |x: f64| x.is_finite() && x >= 0.0;
-    if !ok_num(u.position_sec) || !ok_num(u.duration_sec) {
+    if !ok_num(u.position_sec) || !ok_num(u.duration_sec) || u.watched_sec.is_some_and(|n| !ok_num(n)) {
         return Err(AppError::bad_request(
             "position_sec and duration_sec must be non-negative numbers",
         ));
@@ -1789,13 +1789,29 @@ async fn build_full_taste(
     Ok(taste)
 }
 
-async fn catalog_home(State(state): State<AppState>, user: CurrentUser) -> Result<Json<HomeFeed>, AppError> {
+#[derive(Deserialize)]
+struct HomeQuery {
+    #[serde(default)]
+    separate_preloaded: bool,
+}
+
+async fn catalog_home(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    axum::extract::Query(query): axum::extract::Query<HomeQuery>,
+) -> Result<Json<HomeFeed>, AppError> {
     // Opening the home screen means the user is browsing for a title: wake Jackett in the background.
     state.media.wake_jackett();
     let taste = build_full_taste(&state, user.0, true).await?;
     let mut feed = state.catalog.home_for(&taste).await?;
     let (preloaded_res, peers_res, rewatch_res) = tokio::join!(
-        preloaded_shelf_row(&state, user.0, 1),
+        async {
+            if query.separate_preloaded {
+                Ok(None)
+            } else {
+                preloaded_shelf_row(&state, user.0, 1).await
+            }
+        },
         peers_shelf_row(&state, user.0, &taste.excluded, 1),
         rewatch_shelf_row(&state, user.0, 1)
     );
@@ -1805,13 +1821,14 @@ async fn catalog_home(State(state): State<AppState>, user: CurrentUser) -> Resul
     } else {
         false
     };
+    let mut fixed_pos = (taste.personal_rows.len() + usize::from(has_preloaded)).min(feed.rows.len());
     if let Ok(Some(peers)) = peers_res {
-        let base_pos = taste.personal_rows.len() + usize::from(has_preloaded);
-        let pos = base_pos.min(feed.rows.len());
-        feed.rows.insert(pos, peers);
+        feed.rows.insert(fixed_pos, peers);
+        fixed_pos += 1;
     }
+    // The rewatch shelf has a fixed spot near the top, so newly loaded shelves always appear below it.
     if let Ok(Some(rewatch)) = rewatch_res {
-        feed.rows.push(rewatch);
+        feed.rows.insert(fixed_pos.min(feed.rows.len()), rewatch);
     }
     feed.categories = personalize::categories_for(&feed.rows);
     enrich_rows(&state, user.0, &mut feed.rows).await;
@@ -1861,7 +1878,6 @@ async fn catalog_shelf(
         return Err(AppError::bad_request("invalid shelf id"));
     }
     let page = q.page.unwrap_or(1).clamp(1, 20);
-    let taste = build_full_taste(&state, user.0, false).await?;
     if id == "preloaded" {
         let row = preloaded_shelf_row(&state, user.0, page)
             .await?
@@ -1888,6 +1904,7 @@ async fn catalog_shelf(
             items: row.items,
         }));
     }
+    let taste = build_full_taste(&state, user.0, false).await?;
     if id == "peers_activity" {
         let row = peers_shelf_row(&state, user.0, &taste.excluded, page)
             .await?

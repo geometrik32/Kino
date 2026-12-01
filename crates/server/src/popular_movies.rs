@@ -1,4 +1,4 @@
-use std::{
+﻿use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, LazyLock, RwLock},
     time::{Duration, Instant},
@@ -149,7 +149,7 @@ async fn refresh(state: &AppState, ranked: &[TitleSummary]) {
     }
 }
 
-async fn has_release(state: &AppState, id: i64) -> anyhow::Result<bool> {
+pub(crate) async fn has_release(state: &AppState, id: i64) -> anyhow::Result<bool> {
     let details = state.catalog.details(MediaKind::Movie, id).await?;
     let items = torrent::search_with_mode(
         &state.media.indexers,
@@ -168,7 +168,7 @@ fn suitable_release(item: &TorznabItem, details: &TitleDetails) -> bool {
     let parsed = parse_title(&item.title);
     parsed.has_explicit_audio
         && parsed.language == "Русский"
-        && matches!(parsed.quality.as_str(), "720p" | "1080p" | "1440p" | "2160p")
+        && matches!(parsed.quality.as_str(), "1080p" | "1440p" | "2160p")
         && !THEATER_COPY.is_match(&item.title)
         && !torrent::is_movie_collection(&item.title, &parsed, details)
 }
@@ -182,7 +182,7 @@ mod tests {
     async fn requires_russian_audio_hd_and_enough_seeders() {
         let details = DemoCatalog.details(MediaKind::Movie, 603).await.unwrap();
         for (label, seeders, expected) in [
-            ("WEB-DL 720p RUS", 7, true),
+            ("WEB-DL 720p RUS", 20, false),
             ("BDRip 1080p | Дубляж + Sub (Eng)", 20, true),
             ("BluRay 4K Rus", 10, true),
             ("WEB-DL 1080p RUS", 6, false),

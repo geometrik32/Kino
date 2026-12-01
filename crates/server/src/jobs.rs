@@ -1,4 +1,4 @@
-//! Background jobs: new-episode notifications through the Telegram bot and
+﻿//! Background jobs: new-episode notifications through the Telegram bot and
 //! removal of preloads after they were watched.
 
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
@@ -84,6 +84,10 @@ pub async fn check_released_movies(state: &AppState) -> anyhow::Result<usize> {
             continue;
         };
         if !d.is_unreleased(&today) {
+            // Movies are announced only once a proper release (Russian, 1080p+, not a theater copy) exists.
+            if kind == MediaKind::Movie && !matches!(crate::popular_movies::has_release(state, tmdb_id).await, Ok(true)) {
+                continue;
+            }
             let queued = sqlx::query(
                 "WITH moved AS (
                     UPDATE title_state SET status = 'want', updated_at = now()

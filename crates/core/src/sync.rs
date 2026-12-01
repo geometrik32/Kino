@@ -19,6 +19,10 @@ pub struct WatchParty {
     pub host_name: String,
     pub season: i32,
     pub episode: i32,
+    #[serde(default)]
+    pub position_sec: f64,
+    #[serde(default)]
+    pub duration_sec: Option<f64>,
     pub title: Option<TitleSummary>,
 }
 

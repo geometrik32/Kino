@@ -17,6 +17,7 @@ pub mod sync;
 pub mod telegram_auth;
 pub mod torrent;
 pub mod userdata;
+mod viewing;
 
 use axum::{
     extract::Request,
