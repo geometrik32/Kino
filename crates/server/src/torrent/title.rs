@@ -32,6 +32,8 @@ pub struct ParsedTitle {
     pub has_year_range: bool,
     /// True when the name explicitly states Russian dub, voice-over, studio or `Rus` audio.
     pub has_explicit_audio: bool,
+    /// True when the release is a theater copy (TS, TeleSync, CamRip, Screener, Экранка).
+    pub theater_copy: bool,
 }
 
 /// Studios recognised by name, in the spelling shown to the user.
@@ -132,6 +134,7 @@ struct Regexes {
     sxx_exx: Regex,
     complete_series: Regex,
     collection_markers: Regex,
+    theater_copy: Regex,
 }
 
 impl Regexes {
@@ -186,6 +189,11 @@ impl Regexes {
             collection_markers: re(
                 r"(?iu)\b(?:антология|трилогия|дилогия|квадрология|тетралогия|пенталогия|гексалогия|гепталогия|окталогия|сборник|anthology|trilogy|duology|quadrilogy|tetralogy|pentalogy|hexalogy|heptalogy|octology|все\s+(?:части|фильмы|серии|эпизоды)|все\s+\d{1,2}\s+(?:фильм\w*|част\w*)|\d{1,2}\s*[-–]\s*(?:film|movie)s?\s+collection|(?:complete|full|movie|film|saga)\s+collection|коллекция\s+(?:фильмов|кино)|\d+\s+(?:фильма|фильмов|части|частей)|(?:части|фильмы|эпизоды|эпизод(?:а|ы)?|parts?|films?|movies?|episodes?)\s*[:\-]?\s*\d{1,2}\s*[-–]\s*\d{1,2})\b",
             ),
+            theater_copy: re(concat!(
+                r"(?iu)\b(?:(?:hd[ ._-]*)?cam(?:[ ._-]*rip)?|(?:hd[ ._-]*)?ts(?:[ ._-]*rip)?|",
+                r"tele[ ._-]*sync|(?:hd[ ._-]*)?tc|tele[ ._-]*cine|(?:dvd[ ._-]*)?scr(?:eener)?|",
+                r"work[ ._-]*print|экранк[аиу]?|кам[ ._-]*рип|звук\s+(?:из|с)\s+(?:кинотеатра|зала|ts))\b",
+            )),
         }
     }
 }
@@ -435,6 +443,7 @@ pub fn parse_title(name: &str) -> ParsedTitle {
         has_series_marker,
         has_year_range,
         has_explicit_audio,
+        theater_copy: re.theater_copy.is_match(name),
     }
 }
 
@@ -789,5 +798,24 @@ mod tests {
 
         let layer = parse_title("Fool Night / Ночь дурака (12 из 12) Complete [1080p]");
         assert!(!layer.has_explicit_audio);
+    }
+
+    #[test]
+    fn detects_theater_copy_releases() {
+        for raw in [
+            "CLAYFACE (2026) 1080p TELESYNC HEVC",
+            "Клэйфейс / Clayface [2026, TSRip, звук с TS].rus",
+            "Фильм (2026) HD-TS 720p RUS",
+            "Фильм (2026) HDCAM 1080p Дубляж",
+            "Фильм (2026) Экранка 1080p",
+        ] {
+            assert!(parse_title(raw).theater_copy, "{raw}");
+        }
+        for raw in [
+            "Клэйфейс / Clayface (2026) WEB-DL 1080p Дубляж",
+            "Матрица (1999) BDRip 1080p RUS",
+        ] {
+            assert!(!parse_title(raw).theater_copy, "{raw}");
+        }
     }
 }

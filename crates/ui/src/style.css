@@ -1697,10 +1697,11 @@ button.p-q-dl.busy:hover { background: var(--err-bg); color: var(--err); border-
   .rewatch-menu { width: 100%; }
   .play-cta-card { grid-column: 1 / -1; width: 100%; min-width: 0; margin-bottom: 6px; }
   .title-dl-note { grid-column: 1 / -1; margin-top: 2px; }
-  .rel-cta-btn { width: 100%; max-width: none; min-width: 0; height: 44px; min-height: 44px; padding: 0 12px; border-radius: 12px; }
+  .rel-cta-btn { width: 100%; max-width: none; min-width: 0; height: 44px; min-height: 44px; padding: 0 10px; gap: 6px; border-radius: 12px; font-size: 12.5px; }
+  .rel-cta-l { gap: 6px; }
   .status-dd-wrap { width: 100%; min-width: 0; }
-  .status-dd-btn { width: 100%; height: 44px; padding: 0 12px; border-radius: 12px; background: var(--glass); border-color: var(--line); font-size: 13.5px; }
-  .status-dd-left { min-width: 0; }
+  .status-dd-btn { width: 100%; height: 44px; padding: 0 10px; gap: 6px; border-radius: 12px; background: var(--glass); border-color: var(--line); font-size: 12.5px; }
+  .status-dd-left { min-width: 0; gap: 6px; }
   .status-dd-left > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .status-menu { left: auto; right: 0; width: 220px; }
   .rating-widget:not(.compact) { grid-column: 1 / -1; width: 100%; height: 44px; border-radius: 12px; background: var(--glass); border-color: var(--line); justify-content: center; }

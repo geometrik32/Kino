@@ -60,6 +60,8 @@ pub struct ReleaseFilter {
     pub max_bitrate_mbps: Option<u32>,
     /// `Some(false)` hides multi-film collections (`"Без сборников"`).
     pub collection: Option<bool>,
+    /// `Some(false)` hides theater copies (`"Без экранки (TS)"`).
+    pub theater_copy: Option<bool>,
 }
 
 impl ReleaseFilter {
@@ -85,6 +87,7 @@ impl ReleaseFilter {
             min_seeders: p.min_seeders.filter(|n| *n > 0),
             max_size_gb: p.max_size_gb.filter(|n| *n > 0),
             max_bitrate_mbps: p.max_bitrate_mbps.filter(|n| *n > 0),
+            theater_copy: p.theater_copy,
             ..Self::default()
         }
     }
@@ -108,6 +111,7 @@ impl ReleaseFilter {
             max_size_gb: self.max_size_gb.or(other.max_size_gb),
             max_bitrate_mbps: self.max_bitrate_mbps.or(other.max_bitrate_mbps),
             collection: self.collection.or(other.collection),
+            theater_copy: self.theater_copy.or(other.theater_copy),
         }
     }
 
@@ -150,6 +154,7 @@ impl ReleaseFilter {
                 .max_bitrate_mbps
                 .is_none_or(|m| r.bitrate_kbps.is_none_or(|kbps| kbps <= m.saturating_mul(1000)))
             && ok(&self.collection, &r.collection)
+            && ok(&self.theater_copy, &r.theater_copy)
     }
 
     pub fn active(&self) -> usize {
@@ -170,6 +175,7 @@ impl ReleaseFilter {
             self.max_size_gb.is_some(),
             self.max_bitrate_mbps.is_some(),
             self.collection.is_some(),
+            self.theater_copy.is_some(),
         ]
         .iter()
         .filter(|on| **on)
@@ -796,6 +802,16 @@ fn FilterPanel(
                             "Без сборников"
                         }
                     }
+                    if releases.iter().any(|r| r.theater_copy) || f.theater_copy.is_some() {
+                        button {
+                            class: if f.theater_copy == Some(false) { "chip sm active" } else { "chip sm" },
+                            onclick: {
+                                let f = f.clone();
+                                move |_| set(ReleaseFilter { theater_copy: (f.theater_copy != Some(false)).then_some(false), ..f.clone() })
+                            },
+                            "Без экранки (TS)"
+                        }
+                    }
                 }
             }
             if voices.len() > 1 || f.voice.is_some() {
@@ -1078,6 +1094,15 @@ fn ReleaseRow(
                     }
                     if release.subtitles {
                         span { class: "tag", "Субтитры" }
+                    }
+                    if release.theater_copy {
+                        span {
+                            class: "tag warn",
+                            onmounted: move |e| tip.mount(7, e.data()),
+                            onmouseenter: move |_| tip.show(7, "Экранка — запись из кинотеатра (TS / CamRip)"),
+                            onmouseleave: move |_| tip.hide(7),
+                            "Экранка"
+                        }
                     }
                     if release.collection {
                         span {
@@ -1362,5 +1387,16 @@ mod tests {
         assert_eq!(pre.len(), 1);
         assert_eq!(pre[0].infohash, pre_hash);
         assert!(!rest.is_empty());
+    }
+
+    #[test]
+    fn default_prefs_exclude_theater_copies() {
+        let f = ReleaseFilter::from_prefs(&UserPrefs::recommended_defaults());
+        assert_eq!(f.theater_copy, Some(false));
+        let mut all = mock_releases(&title(), None);
+        all[0].theater_copy = true;
+        assert!(!f.matches(&all[0]));
+        let allow_all = ReleaseFilter { theater_copy: None, ..f };
+        assert!(allow_all.matches(&all[0]));
     }
 }

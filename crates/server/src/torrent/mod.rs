@@ -156,6 +156,7 @@ pub fn to_release(item: &TorznabItem, details: &TitleDetails) -> ReleaseOption {
         picked_by: Vec::new(),
         preloaded: false,
         collection,
+        theater_copy: p.theater_copy,
     }
 }
 

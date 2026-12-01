@@ -1742,6 +1742,11 @@ fn Main(
                                         on_preloads_changed: move |_| active_preloads.restart(),
                                         on_open: open,
                                         on_person: open_person,
+                                        on_join_party: move |party: kino_core::WatchParty| {
+                                            telegram::haptic(telegram::Haptic::Tap);
+                                            push_view(view, trail, home_category, cache, scroll_req,
+                                                live_scroll_y, View::WatchParty(party), None, true);
+                                        },
                                         // Closing a player started directly from Home / deep-link returns to the previous screen.
                                         on_exit: move |from_pop: bool| {
                                             step_back(view, trail, query, scroll_req, from_pop);
@@ -3182,6 +3187,7 @@ fn Title(
     on_preloads_changed: EventHandler<()>,
     on_open: EventHandler<TitleSummary>,
     on_person: EventHandler<i64>,
+    on_join_party: EventHandler<kino_core::WatchParty>,
     on_exit: EventHandler<bool>,
 ) -> Element {
     let cached_title = use_hook(|| cache.peek().titles.get(&(kind, id)).cloned());
@@ -3196,6 +3202,27 @@ fn Title(
         })
     });
     let mut extras_state = use_signal(|| cached_title.as_ref().and_then(|c| c.extras.clone()));
+    let mut title_parties = use_signal(Vec::<kino_core::WatchParty>::new);
+    use_future({
+        let token = token.clone();
+        move || {
+            let token = token.clone();
+            async move {
+                loop {
+                    let matching: Vec<_> = api::watch_parties(&token)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|p| p.target.kind == kind && p.target.tmdb_id == id)
+                        .collect();
+                    if *title_parties.peek() != matching {
+                        title_parties.set(matching);
+                    }
+                    platform::sleep(5_000).await;
+                }
+            }
+        }
+    });
     let mut chosen_season = use_signal(|| auto_season.or_else(|| cached_title.as_ref().and_then(|c| c.chosen_season)));
     let mut auto_preloads = use_signal(|| None::<Vec<PreloadItem>>);
     let mut title_preloads = use_signal(Vec::<kino_core::PreloadItem>::new);
@@ -4120,6 +4147,54 @@ fn Title(
                         }
                     }
                 },
+            }
+        }
+        if !auto()
+            && playing().is_none()
+            && picker().is_none()
+            && notice().is_none()
+            && mismatch_prompt().is_none()
+            && !resolving()
+            && !title_parties.read().is_empty()
+        {
+            section { class: "section",
+                div { class: "watch-party-list",
+                    for party in title_parties() {
+                        {
+                            let join = party.clone();
+                            let position = kino_core::clock(party.position_sec);
+                            let duration = party.duration_sec.filter(|d| d.is_finite() && *d > 0.0);
+                            let percent = duration.map(|d| (party.position_sec / d * 100.0).clamp(0.0, 100.0));
+                            rsx! {
+                                button {
+                                    key: "{party.target.room_id}",
+                                    class: "watch-party-card",
+                                    onclick: move |_| on_join_party.call(join.clone()),
+                                    span { class: "watch-party-meta",
+                                        span { class: "muted", "Сейчас смотрят" }
+                                        strong { "{party.host_name}" }
+                                        if party.target.kind == MediaKind::Tv {
+                                            span { class: "muted", "Сезон {party.season}, серия {party.episode}" }
+                                        }
+                                        span { class: "muted",
+                                            if let Some(duration) = duration {
+                                                "{position} / {kino_core::clock(duration)}"
+                                            } else {
+                                                "{position}"
+                                            }
+                                        }
+                                        if let Some(percent) = percent {
+                                            span { class: "watch-party-progress", "aria-hidden": "true",
+                                                span { style: "width: {percent}%" }
+                                            }
+                                        }
+                                    }
+                                    span { class: "watch-party-join", "Присоединиться" }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         TitleView {

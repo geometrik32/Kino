@@ -947,6 +947,11 @@ fn prefs_summary(p: &UserPrefs) -> Vec<(String, bool)> {
     if let Some(b) = p.max_bitrate_mbps.filter(|b| *b > 0) {
         tags.push((format!("до {b} Мбит/с"), false));
     }
+    if p.theater_copy == Some(false) {
+        tags.push(("Без экранки (TS)".into(), false));
+    } else if p.theater_copy == Some(true) {
+        tags.push(("Только экранка".into(), false));
+    }
     if let Some(s) = p.sort.as_deref() {
         let sort = ReleaseSort::from_key(Some(s));
         if sort != ReleaseSort::Seeders {
@@ -1380,6 +1385,23 @@ pub fn ProfileView(
                             on_select: { let p = p.clone(); move |v| on_prefs.call(UserPrefs { quality: v, subtitle_lang: None, subtitles: None, ..p.clone() }) } }
                         PrefRow { name: "Язык озвучки", any: "Любой", options: LANGUAGES.map(String::from).to_vec(), selected: p.language.clone(),
                             on_select: { let p = p.clone(); move |v| on_prefs.call(UserPrefs { language: v, subtitle_lang: None, subtitles: None, ..p.clone() }) } }
+                        PrefRow {
+                            name: "Экранки (TS)",
+                            any: "Показывать",
+                            options: vec!["Не показывать".to_owned()],
+                            selected: (p.theater_copy == Some(false)).then(|| "Не показывать".to_owned()),
+                            on_select: {
+                                let p = p.clone();
+                                move |v: Option<String>| {
+                                    on_prefs.call(UserPrefs {
+                                        theater_copy: v.map(|_| false),
+                                        subtitle_lang: None,
+                                        subtitles: None,
+                                        ..p.clone()
+                                    })
+                                }
+                            },
+                        }
                         PrefYesNo { name: "HDR", value: p.hdr,
                             on_select: { let p = p.clone(); move |v| on_prefs.call(UserPrefs { hdr: v, subtitle_lang: None, subtitles: None, ..p.clone() }) } }
                         PrefYesNo { name: "Dolby Vision", value: p.dolby_vision,

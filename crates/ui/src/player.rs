@@ -585,7 +585,8 @@ pub fn PlayerView(
         Some(PlayerMenu::Quality | PlayerMenu::Speed | PlayerMenu::Scale)
     );
     let shown = controls_shown(locked(), &s, scrub().is_some());
-    let busy = s.error.is_none() && (s.waiting || s.status.is_some());
+    let has_status = s.status.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let busy = s.error.is_none() && (s.waiting || has_status);
     let rate = if s.rate > 0.0 { s.rate } else { 1.0 };
     let sync_muted = s.is_sync_muted();
     let effective_muted = s.muted || s.auto_muted || sync_muted;
@@ -900,7 +901,9 @@ pub fn PlayerView(
                         } else {
                             div { class: "p-wait",
                                 div { class: "spinner" }
-                                p { "{s.status.as_deref().unwrap_or(\"Готовим видео…\")}" }
+                                p {
+                                    "{s.status.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(\"Готовим видео…\")}"
+                                }
                             }
                         }
                     }
@@ -1544,6 +1547,7 @@ pub fn PlayerView(
                                                 picked_by: Vec::new(),
                                                 preloaded: p.state == PreloadState::Ready,
                                                 collection: false,
+                                                theater_copy: false,
                                             });
                                         }
                                     }
@@ -1574,6 +1578,7 @@ pub fn PlayerView(
                                                 picked_by: Vec::new(),
                                                 preloaded: s.preloaded,
                                                 collection: false,
+                                                theater_copy: false,
                                             });
                                         }
                                     }

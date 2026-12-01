@@ -334,6 +334,7 @@ fn best_per_quality(
             picked_by: Vec::new(),
             preloaded: p.is_ready_for(kind, season, episode),
             collection: false,
+            theater_copy: false,
         };
         let insert_at = out
             .iter()
@@ -2100,7 +2101,9 @@ pub fn Player(
                                                 if info.peek().is_some() && !connecting() {
                                                     let target_pos =
                                                         clock.peek().expected_position(&st, platform::now_ms());
-                                                    let local_pos = ui.peek().position;
+                                                    let local_pos = video()
+                                                        .map(|v| offset() + v.current_time())
+                                                        .unwrap_or_else(|| ui.peek().position);
                                                     let diff = (local_pos - target_pos).abs();
                                                     let is_seek = st.event == SyncEventKind::Seek;
                                                     let is_align = matches!(
@@ -2124,7 +2127,7 @@ pub fn Player(
                                                                     file_index: fi,
                                                                 });
                                                             }
-                                                        } else if diff > 0.45 {
+                                                        } else if diff > 0.3 {
                                                             if let Some(v) = video() {
                                                                 last_seek_cmd_ms.set(platform::now_ms());
                                                                 awaiting_ready.set(true);
@@ -2558,12 +2561,16 @@ pub fn Player(
 
     // Periodic sync heartbeat + smooth drift correction across devices.
     use_future(move || async move {
+        let mut drift_nudge: f64 = 1.0;
+        let mut last_sync_rate: Option<f64> = None;
         loop {
             platform::sleep(SYNC_TICK_MS).await;
             if closing() {
                 break;
             }
             if !sync_connected() {
+                drift_nudge = 1.0;
+                last_sync_rate = None;
                 continue;
             }
             let now_ms = platform::now_ms();
@@ -2576,6 +2583,8 @@ pub fn Player(
                 || !played()
                 || ui.peek().waiting
             {
+                drift_nudge = 1.0;
+                last_sync_rate = None;
                 continue;
             }
             let Some(v) = video() else { continue };
@@ -2591,7 +2600,13 @@ pub fn Player(
             let Some(st) = sync_state.peek().clone() else {
                 continue;
             };
+            let target_rate = f64::from(st.rate);
             if st.members.len() <= 1 || st.paused || st.waiting || !played() || awaiting_ready() || ui.peek().waiting {
+                if (drift_nudge - 1.0).abs() > 0.001 {
+                    drift_nudge = 1.0;
+                    v.set_rate(target_rate);
+                    last_sync_rate = Some(target_rate);
+                }
                 continue;
             }
             if now_ms - last_seek_cmd_ms() < 4_000 || now_ms - last_reload_ms() < 8_000 {
@@ -2601,29 +2616,47 @@ pub fn Player(
             let expected = clock.peek().expected_position(&st, now_ms);
             let drift = local_pos - expected;
             let abs_drift = drift.abs();
-            let target_rate = f64::from(st.rate);
 
-            if !ui.peek().transcoded {
+            let desired_rate = if !ui.peek().transcoded {
                 if abs_drift > 1.5 {
                     last_seek_cmd_ms.set(now_ms);
-                    v.set_rate(target_rate);
+                    drift_nudge = 1.0;
                     v.set_current_time(expected);
                     ui.with_mut(|s| s.position = expected);
-                } else if abs_drift > 0.35 {
-                    let nudge = if drift > 0.0 { 0.95 } else { 1.05 };
-                    v.set_rate((target_rate * nudge).clamp(0.25, 4.0));
+                    target_rate
                 } else {
-                    v.set_rate(target_rate);
+                    if (drift_nudge - 1.0).abs() < 0.001 {
+                        if abs_drift > 0.6 {
+                            drift_nudge = if drift > 0.0 { 0.975 } else { 1.025 };
+                        }
+                    } else if abs_drift <= 0.25 {
+                        drift_nudge = 1.0;
+                    } else if (drift > 0.0 && drift_nudge > 1.0) || (drift < 0.0 && drift_nudge < 1.0) {
+                        drift_nudge = if drift > 0.0 { 0.975 } else { 1.025 };
+                    }
+                    (target_rate * drift_nudge).clamp(0.25, 4.0)
                 }
             } else if abs_drift > 3.5 {
                 last_seek_cmd_ms.set(now_ms);
-                v.set_rate(target_rate);
+                drift_nudge = 1.0;
                 load_source(expected);
-            } else if abs_drift > 0.6 {
-                let nudge = if drift > 0.0 { 0.94 } else { 1.06 };
-                v.set_rate((target_rate * nudge).clamp(0.25, 4.0));
+                target_rate
             } else {
-                v.set_rate(target_rate);
+                if (drift_nudge - 1.0).abs() < 0.001 {
+                    if abs_drift > 0.8 {
+                        drift_nudge = if drift > 0.0 { 0.97 } else { 1.03 };
+                    }
+                } else if abs_drift <= 0.3 {
+                    drift_nudge = 1.0;
+                } else if (drift > 0.0 && drift_nudge > 1.0) || (drift < 0.0 && drift_nudge < 1.0) {
+                    drift_nudge = if drift > 0.0 { 0.97 } else { 1.03 };
+                }
+                (target_rate * drift_nudge).clamp(0.25, 4.0)
+            };
+
+            if last_sync_rate.is_none_or(|r| (r - desired_rate).abs() > 0.001) {
+                v.set_rate(desired_rate);
+                last_sync_rate = Some(desired_rate);
             }
         }
     });
@@ -3083,7 +3116,7 @@ pub fn Player(
                         return;
                     }
                     if awaiting_ready() {
-                        if !desired_paused() && !v.paused() && v.ready_state() >= 2 && v.current_time() > 0.15 {
+                        if !desired_paused() && !v.paused() && v.ready_state() >= 2 && v.current_time() > 0.1 {
                             played.set(true);
                             canplay_seen.set(true);
                             mark_media_ready();
@@ -3092,7 +3125,7 @@ pub fn Player(
                         }
                     }
                     let pos = offset() + v.current_time();
-                    if (pos - last_advance.peek().0).abs() > 0.12 {
+                    if (pos - last_advance.peek().0).abs() > 0.12 || ui.peek().waiting || ui.peek().status.is_some() {
                         last_advance.set((pos, platform::now_ms()));
                         let waiting_for_peer = sync_state.peek().as_ref().is_some_and(|st| st.waiting);
                         let s = ui.peek();
@@ -4083,7 +4116,19 @@ pub fn Player(
     let save_qual = save.clone();
 
     rsx! {
-        native::BackButton { on_back: move |_| close.call(()) }
+        native::BackButton {
+            on_back: move |_| {
+                if ui.peek().menu.is_some() {
+                    ui.with_mut(|s| {
+                        s.menu = None;
+                        s.download_note = None;
+                    });
+                    show_controls();
+                } else {
+                    close.call(());
+                }
+            }
+        }
         PlayerView {
             state: shown,
             window_chrome,

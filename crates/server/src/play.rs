@@ -574,6 +574,7 @@ fn auto_pick_release<'a>(
     preferred_voice: Option<&str>,
     preferred_lang: Option<&str>,
     max_bitrate_mbps: Option<u32>,
+    theater_copy: Option<bool>,
     is_mobile: bool,
     dead_hashes: &std::collections::HashSet<String>,
 ) -> Option<&'a ReleaseOption> {
@@ -582,6 +583,7 @@ fn auto_pick_release<'a>(
         .iter()
         .filter(|r| {
             !r.collection
+                && theater_copy.is_none_or(|want| r.theater_copy == want)
                 && (kind == MediaKind::Movie
                     || ((r.season.is_none() || r.season == Some(season)) && r.matches_episode(episode)))
                 && max_kbps.is_none_or(|limit| r.bitrate_kbps.is_none_or(|kbps| kbps <= limit))
@@ -892,6 +894,7 @@ async fn resolve_online_tiers(
         preferred_voice.as_deref(),
         prefs.language.as_deref(),
         prefs.max_bitrate_mbps,
+        prefs.theater_copy,
         is_mobile,
         &dead_hashes,
     );
@@ -2101,6 +2104,7 @@ mod tests {
             picked_by: vec!["Анна".into()],
             preloaded: false,
             collection: false,
+            theater_copy: false,
         };
         let mut r2 = r1.clone();
         r2.infohash = format!("u{}", "b".repeat(39));
@@ -2145,6 +2149,7 @@ mod tests {
             picked_by: Vec::new(),
             preloaded: false,
             collection: false,
+            theater_copy: false,
         };
         let top_dead = make(&"1".repeat(40), 877);
         let live = make(&"2".repeat(40), 529);
@@ -2160,6 +2165,7 @@ mod tests {
             None,
             Some("Русский"),
             None,
+            Some(false),
             false,
             &dead,
         )
@@ -2193,6 +2199,7 @@ mod tests {
             picked_by: Vec::new(),
             preloaded: false,
             collection: false,
+            theater_copy: false,
         };
         let huge_sd = make(&"1".repeat(40), "SD", 500, Some(458_000));
         let mut collection_1080 = make(&"5".repeat(40), "1080p", 900, None);
@@ -2219,6 +2226,7 @@ mod tests {
             None,
             Some("Русский"),
             Some(30),
+            Some(false),
             true,
             &dead,
         )
@@ -2235,6 +2243,7 @@ mod tests {
             None,
             Some("Русский"),
             Some(30),
+            Some(false),
             false,
             &dead,
         )
@@ -2251,6 +2260,7 @@ mod tests {
             None,
             Some("Русский"),
             Some(10),
+            Some(false),
             false,
             &dead,
         )
@@ -2283,6 +2293,7 @@ mod tests {
             picked_by: Vec::new(),
             preloaded: false,
             collection: false,
+            theater_copy: false,
         };
         let mut full = partial.clone();
         full.infohash = "2".repeat(40);
@@ -2303,6 +2314,7 @@ mod tests {
             None,
             Some("Русский"),
             None,
+            Some(false),
             false,
             &dead,
         )
@@ -2319,6 +2331,7 @@ mod tests {
             None,
             Some("Русский"),
             None,
+            Some(false),
             false,
             &dead,
         )
@@ -2337,6 +2350,7 @@ mod tests {
             None,
             Some("Русский"),
             None,
+            Some(false),
             false,
             &dead,
         )

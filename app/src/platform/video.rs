@@ -250,12 +250,6 @@ mod imp {
         }
 
         #[repr(C)]
-        struct Point {
-            x: i32,
-            y: i32,
-        }
-
-        #[repr(C)]
         struct WndClassExW {
             cb_size: u32,
             style: u32,
@@ -311,17 +305,16 @@ mod imp {
                 u_flags: u32,
             ) -> i32;
             fn GetClientRect(h_wnd: isize, lp_rect: *mut Rect) -> i32;
-            fn ClientToScreen(h_wnd: isize, lp_point: *mut Point) -> i32;
             fn IsIconic(h_wnd: isize) -> i32;
             fn IsWindowVisible(h_wnd: isize) -> i32;
             fn IsWindow(h_wnd: isize) -> i32;
         }
 
         const BLACK_BRUSH: i32 = 4;
-        const WS_POPUP: u32 = 0x8000_0000;
+        const WS_CHILD: u32 = 0x4000_0000;
+        const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
         const WS_DISABLED: u32 = 0x0800_0000;
-        const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
-        const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+        const HWND_BOTTOM: isize = 1;
         const SW_HIDE: i32 = 0;
         const SWP_NOACTIVATE: u32 = 0x0010;
         const SWP_SHOWWINDOW: u32 = 0x0040;
@@ -360,11 +353,7 @@ mod imp {
                 if GetClientRect(main_hwnd, &mut rc) == 0 {
                     return None;
                 }
-                let mut tl = Point { x: rc.left, y: rc.top };
-                if ClientToScreen(main_hwnd, &mut tl) == 0 {
-                    return None;
-                }
-                Some((tl.x, tl.y, (rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1)))
+                Some((0, 0, (rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1)))
             }
         }
 
@@ -410,15 +399,15 @@ mod imp {
                     RegisterClassExW(&wc);
                 });
                 let hwnd = CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    0,
                     cls.as_ptr(),
                     std::ptr::null(),
-                    WS_POPUP | WS_DISABLED,
+                    WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS,
                     x,
                     y,
                     w,
                     h,
-                    0,
+                    main_hwnd,
                     0,
                     hinst,
                     std::ptr::null(),
@@ -449,8 +438,9 @@ mod imp {
                     return;
                 }
                 if let Some((x, y, w, h)) = main_client_bounds(main_hwnd) {
-                    // Place `video_hwnd` immediately behind `main_hwnd` in global z-order without stealing focus.
-                    SetWindowPos(video_hwnd, main_hwnd, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    // Place `video_hwnd` at the bottom of `main_hwnd`'s child z-order (behind WebView2)
+                    // so it moves and is captured together with the main window in Discord/screen-share.
+                    SetWindowPos(video_hwnd, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 }
             }
         }
@@ -1079,7 +1069,7 @@ mod imp {
                 }
             }
             run(format!(
-                "var v=document.getElementById('{VIDEO_ID}'); if(v && typeof v.play==='function') {{ v.defaultPlaybackRate={rate}; v.playbackRate={rate}; }}"
+                "var v=document.getElementById('{VIDEO_ID}'); if(v && typeof v.play==='function') {{ v.preservesPitch=true; v.mozPreservesPitch=true; v.webkitPreservesPitch=true; v.defaultPlaybackRate={rate}; v.playbackRate={rate}; }}"
             ));
         }
         pub fn set_volume(&self, vol: f64) {

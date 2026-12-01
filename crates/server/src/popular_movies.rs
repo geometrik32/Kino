@@ -1,12 +1,11 @@
 ﻿use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, LazyLock, RwLock},
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
 use futures_util::future::join_all;
 use kino_core::{MediaKind, TitleDetails, TitleSummary};
-use regex::Regex;
 
 use crate::{
     catalog::{CatalogError, UserTaste, POPULAR_MOVIES_SHELF},
@@ -20,15 +19,6 @@ const CHECK_BATCH: usize = 3;
 const BATCH_PAUSE: Duration = Duration::from_secs(4);
 const REFRESH_PAUSE: Duration = Duration::from_secs(30 * 60);
 const CONFIRMATION_TTL: Duration = Duration::from_secs(90 * 60);
-
-static THEATER_COPY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?i)\b(?:(?:hd[ ._-]*)?cam(?:[ ._-]*rip)?|(?:hd[ ._-]*)?ts(?:[ ._-]*rip)?|",
-        r"tele[ ._-]*sync|(?:hd[ ._-]*)?tc|tele[ ._-]*cine|(?:dvd[ ._-]*)?scr(?:eener)?|",
-        r"work[ ._-]*print|экранка|звук\s+(?:из|с)\s+(?:кинотеатра|зала))\b"
-    ))
-    .expect("theater copy pattern")
-});
 
 #[derive(Debug, Clone)]
 pub(crate) struct VerifiedMovie {
@@ -92,6 +82,7 @@ pub(crate) fn spawn(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move {
         loop {
+            refresh_trending(&state).await;
             match ranked_movies(&state).await {
                 Ok(ranked) => refresh(&state, &ranked).await,
                 Err(error) => tracing::warn!(%error, "could not refresh the weekly movie chart"),
@@ -99,6 +90,33 @@ pub(crate) fn spawn(state: &AppState) {
             tokio::time::sleep(REFRESH_PAUSE).await;
         }
     });
+}
+
+async fn refresh_trending(state: &AppState) {
+    let Ok(items) = state.catalog.trending_today(MediaKind::Movie, 20).await else {
+        return;
+    };
+    let ids: Vec<i64> = items.iter().map(|t| t.tmdb_id).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let fresh: HashSet<i64> = sqlx::query_scalar(
+        "SELECT tmdb_id FROM verified_movie WHERE tmdb_id = ANY($1) AND checked_at > now() - interval '60 minutes'",
+    )
+    .bind(&ids)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+    let stale: Vec<i64> = ids.into_iter().filter(|id| !fresh.contains(id)).collect();
+    let mut batches = stale.chunks(CHECK_BATCH).peekable();
+    while let Some(batch) = batches.next() {
+        let _ = join_all(batch.iter().map(|&id| has_release(state, id))).await;
+        if batches.peek().is_some() {
+            tokio::time::sleep(BATCH_PAUSE).await;
+        }
+    }
 }
 
 async fn ranked_movies(state: &AppState) -> Result<Vec<TitleSummary>, CatalogError> {
@@ -158,7 +176,19 @@ pub(crate) async fn has_release(state: &AppState, id: i64) -> anyhow::Result<boo
         &details,
     )
     .await?;
-    Ok(items.iter().any(|item| suitable_release(item, &details)))
+    let ok = items.iter().any(|item| suitable_release(item, &details));
+    let _ = sqlx::query(
+        "INSERT INTO verified_movie (tmdb_id, has_release, checked_at)
+         VALUES ($1, $2, now())
+         ON CONFLICT (tmdb_id) DO UPDATE SET
+           has_release = EXCLUDED.has_release,
+           checked_at = EXCLUDED.checked_at",
+    )
+    .bind(id)
+    .bind(ok)
+    .execute(&state.pool)
+    .await;
+    Ok(ok)
 }
 
 fn suitable_release(item: &TorznabItem, details: &TitleDetails) -> bool {
@@ -169,7 +199,7 @@ fn suitable_release(item: &TorznabItem, details: &TitleDetails) -> bool {
     parsed.has_explicit_audio
         && parsed.language == "Русский"
         && matches!(parsed.quality.as_str(), "1080p" | "1440p" | "2160p")
-        && !THEATER_COPY.is_match(&item.title)
+        && !parsed.theater_copy
         && !torrent::is_movie_collection(&item.title, &parsed, details)
 }
 

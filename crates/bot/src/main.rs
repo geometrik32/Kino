@@ -813,6 +813,22 @@ async fn send_trending_album(
         .trending_today(MediaKind::Movie, 20)
         .await
         .unwrap_or_default();
+    let movie_ids: Vec<i64> = pool_items.iter().map(|t| t.tmdb_id).collect();
+    if !movie_ids.is_empty() {
+        let verified: std::collections::HashMap<i64, bool> = sqlx::query_as::<_, (i64, bool)>(
+            "SELECT tmdb_id, has_release FROM verified_movie
+             WHERE tmdb_id = ANY($1) AND checked_at > now() - interval '3 hours'",
+        )
+        .bind(&movie_ids)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+        if !verified.is_empty() {
+            pool_items.retain(|t| verified.get(&t.tmdb_id).copied() == Some(true));
+        }
+    }
     if include_tv {
         let tv = state
             .catalog

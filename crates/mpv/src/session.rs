@@ -152,6 +152,7 @@ fn base_options(headless: bool, wid: Option<isize>) -> Vec<(String, String)> {
         ("vo", "gpu-next,gpu"),
         ("hwdec", "auto-safe"),
         ("hr-seek", "yes"),
+        ("audio-pitch-correction", "yes"),
         ("alang", "rus,ru,eng,en"),
         ("slang", "rus,ru,eng,en"),
         ("sub-auto", "no"),
@@ -272,7 +273,7 @@ impl Session {
 
     pub fn set_rate(&self, rate: f64) {
         if rate.is_finite() {
-            let _ = self.mpv.set_property("speed", &format!("{:.2}", rate.clamp(0.25, 4.0)));
+            let _ = self.mpv.set_property("speed", &format!("{:.3}", rate.clamp(0.25, 4.0)));
         }
     }
 

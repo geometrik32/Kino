@@ -108,6 +108,38 @@ pub async fn check_released_movies(state: &AppState) -> anyhow::Result<usize> {
             sent += queued.rows_affected() as usize;
         }
     }
+
+    // Also move recent "Хочу посмотреть" movies with no normal release yet back to "Жду" (without notifying).
+    if state.media.has_indexers() {
+        let cutoff = (Utc::now().with_timezone(&msk) - chrono::Duration::days(180))
+            .format("%Y-%m-%d")
+            .to_string();
+        let want_movies = sqlx::query(
+            "SELECT user_id, tmdb_id FROM title_state WHERE media_kind = 'movie' AND status = 'want'",
+        )
+        .fetch_all(&state.pool)
+        .await?;
+        for r in want_movies {
+            let user_id: i64 = r.try_get("user_id")?;
+            let tmdb_id: i64 = r.try_get("tmdb_id")?;
+            let Ok(d) = state.catalog.details(MediaKind::Movie, tmdb_id).await else {
+                continue;
+            };
+            if d.is_unreleased(&today)
+                || (d.is_recent_movie(&cutoff)
+                    && matches!(crate::popular_movies::has_release(state, tmdb_id).await, Ok(false)))
+            {
+                let _ = sqlx::query(
+                    "UPDATE title_state SET status = 'waiting_release', updated_at = now()
+                     WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = $2 AND status = 'want'",
+                )
+                .bind(user_id)
+                .bind(tmdb_id)
+                .execute(&state.pool)
+                .await;
+            }
+        }
+    }
     Ok(sent)
 }
 
@@ -989,8 +1021,10 @@ pub fn spawn(state: AppState, every: Duration) {
         }
     });
     tokio::spawn(async move {
+        const RELEASE_CHECK_EVERY: Duration = Duration::from_secs(24 * 3600);
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
         let mut since_check = every;
+        let mut since_release_check = RELEASE_CHECK_EVERY;
         loop {
             tick.tick().await;
             if let Err(e) = expire_preloads(&state).await {
@@ -1025,6 +1059,10 @@ pub fn spawn(state: AppState, every: Duration) {
                     Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "new-episode check failed"),
                 }
+            }
+            since_release_check += Duration::from_secs(3600);
+            if since_release_check >= RELEASE_CHECK_EVERY {
+                since_release_check = Duration::ZERO;
                 match check_released_movies(&state).await {
                     Ok(n) if n > 0 => tracing::info!(sent = n, "movie-release notifications"),
                     Ok(_) => {}

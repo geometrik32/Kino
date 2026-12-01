@@ -368,7 +368,7 @@ impl SyncHub {
         for (key, room) in rooms.iter().filter(|(key, _)| key.user_id != viewer_id) {
             let room = room.lock().expect("sync room lock");
             if room.members.iter().any(|m| {
-                m.user_id == key.user_id && m.connected && m.started && now_ms - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS
+                m.connected && m.started && now_ms - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS
             }) {
                 parties.push((
                     kino_core::WatchPartyTarget {
@@ -1662,6 +1662,24 @@ mod tests {
             .unwrap();
         assert_eq!(friend_save.user_id, 2);
         assert_eq!(friend_save.update.position_sec, 123.0);
+
+        // A third user can still see and join the room even if the host temporarily leaves.
+        assert_eq!(hub.watch_parties(3).len(), 1);
+        let join3 = kino_core::WatchPartyJoin {
+            target: target.clone(),
+            client_id: "party-third".into(),
+            device: "Third screen".into(),
+        };
+        let state3 = hub.join_party(3, &join3, now + 3_000).unwrap();
+        assert_eq!(state3.members.len(), 3);
+        assert_eq!(hub.leave_http(3, &SyncLeaveRequest {
+            client_id: "party-third".into(),
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            position_sec: 123.0,
+            duration_sec: Some(600.0),
+            finished: false,
+        }, now + 3_000).unwrap().user_id, 3);
         let mut last = None;
         while let Ok(msg) = host_rx.try_recv() {
             last = Some(msg);

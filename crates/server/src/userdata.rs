@@ -895,7 +895,7 @@ pub async fn history(pool: &PgPool, user_id: i64, limit: i64) -> Result<Vec<Hist
 pub async fn get_prefs(pool: &PgPool, user_id: i64) -> Result<UserPrefs, sqlx::Error> {
     let row = sqlx::query(
         "SELECT quality, voice, subtitle_lang, language, hdr, dolby_vision, subtitles, codec, direct_play,
-                min_seeders, max_size_gb, max_bitrate_mbps, sort, desktop_quality, mobile_quality
+                min_seeders, max_size_gb, max_bitrate_mbps, sort, desktop_quality, mobile_quality, theater_copy
          FROM user_prefs WHERE user_id = $1",
     )
     .bind(user_id)
@@ -922,6 +922,7 @@ pub async fn get_prefs(pool: &PgPool, user_id: i64) -> Result<UserPrefs, sqlx::E
                 sort: r.try_get("sort")?,
                 desktop_quality: r.try_get("desktop_quality")?,
                 mobile_quality: r.try_get("mobile_quality")?,
+                theater_copy: r.try_get("theater_copy")?,
             }
         }
         None => UserPrefs::recommended_defaults(),
@@ -932,15 +933,16 @@ pub async fn set_prefs(pool: &PgPool, user_id: i64, p: &UserPrefs) -> Result<(),
     sqlx::query(
         "INSERT INTO user_prefs (user_id, quality, voice, subtitle_lang, language, hdr, dolby_vision, subtitles,
                                  codec, direct_play, min_seeders, max_size_gb, max_bitrate_mbps, sort,
-                                 desktop_quality, mobile_quality)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                                 desktop_quality, mobile_quality, theater_copy)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
          ON CONFLICT (user_id) DO UPDATE SET
            quality = EXCLUDED.quality, voice = EXCLUDED.voice, subtitle_lang = EXCLUDED.subtitle_lang,
            language = EXCLUDED.language, hdr = EXCLUDED.hdr, dolby_vision = EXCLUDED.dolby_vision,
            subtitles = EXCLUDED.subtitles, codec = EXCLUDED.codec, direct_play = EXCLUDED.direct_play,
            min_seeders = EXCLUDED.min_seeders, max_size_gb = EXCLUDED.max_size_gb,
            max_bitrate_mbps = EXCLUDED.max_bitrate_mbps, sort = EXCLUDED.sort,
-           desktop_quality = EXCLUDED.desktop_quality, mobile_quality = EXCLUDED.mobile_quality",
+           desktop_quality = EXCLUDED.desktop_quality, mobile_quality = EXCLUDED.mobile_quality,
+           theater_copy = EXCLUDED.theater_copy",
     )
     .bind(user_id)
     .bind(p.quality.as_deref())
@@ -958,6 +960,7 @@ pub async fn set_prefs(pool: &PgPool, user_id: i64, p: &UserPrefs) -> Result<(),
     .bind(p.sort.as_deref())
     .bind(p.desktop_quality.as_deref())
     .bind(p.mobile_quality.as_deref())
+    .bind(p.theater_copy)
     .execute(pool)
     .await?;
     Ok(())

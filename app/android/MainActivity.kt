@@ -176,6 +176,7 @@ class MainActivity : WryActivity() {
 
     override fun onWebViewCreate(webView: WebView) {
         mWebViewRef = webView
+        webView.contentDescription = "Орловский кинопоказ"
         webView.settings.apply {
             allowFileAccess = false
             allowContentAccess = false
