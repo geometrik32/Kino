@@ -1651,7 +1651,7 @@ fn Main(
                     if home_alive() {
                         div {
                             key: "tab-home-{home_epoch()}",
-                            style: if is_home { "" } else { "display: none;" },
+                            style: if is_home { "display: contents;" } else { "display: none;" },
                             Home {
                                 key: "home-{home_epoch()}",
                                 token: token.clone(),
@@ -1672,7 +1672,7 @@ fn Main(
                     }
                     if mine_alive() {
                         div {
-                            style: if is_mine { "" } else { "display: none;" },
+                            style: if is_mine { "display: contents;" } else { "display: none;" },
                             Mine {
                                 token: token.clone(),
                                 items_res: mine_items,
