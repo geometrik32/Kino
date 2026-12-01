@@ -595,7 +595,8 @@ pub fn PosterCard(
     let is_want = eff_status == Some(TitleStatus::Want);
     let is_wait_ep = eff_status == Some(TitleStatus::WaitingEpisode);
     let is_wait_rel = eff_status == Some(TitleStatus::WaitingRelease);
-    let peer_chip = peer_card_chip(&item.peers);
+    let already_watched = eff_status == Some(TitleStatus::Watched) || has_my_rating;
+    let peer_chip = if already_watched { None } else { peer_card_chip(&item.peers) };
     let has_dots = item.preloaded
         || is_watched
         || is_watching
