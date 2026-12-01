@@ -595,7 +595,8 @@ pub fn PosterCard(
     let is_wait_ep = eff_status == Some(TitleStatus::WaitingEpisode);
     let is_wait_rel = eff_status == Some(TitleStatus::WaitingRelease);
     let peer_chip = peer_card_chip(&item.peers);
-    let has_dots = item.preloaded || is_watched || is_dropped || is_want || is_wait_ep || is_wait_rel || peer_chip.is_some();
+    let has_dots =
+        item.preloaded || is_watched || is_dropped || is_want || is_wait_ep || is_wait_rel || peer_chip.is_some();
     let watched_tip = if item.kind == MediaKind::Tv {
         "Вы уже посмотрели этот сериал"
     } else {
@@ -1339,7 +1340,9 @@ pub fn HomeView(
     let total_loaded = feed.as_ref().map_or(0, |f| {
         f.rows
             .iter()
-            .filter(|r| r.loaded && (active_category == "for_you" || r.categories.iter().any(|c| c == &active_category)))
+            .filter(|r| {
+                r.loaded && (active_category == "for_you" || r.categories.iter().any(|c| c == &active_category))
+            })
             .count()
     });
     let mut row_limit = use_signal(|| 3usize);

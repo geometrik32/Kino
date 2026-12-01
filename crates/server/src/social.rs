@@ -201,10 +201,11 @@ pub async fn enrich_summaries(
         .map(|(&uid, _)| uid)
         .collect();
     if !active_missing.is_empty() {
-        if let Ok(urows) = sqlx::query("SELECT id, first_name, last_name, username, avatar_hash FROM users WHERE id = ANY($1)")
-            .bind(&active_missing)
-            .fetch_all(pool)
-            .await
+        if let Ok(urows) =
+            sqlx::query("SELECT id, first_name, last_name, username, avatar_hash FROM users WHERE id = ANY($1)")
+                .bind(&active_missing)
+                .fetch_all(pool)
+                .await
         {
             for r in urows {
                 let Ok(uid) = r.try_get::<i64, _>("id") else { continue };
@@ -430,32 +431,39 @@ pub async fn watch_parties(
     .fetch_all(pool)
     .await?
     .into_iter()
-    .map(|(id, first_name, last_name, username)| (id, display_name(first_name.as_deref(), last_name.as_deref(), username.as_deref())))
+    .map(|(id, first_name, last_name, username)| {
+        (
+            id,
+            display_name(first_name.as_deref(), last_name.as_deref(), username.as_deref()),
+        )
+    })
     .collect();
-    Ok(
-        stream::iter(parties.into_iter().filter_map(|(target, season, episode, position_sec, duration_sec)| {
-            let host_name = names.get(&target.host_id)?.clone();
-            Some(async move {
-                let title = catalog
-                    .details(target.kind, target.tmdb_id)
-                    .await
-                    .ok()
-                    .map(|d| d.summary);
-                kino_core::WatchParty {
-                    target,
-                    host_name,
-                    season,
-                    episode,
-                    position_sec,
-                    duration_sec,
-                    title,
-                }
-            })
-        }))
-        .buffered(6)
-        .collect()
-        .await,
+    Ok(stream::iter(
+        parties
+            .into_iter()
+            .filter_map(|(target, season, episode, position_sec, duration_sec)| {
+                let host_name = names.get(&target.host_id)?.clone();
+                Some(async move {
+                    let title = catalog
+                        .details(target.kind, target.tmdb_id)
+                        .await
+                        .ok()
+                        .map(|d| d.summary);
+                    kino_core::WatchParty {
+                        target,
+                        host_name,
+                        season,
+                        episode,
+                        position_sec,
+                        duration_sec,
+                        title,
+                    }
+                })
+            }),
     )
+    .buffered(6)
+    .collect()
+    .await)
 }
 
 pub async fn user_public_library(

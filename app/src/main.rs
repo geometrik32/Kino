@@ -12,10 +12,10 @@ mod api;
 mod native;
 mod platform;
 mod player;
-mod viewing;
 mod sync;
 mod telegram;
 mod updater;
+mod viewing;
 
 use player::{PlayStart, Player};
 
@@ -603,6 +603,7 @@ fn Login(
 
 /// What the main area shows.
 #[derive(Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 enum View {
     Tab(Tab),
     WatchParty(kino_core::WatchParty),
