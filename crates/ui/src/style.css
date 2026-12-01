@@ -617,7 +617,7 @@ html.tg.tg-light:not([data-theme]) .tag.wait { background: #F0E4CC; color: var(-
 }
 .title-grid { position: relative; z-index: 2; display: flex; gap: 32px; align-items: flex-start; max-width: 1080px; width: 100%; }
 .title-poster {
-  position: relative; flex: 0 0 240px; width: 240px; aspect-ratio: 2 / 3;
+  position: relative; flex: 0 0 300px; width: 300px; aspect-ratio: 2 / 3;
   border-radius: 16px; overflow: hidden; box-shadow: 0 16px 40px rgba(0,0,0,.5);
   border: 1px solid rgba(255,255,255,.14); background: var(--card);
 }
