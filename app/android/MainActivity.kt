@@ -99,6 +99,12 @@ class MainActivity : WryActivity() {
     @Volatile private var videoRatio: Float = 0f
     @Volatile private var cachedEffectiveScale: Int = 1
 
+    private val bufferingRunnable = Runnable {
+        if (player?.playbackState == Player.STATE_BUFFERING) {
+            isBuffering = true
+        }
+    }
+
     private val tickRunnable = object : Runnable {
         override fun run() {
             val exo = player
@@ -483,11 +489,20 @@ class MainActivity : WryActivity() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
-                        isBuffering = true
+                        mainHandler.removeCallbacks(bufferingRunnable)
+                        if (!isReady) {
+                            isBuffering = true
+                        } else {
+                            // Debounce brief mid-playback STATE_BUFFERING blips (<800ms) so
+                            // rapid READY<->BUFFERING transitions do not keep the loading
+                            // overlay stuck or freeze time updates while frames are playing.
+                            mainHandler.postDelayed(bufferingRunnable, 800L)
+                        }
                         playbackStartedAtMs = 0L
                         updateKeepScreenOn(exo)
                     }
                     Player.STATE_READY -> {
+                        mainHandler.removeCallbacks(bufferingRunnable)
                         val videoGroups = exo.currentTracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
                         if (videoGroups.isNotEmpty() && !exo.currentTracks.isTypeSupported(C.TRACK_TYPE_VIDEO, true)) {
                             Log.w(TAG, "Video track unsupported at READY; falling back to transcode")
@@ -504,6 +519,7 @@ class MainActivity : WryActivity() {
                         updateSnapshot(exo)
                     }
                     Player.STATE_ENDED -> {
+                        mainHandler.removeCallbacks(bufferingRunnable)
                         isBuffering = false
                         isEnded = true
                         isPaused = true
@@ -511,6 +527,7 @@ class MainActivity : WryActivity() {
                         updateSnapshot(exo)
                     }
                     Player.STATE_IDLE -> {
+                        mainHandler.removeCallbacks(bufferingRunnable)
                         isBuffering = false
                         playbackStartedAtMs = 0L
                         playerContainer?.keepScreenOn = false
@@ -717,6 +734,7 @@ class MainActivity : WryActivity() {
 
         runOnUiThread {
             if (seq != openSeq) return@runOnUiThread
+            mainHandler.removeCallbacks(bufferingRunnable)
             ensurePlayerContainer()
             aspectLayout?.setAspectRatio(0f)
             applyScaleMode()
@@ -841,6 +859,7 @@ class MainActivity : WryActivity() {
             if (seq != openSeq) return@runOnUiThread
             tickerRunning = false
             mainHandler.removeCallbacks(tickRunnable)
+            mainHandler.removeCallbacks(bufferingRunnable)
             // Keep the idle player for the next film. Releasing it here waits for
             // the playback thread while Android is handling back navigation.
             player?.let { exo ->
