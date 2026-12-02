@@ -1343,6 +1343,7 @@ html[data-theme="light"] .play-cta-inset-track > div, html.tg.tg-light:not([data
 .player.native-video { background: transparent; }
 .p-native-slot { position: absolute; inset: 0; width: 100%; height: 100%; }
 html.native-video, html.native-video body { background: transparent !important; visibility: hidden !important; }
+html.native-canvas, html.native-canvas body, html.native-canvas .player.native-video { background: #000 !important; }
 html.native-video .player.native-video,
 html.native-video .player.native-video *,
 html.native-video .win-controls,

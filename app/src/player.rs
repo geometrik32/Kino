@@ -516,23 +516,32 @@ fn attach_native_canvas() {
     };
     let js = format!(
         "(function(){{\
+           document.documentElement.classList.add('native-canvas');\
            if(window.__kinoWs){{try{{window.__kinoWs.close();}}catch(_){{}}window.__kinoWs=null;}}\
-           var slot=document.getElementById('kino-video');\
-           if(!slot)return;\
-           var c=document.getElementById('kino-native-canvas');\
-           if(!c){{c=document.createElement('canvas');c.id='kino-native-canvas';\
-           c.style.cssText='width:100%;height:100%;display:block;background:#000;';slot.appendChild(c);}}\
-           var ctx=c.getContext('2d',{{alpha:false}});\
-           var ws=new WebSocket('ws://127.0.0.1:{port}');\
-           ws.binaryType='arraybuffer';\
-           ws.onmessage=function(e){{\
-             var buf=e.data;if(!buf||buf.byteLength<8)return;\
-             var v=new DataView(buf);var w=v.getUint32(0,true);var h=v.getUint32(4,true);\
-             if(buf.byteLength<8+w*h*4)return;\
-             if(c.width!==w||c.height!==h){{c.width=w;c.height=h;}}\
-             ctx.putImageData(new ImageData(new Uint8ClampedArray(buf,8,w*h*4),w,h),0,0);\
-           }};\
-           window.__kinoWs=ws;\
+           var tries=0;\
+           function mount(){{\
+             if(!document.documentElement.classList.contains('native-canvas'))return;\
+             var slot=document.getElementById('kino-video');\
+             if(!slot||slot.tagName!=='DIV'){{\
+               if(++tries<60)setTimeout(mount,25);\
+               return;\
+             }}\
+             var c=document.getElementById('kino-native-canvas');\
+             if(!c){{c=document.createElement('canvas');c.id='kino-native-canvas';\
+             c.style.cssText='width:100%;height:100%;display:block;background:#000;';slot.appendChild(c);}}\
+             var ctx=c.getContext('2d',{{alpha:false}});\
+             var ws=new WebSocket('ws://127.0.0.1:{port}');\
+             ws.binaryType='arraybuffer';\
+             ws.onmessage=function(e){{\
+               var buf=e.data;if(!buf||buf.byteLength<8)return;\
+               var v=new DataView(buf);var w=v.getUint32(0,true);var h=v.getUint32(4,true);\
+               if(buf.byteLength<8+w*h*4)return;\
+               if(c.width!==w||c.height!==h){{c.width=w;c.height=h;}}\
+               ctx.putImageData(new ImageData(new Uint8ClampedArray(buf,8,w*h*4),w,h),0,0);\
+             }};\
+             window.__kinoWs=ws;\
+           }}\
+           mount();\
          }})();"
     );
     let _ = dioxus::document::eval(&js);
@@ -540,7 +549,8 @@ fn attach_native_canvas() {
 
 fn detach_native_canvas() {
     let _ = dioxus::document::eval(
-        "if(window.__kinoWs){try{window.__kinoWs.close();}catch(_){}window.__kinoWs=null;}\
+        "document.documentElement.classList.remove('native-canvas');\
+         if(window.__kinoWs){try{window.__kinoWs.close();}catch(_){}window.__kinoWs=null;}\
          var c=document.getElementById('kino-native-canvas');if(c)c.remove();",
     );
 }
