@@ -250,6 +250,12 @@ mod imp {
         }
 
         #[repr(C)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+
+        #[repr(C)]
         struct WndClassExW {
             cb_size: u32,
             style: u32,
@@ -305,6 +311,7 @@ mod imp {
                 u_flags: u32,
             ) -> i32;
             fn GetClientRect(h_wnd: isize, lp_rect: *mut Rect) -> i32;
+            fn ClientToScreen(h_wnd: isize, lp_point: *mut Point) -> i32;
             fn IsIconic(h_wnd: isize) -> i32;
             fn IsWindowVisible(h_wnd: isize) -> i32;
             fn IsWindow(h_wnd: isize) -> i32;
@@ -353,7 +360,11 @@ mod imp {
                 if GetClientRect(main_hwnd, &mut rc) == 0 {
                     return None;
                 }
-                Some((0, 0, (rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1)))
+                let mut pt = Point { x: 0, y: 0 };
+                if ClientToScreen(main_hwnd, &mut pt) == 0 {
+                    return None;
+                }
+                Some((pt.x, pt.y, (rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1)))
             }
         }
 
@@ -376,7 +387,7 @@ mod imp {
         pub fn create() -> Option<isize> {
             drain_pending_destroy();
             let main_hwnd = MAIN_HWND.load(Ordering::Relaxed);
-            let (x, y, w, h) = main_client_bounds(main_hwnd)?;
+            let (_x, _y, w, h) = main_client_bounds(main_hwnd)?;
             let cls = class_name_utf16();
             // SAFETY: class registration and window creation use valid static proc and NUL-terminated UTF-16 class name.
             unsafe {
@@ -403,8 +414,8 @@ mod imp {
                     cls.as_ptr(),
                     std::ptr::null(),
                     WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS,
-                    x,
-                    y,
+                    0,
+                    0,
                     w,
                     h,
                     main_hwnd,
@@ -437,10 +448,11 @@ mod imp {
                     ShowWindow(video_hwnd, SW_HIDE);
                     return;
                 }
-                if let Some((x, y, w, h)) = main_client_bounds(main_hwnd) {
-                    // Place `video_hwnd` at the bottom of `main_hwnd`'s child z-order (behind WebView2)
-                    // so it moves and is captured together with the main window in Discord/screen-share.
-                    SetWindowPos(video_hwnd, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                if let Some((_x, _y, w, h)) = main_client_bounds(main_hwnd) {
+                    // Place `video_hwnd` at the bottom of `main_hwnd`'s child z-order
+                    // so the transparent WebView2 overlay composites cleanly over the video
+                    // and window capture (e.g. Discord) includes both video and UI.
+                    SetWindowPos(video_hwnd, HWND_BOTTOM, 0, 0, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 }
             }
         }
