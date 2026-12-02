@@ -510,9 +510,45 @@ fn bust_cache_url(src: &str, nonce: i64) -> String {
     format!("{base}{sep}r={nonce}")
 }
 
+fn attach_native_canvas() {
+    let Some(port) = platform::video::frame_stream_port() else {
+        return;
+    };
+    let js = format!(
+        "(function(){{\
+           if(window.__kinoWs){{try{{window.__kinoWs.close();}}catch(_){{}}window.__kinoWs=null;}}\
+           var slot=document.getElementById('kino-video');\
+           if(!slot)return;\
+           var c=document.getElementById('kino-native-canvas');\
+           if(!c){{c=document.createElement('canvas');c.id='kino-native-canvas';\
+           c.style.cssText='width:100%;height:100%;display:block;background:#000;';slot.appendChild(c);}}\
+           var ctx=c.getContext('2d',{{alpha:false}});\
+           var ws=new WebSocket('ws://127.0.0.1:{port}');\
+           ws.binaryType='arraybuffer';\
+           ws.onmessage=function(e){{\
+             var buf=e.data;if(!buf||buf.byteLength<8)return;\
+             var v=new DataView(buf);var w=v.getUint32(0,true);var h=v.getUint32(4,true);\
+             if(buf.byteLength<8+w*h*4)return;\
+             if(c.width!==w||c.height!==h){{c.width=w;c.height=h;}}\
+             ctx.putImageData(new ImageData(new Uint8ClampedArray(buf,8,w*h*4),w,h),0,0);\
+           }};\
+           window.__kinoWs=ws;\
+         }})();"
+    );
+    let _ = dioxus::document::eval(&js);
+}
+
+fn detach_native_canvas() {
+    let _ = dioxus::document::eval(
+        "if(window.__kinoWs){try{window.__kinoWs.close();}catch(_){}window.__kinoWs=null;}\
+         var c=document.getElementById('kino-native-canvas');if(c)c.remove();",
+    );
+}
+
 /// Aborts the `<video>` element's open network fetch and stops any active native player immediately.
 fn stop_video_element() {
     platform::video::native_close();
+    detach_native_canvas();
     let _ = dioxus::document::eval(
         "document.documentElement.classList.remove('native-video'); \
          var v = document.getElementById('kino-video'); \
@@ -601,6 +637,7 @@ struct NativePlayerGuard;
 impl Drop for NativePlayerGuard {
     fn drop(&mut self) {
         platform::video::native_close();
+        detach_native_canvas();
         let _ = dioxus::document::eval("document.documentElement.classList.remove('native-video');");
     }
 }
@@ -1042,9 +1079,11 @@ pub fn Player(
             }
             if native {
                 let _ = dioxus::document::eval("document.documentElement.classList.add('native-video');");
+                attach_native_canvas();
             }
         } else {
             platform::video::native_close();
+            detach_native_canvas();
             let _ = dioxus::document::eval("document.documentElement.classList.remove('native-video');");
         }
         ui.with_mut(|s| {

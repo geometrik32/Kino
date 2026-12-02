@@ -1,11 +1,11 @@
 //! One playback window. The caller starts a [`Session`], gets [`PlayerEvent`]s and may
 //! [`load`](Session::load) the next file into the same window.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use crate::{EndReason, Error, Event, Format, Mpv, Value};
+use crate::{EndReason, Error, Event, Format, Mpv, RenderContext, Value};
 
 /// Seconds before the end when "next episode" is offered.
 const NEXT_PROMPT_SEC: f64 = 40.0;
@@ -125,10 +125,29 @@ struct Shared {
     reported: (Option<usize>, Option<usize>),
 }
 
+struct RenderSignal {
+    dirty: Mutex<bool>,
+    cv: Condvar,
+}
+
+unsafe extern "C" fn on_render_update(ctx: *mut std::ffi::c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is an `&RenderSignal` owned by `Session` / render thread for as long as the callback is registered.
+    let sig = unsafe { &*(ctx as *const RenderSignal) };
+    if let Ok(mut dirty) = sig.dirty.lock() {
+        *dirty = true;
+        sig.cv.notify_one();
+    }
+}
+
 pub struct Session {
     mpv: Arc<Mpv>,
     shared: Arc<Mutex<Shared>>,
     closing: Arc<AtomicBool>,
+    render_signal: Option<Arc<RenderSignal>>,
+    render_thread: Option<JoinHandle<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -199,7 +218,12 @@ fn base_options(headless: bool, wid: Option<isize>) -> Vec<(String, String)> {
         o.push(("window-dragging".into(), "no".into()));
         o.push(("keepaspect".into(), "yes".into()));
         o.push(("background-color".into(), "#000000".into()));
-        o.push(("wid".into(), handle.to_string()));
+        if handle != 0 {
+            o.push(("wid".into(), handle.to_string()));
+        } else {
+            o.retain(|(k, _)| k != "vo");
+            o.push(("vo".into(), "libmpv".into()));
+        }
     }
     o
 }
@@ -248,6 +272,99 @@ impl Session {
             mpv,
             shared,
             closing,
+            render_signal: None,
+            render_thread: None,
+            thread: Some(thread),
+        })
+    }
+
+    /// Starts playback using `vo=libmpv` software rendering, delivering RGBA frames to `on_frame`.
+    pub fn start_rendered(
+        opts: PlayOptions,
+        target_size: Arc<(AtomicI32, AtomicI32)>,
+        on_frame: impl Fn(i32, i32, &[u8]) + Send + 'static,
+        on_event: impl Fn(PlayerEvent) + Send + 'static,
+    ) -> Result<Self, Error> {
+        let mut options = base_options(false, Some(0));
+        if let Ok(extra) = std::env::var("KINO_MPV_OPTS") {
+            for pair in extra.split(';') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    options.push((k.trim().to_owned(), v.trim().to_owned()));
+                }
+            }
+        }
+        let options: Vec<(&str, &str)> = options.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let mpv = Mpv::new(&options)?;
+        mpv.observe("time-pos", 1, Format::Double)?;
+        mpv.observe("duration", 2, Format::Double)?;
+        mpv.observe("pause", 3, Format::Flag)?;
+        mpv.observe("aid", 4, Format::Str)?;
+        mpv.observe("sid", 5, Format::Str)?;
+        mpv.observe("paused-for-cache", 6, Format::Flag)?;
+
+        let render_ctx = RenderContext::new_sw(mpv.clone())?;
+        let signal = Arc::new(RenderSignal {
+            dirty: Mutex::new(false),
+            cv: Condvar::new(),
+        });
+        // SAFETY: `signal` stays alive inside `render_thread` until `render_ctx` is dropped and clears the callback.
+        unsafe {
+            render_ctx.set_update_callback(on_render_update, Arc::as_ptr(&signal).cast_mut().cast());
+        }
+
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let closing = Arc::new(AtomicBool::new(false));
+        load_file(&mpv, &shared, &opts)?;
+
+        let render_thread = {
+            let signal = signal.clone();
+            let closing = closing.clone();
+            std::thread::Builder::new()
+                .name("kino-mpv-render".into())
+                .spawn(move || {
+                    let mut buf: Vec<u8> = Vec::new();
+                    loop {
+                        {
+                            let mut dirty = signal.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                            while !*dirty && !closing.load(Ordering::SeqCst) {
+                                dirty = signal.cv.wait(dirty).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if closing.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            *dirty = false;
+                        }
+                        if render_ctx.should_render() {
+                            let w = target_size.0.load(Ordering::Relaxed).clamp(64, 1920);
+                            let h = target_size.1.load(Ordering::Relaxed).clamp(64, 1080);
+                            let needed = (w as usize) * (h as usize) * 4;
+                            if buf.len() != needed {
+                                buf.resize(needed, 0);
+                            }
+                            if render_ctx.render_rgba(w, h, &mut buf).is_ok() {
+                                on_frame(w, h, &buf);
+                            }
+                        }
+                    }
+                    drop(render_ctx);
+                    drop(signal);
+                })
+                .map_err(|e| Error::Mpv(e.to_string()))?
+        };
+
+        let thread = {
+            let (mpv, shared, closing) = (mpv.clone(), shared.clone(), closing.clone());
+            std::thread::Builder::new()
+                .name("kino-mpv".into())
+                .spawn(move || event_loop(mpv, shared, closing, on_event))
+                .map_err(|e| Error::Mpv(e.to_string()))?
+        };
+        Ok(Session {
+            mpv,
+            shared,
+            closing,
+            render_signal: Some(signal),
+            render_thread: Some(render_thread),
             thread: Some(thread),
         })
     }
@@ -336,6 +453,12 @@ impl Session {
     /// Closes the window; a [`PlayerEvent::Closed`] follows.
     pub fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
+        if let Some(sig) = &self.render_signal {
+            if let Ok(mut dirty) = sig.dirty.lock() {
+                *dirty = true;
+                sig.cv.notify_all();
+            }
+        }
         let _ = self.mpv.command(&["quit"]);
         self.mpv.wakeup();
     }
@@ -343,13 +466,17 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.close();
+        if let Some(rt) = self.render_thread.take() {
+            if rt.thread().id() != std::thread::current().id() {
+                let _ = rt.join();
+            }
+        }
         if let Some(t) = self.thread.take() {
             // Never join the event loop thread from within itself (prevents self-join deadlock on Shutdown).
-            if t.thread().id() == std::thread::current().id() {
-                return;
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
             }
-            self.close();
-            let _ = t.join();
         }
     }
 }

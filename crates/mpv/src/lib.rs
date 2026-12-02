@@ -246,3 +246,98 @@ pub enum Format {
     Str = sys::FORMAT_STRING,
     None = sys::FORMAT_NONE,
 }
+
+/// Software render context (`vo=libmpv`) for drawing video frames into an RGBA buffer.
+pub struct RenderContext {
+    mpv: Arc<Mpv>,
+    ctx: *mut c_void,
+}
+
+// SAFETY: `mpv_render_context_*` is thread-safe per libmpv documentation.
+unsafe impl Send for RenderContext {}
+// SAFETY: `mpv_render_context_*` is thread-safe per libmpv documentation.
+unsafe impl Sync for RenderContext {}
+
+impl RenderContext {
+    pub fn new_sw(mpv: Arc<Mpv>) -> Result<Self, Error> {
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        let params = [
+            sys::RenderParam {
+                type_: sys::RENDER_PARAM_API_TYPE,
+                data: c"sw".as_ptr().cast_mut().cast(),
+            },
+            sys::RenderParam {
+                type_: sys::RENDER_PARAM_INVALID,
+                data: std::ptr::null_mut(),
+            },
+        ];
+        // SAFETY: `mpv.handle` is initialized and `params` is terminated by `RENDER_PARAM_INVALID`.
+        let rc = unsafe { (mpv.api.render_context_create)(&mut ctx, mpv.handle, params.as_ptr()) };
+        mpv.check(rc)?;
+        Ok(Self { mpv, ctx })
+    }
+
+    /// Sets the callback invoked by libmpv when a new frame is ready.
+    ///
+    /// # Safety
+    /// `cb` and `userdata` must remain valid until `clear_update_callback` or `Drop`.
+    pub unsafe fn set_update_callback(&self, cb: unsafe extern "C" fn(*mut c_void), userdata: *mut c_void) {
+        // SAFETY: caller guarantees `cb` and `userdata` lifetime.
+        unsafe { (self.mpv.api.render_context_set_update_callback)(self.ctx, Some(cb), userdata) };
+    }
+
+    pub fn clear_update_callback(&self) {
+        // SAFETY: clearing callback with `None` is always safe.
+        unsafe { (self.mpv.api.render_context_set_update_callback)(self.ctx, None, std::ptr::null_mut()) };
+    }
+
+    pub fn should_render(&self) -> bool {
+        // SAFETY: `ctx` is valid for the lifetime of `self`.
+        let flags = unsafe { (self.mpv.api.render_context_update)(self.ctx) };
+        (flags & sys::RENDER_UPDATE_FRAME) != 0
+    }
+
+    pub fn render_rgba(&self, width: i32, height: i32, buf: &mut [u8]) -> Result<(), Error> {
+        let w = width.max(2);
+        let h = height.max(2);
+        let needed = (w as usize) * (h as usize) * 4;
+        if buf.len() < needed {
+            return Err(Error::Mpv("render buffer too small".into()));
+        }
+        let mut size: [std::ffi::c_int; 2] = [w, h];
+        let mut stride: usize = (w as usize) * 4;
+        let params = [
+            sys::RenderParam {
+                type_: sys::RENDER_PARAM_SW_SIZE,
+                data: size.as_mut_ptr().cast(),
+            },
+            sys::RenderParam {
+                type_: sys::RENDER_PARAM_SW_FORMAT,
+                data: c"rgba".as_ptr().cast_mut().cast(),
+            },
+            sys::RenderParam {
+                type_: sys::RENDER_PARAM_SW_STRIDE,
+                data: (&mut stride as *mut usize).cast(),
+            },
+            sys::RenderParam {
+                type_: sys::RENDER_PARAM_SW_POINTER,
+                data: buf.as_mut_ptr().cast(),
+            },
+            sys::RenderParam {
+                type_: sys::RENDER_PARAM_INVALID,
+                data: std::ptr::null_mut(),
+            },
+        ];
+        // SAFETY: all pointers live for the duration of this call.
+        let rc = unsafe { (self.mpv.api.render_context_render)(self.ctx, params.as_ptr()) };
+        self.mpv.check(rc)
+    }
+}
+
+impl Drop for RenderContext {
+    fn drop(&mut self) {
+        self.clear_update_callback();
+        // SAFETY: `ctx` was created by `render_context_create` and has not been freed yet.
+        unsafe { (self.mpv.api.render_context_free)(self.ctx) };
+    }
+}

@@ -35,6 +35,20 @@ pub struct RawClientMessage {
     pub args: *const *const c_char,
 }
 
+#[repr(C)]
+pub struct RenderParam {
+    pub type_: c_int,
+    pub data: *mut c_void,
+}
+
+pub const RENDER_PARAM_INVALID: c_int = 0;
+pub const RENDER_PARAM_API_TYPE: c_int = 1;
+pub const RENDER_PARAM_SW_SIZE: c_int = 17;
+pub const RENDER_PARAM_SW_FORMAT: c_int = 18;
+pub const RENDER_PARAM_SW_STRIDE: c_int = 19;
+pub const RENDER_PARAM_SW_POINTER: c_int = 20;
+pub const RENDER_UPDATE_FRAME: u64 = 1;
+
 pub const FORMAT_NONE: c_int = 0;
 pub const FORMAT_STRING: c_int = 1;
 pub const FORMAT_FLAG: c_int = 3;
@@ -64,6 +78,12 @@ pub struct Api {
     pub wakeup: unsafe extern "C" fn(*mut c_void),
     pub free: unsafe extern "C" fn(*mut c_void),
     pub error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    pub render_context_create: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const RenderParam) -> c_int,
+    pub render_context_set_update_callback:
+        unsafe extern "C" fn(*mut c_void, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void),
+    pub render_context_update: unsafe extern "C" fn(*mut c_void) -> u64,
+    pub render_context_render: unsafe extern "C" fn(*mut c_void, *const RenderParam) -> c_int,
+    pub render_context_free: unsafe extern "C" fn(*mut c_void),
     // Keeps the library mapped for as long as the function pointers above are used.
     _lib: Library,
 }
@@ -132,6 +152,11 @@ impl Api {
             wakeup: sym!(lib, b"mpv_wakeup\0"),
             free: sym!(lib, b"mpv_free\0"),
             error_string: sym!(lib, b"mpv_error_string\0"),
+            render_context_create: sym!(lib, b"mpv_render_context_create\0"),
+            render_context_set_update_callback: sym!(lib, b"mpv_render_context_set_update_callback\0"),
+            render_context_update: sym!(lib, b"mpv_render_context_update\0"),
+            render_context_render: sym!(lib, b"mpv_render_context_render\0"),
+            render_context_free: sym!(lib, b"mpv_render_context_free\0"),
             _lib: lib,
         })
     }
