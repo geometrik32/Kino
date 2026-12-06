@@ -185,8 +185,8 @@ pub async fn login(
     .await?;
     let me = me_from_row(&row)?;
     sqlx::query(
-        "INSERT INTO user_prefs (user_id, language, max_bitrate_mbps)
-         VALUES ($1, $2, $3)
+        "INSERT INTO user_prefs (user_id, language, max_bitrate_mbps, theater_copy)
+         VALUES ($1, $2, $3, FALSE)
          ON CONFLICT (user_id) DO NOTHING",
     )
     .bind(me.id)
