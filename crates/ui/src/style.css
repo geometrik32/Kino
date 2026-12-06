@@ -152,9 +152,11 @@ html.kino-android .btn.ghost {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
-html.kino-android .tabbar,
+html.kino-android .tabbar {
+  background: color-mix(in srgb, var(--bg2) 88%, transparent);
+}
 html.kino-android .topbar {
-  background: var(--bg2);
+  background: linear-gradient(180deg, var(--bg) 0%, color-mix(in srgb, var(--bg) 92%, transparent) 75%, transparent 100%);
 }
 html.kino-android .poster .img,
 html.kino-android .cw-thumb {
@@ -1622,9 +1624,34 @@ button.p-q-dl.busy:hover { background: var(--err-bg); color: var(--err); border-
 }
 
 @media (max-width: 720px) {
+  html:not(.kino-playing) body::before,
+  html:not(.kino-playing) body::after {
+    content: "";
+    position: fixed;
+    left: 0;
+    right: 0;
+    pointer-events: none;
+    z-index: 25;
+  }
+  html:not(.kino-playing) body::before {
+    top: 0;
+    height: calc(var(--sat) + 28px);
+    background: linear-gradient(180deg, var(--bg) 0%, color-mix(in srgb, var(--bg) 82%, transparent) 48%, transparent 100%);
+  }
+  html:not(.kino-playing) body::after {
+    bottom: 0;
+    height: calc(var(--sab) + 74px);
+    background: linear-gradient(0deg, var(--bg) 0%, color-mix(in srgb, var(--bg) 88%, transparent) 40%, color-mix(in srgb, var(--bg) 45%, transparent) 72%, transparent 100%);
+  }
+
   .topbar {
+    z-index: 28;
     display: flex; align-items: center; gap: 10px; min-height: 0;
-    padding: calc(8px + var(--sat)) calc(14px + var(--sar)) 8px calc(14px + var(--sal));
+    padding: calc(8px + var(--sat)) calc(14px + var(--sar)) 12px calc(14px + var(--sal));
+    background: linear-gradient(180deg, var(--bg) 0%, color-mix(in srgb, var(--bg) 90%, transparent) 72%, transparent 100%);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border-bottom: none;
   }
   .topbar.has-win-chrome { padding: 8px 142px 8px calc(14px + var(--sal)); }
   .win-controls { top: 9px; right: 12px; }
@@ -1644,7 +1671,8 @@ button.p-q-dl.busy:hover { background: var(--err-bg); color: var(--err); border-
   .search-box .kbd { display: none; }
   html.kino-android .topbar:not(.is-search) { display: none; }
 
-  .content { padding: 0 calc(16px + var(--sar)) calc(108px + var(--sab)) calc(16px + var(--sal)); }
+  .content { padding: 0 calc(16px + var(--sar)) calc(84px + var(--sab)) calc(16px + var(--sal)); }
+  html.kino-android:has(.topbar:not(.is-search)) .content { padding-top: var(--sat); }
   .content.no-tabbar { padding-bottom: calc(32px + var(--sab)); }
   .section { margin-top: 22px; }
   .sec-head h2, .section > h2, .row-head h2 { font-size: 20px; }
@@ -1659,15 +1687,15 @@ button.p-q-dl.busy:hover { background: var(--err-bg); color: var(--err); border-
     position: fixed;
     left: calc(16px + var(--sal));
     right: calc(16px + var(--sar));
-    bottom: calc(14px + var(--sab));
-    max-width: 360px;
+    bottom: calc(8px + var(--sab));
+    max-width: 296px;
     margin: 0 auto;
     z-index: 30;
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     align-items: center;
-    gap: 4px;
-    padding: 6px;
+    gap: 2px;
+    padding: 4px;
     border-radius: 999px;
     background: var(--glass-strong);
     -webkit-backdrop-filter: blur(20px);
@@ -1680,10 +1708,14 @@ button.p-q-dl.busy:hover { background: var(--err-bg); color: var(--err); border-
     display: flex;
     align-items: center;
     justify-content: center;
-    height: 48px;
+    height: 40px;
     border-radius: 999px;
     color: var(--muted);
     transition: background-color .18s ease, color .18s ease, transform .12s ease;
+  }
+  .tabbar button svg {
+    width: 20px;
+    height: 20px;
   }
   .tabbar button:active { transform: scale(.96); }
   .tabbar button.active {
@@ -1705,6 +1737,7 @@ button.p-q-dl.busy:hover { background: var(--err-bg); color: var(--err); border-
 
   /* Mobile Title Page */
   .title-hero { margin: 0 calc(-16px - var(--sar)) 4px calc(-16px - var(--sal)); padding: clamp(180px, 36dvh, 300px) calc(16px + var(--sar)) 20px calc(16px + var(--sal)); min-height: 0; }
+  html.kino-android:has(.topbar:not(.is-search)) .title-hero { margin-top: calc(-1 * var(--sat)); }
   .hero-art { height: clamp(320px, 54dvh, 460px); bottom: auto; }
   .hero-art::after { background: linear-gradient(0deg, var(--bg) 14%, color-mix(in srgb, var(--bg) 62%, transparent) 52%, color-mix(in srgb, var(--bg) 12%, transparent) 100%); }
   .title-grid { flex-direction: column; align-items: stretch; gap: 0; }

@@ -157,8 +157,10 @@ class MainActivity : WryActivity() {
                     applyCssInsets(symCut, cut.top, symCut, cut.bottom)
                 } else {
                     val symBars = maxOf(bars.left, bars.right)
-                    view.setPadding(symBars, bars.top, symBars, maxOf(bars.bottom, ime.bottom))
-                    applyCssInsets(0, 0, 0, 0)
+                    val imeBottom = ime.bottom
+                    view.setPadding(0, 0, 0, imeBottom)
+                    val cssBottom = if (imeBottom > bars.bottom) 0 else bars.bottom
+                    applyCssInsets(symBars, bars.top, symBars, cssBottom)
                 }
                 WindowInsetsCompat.CONSUMED
             }
@@ -338,8 +340,8 @@ class MainActivity : WryActivity() {
         findViewById<View>(android.R.id.content)?.setBackgroundColor(bg)
         @Suppress("DEPRECATION")
         run {
-            window.statusBarColor = if (isPlayerMode) Color.TRANSPARENT else currentBarColor
-            window.navigationBarColor = if (isPlayerMode) Color.TRANSPARENT else currentBarColor
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
         }
         if (Build.VERSION.SDK_INT >= 29) {
             window.isNavigationBarContrastEnforced = false
