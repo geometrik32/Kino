@@ -85,7 +85,9 @@ pub async fn check_released_movies(state: &AppState) -> anyhow::Result<usize> {
         };
         if !d.is_unreleased(&today) {
             // Movies are announced only once a proper release (Russian, 1080p+, not a theater copy) exists.
-            if kind == MediaKind::Movie && !matches!(crate::popular_movies::has_release(state, tmdb_id).await, Ok(true))
+            if kind == MediaKind::Movie
+                && state.media.has_indexers()
+                && !matches!(crate::popular_movies::has_release(state, tmdb_id).await, Ok(true))
             {
                 continue;
             }
