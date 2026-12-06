@@ -1251,7 +1251,7 @@ mod tests {
         let s = my_menu(&counts);
         let flat: Vec<_> = s.keyboard.inline_keyboard.iter().flatten().collect();
         assert_eq!(flat.len(), TitleStatus::ALL.len());
-        assert_eq!(flat[0].text, "▶ Смотрю · 2");
+        assert_eq!(flat[0].text, "▶ В процессе · 2");
         match &flat[1].kind {
             InlineKeyboardButtonKind::CallbackData(d) => assert_eq!(d, "my:waiting_episode"),
             other => panic!("{other:?}"),
@@ -1266,7 +1266,7 @@ mod tests {
     fn my_list_counts_hidden_titles_and_goes_back() {
         let titles = vec![(MediaKind::Movie, 603, "Матрица".to_owned())];
         let s = my_list(&base(), TitleStatus::Want, &titles, 5);
-        assert!(s.text.contains("🔖 Хочу посмотреть</b> · 5"));
+        assert!(s.text.contains("🔖 В планах</b> · 5"));
         assert!(s.text.contains("И ещё 4"));
         let last = s.keyboard.inline_keyboard.last().unwrap();
         assert_eq!(last[0].text, "← К спискам");
