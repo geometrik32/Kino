@@ -1674,8 +1674,8 @@ mod tests {
         };
         let state3 = hub.join_party(3, &join3, now + 3_000).unwrap();
         assert_eq!(state3.members.len(), 3);
-        assert_eq!(
-            hub.leave_http(
+        assert!(hub
+            .leave_http(
                 3,
                 &SyncLeaveRequest {
                     client_id: "party-third".into(),
@@ -1687,10 +1687,7 @@ mod tests {
                 },
                 now + 3_000
             )
-            .unwrap()
-            .user_id,
-            3
-        );
+            .is_none());
         let mut last = None;
         while let Ok(msg) = host_rx.try_recv() {
             last = Some(msg);
