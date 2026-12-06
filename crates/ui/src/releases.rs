@@ -1396,7 +1396,10 @@ mod tests {
         let mut all = mock_releases(&title(), None);
         all[0].theater_copy = true;
         assert!(!f.matches(&all[0]));
-        let allow_all = ReleaseFilter { theater_copy: None, ..f };
+        let allow_all = ReleaseFilter {
+            theater_copy: None,
+            ..f
+        };
         assert!(allow_all.matches(&all[0]));
     }
 }

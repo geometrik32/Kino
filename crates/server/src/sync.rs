@@ -367,9 +367,11 @@ impl SyncHub {
         let mut parties = Vec::new();
         for (key, room) in rooms.iter().filter(|(key, _)| key.user_id != viewer_id) {
             let room = room.lock().expect("sync room lock");
-            if room.members.iter().any(|m| {
-                m.connected && m.started && now_ms - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS
-            }) {
+            if room
+                .members
+                .iter()
+                .any(|m| m.connected && m.started && now_ms - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS)
+            {
                 parties.push((
                     kino_core::WatchPartyTarget {
                         host_id: key.user_id,
@@ -1630,7 +1632,7 @@ mod tests {
         assert!(hub.watch_parties(1).is_empty());
         let (target, _, _, _, _) = hub.watch_parties(2).pop().unwrap();
         let join = kino_core::WatchPartyJoin {
-            target,
+            target: target.clone(),
             client_id: "party-friend".into(),
             device: "Friend screen".into(),
         };
@@ -1672,14 +1674,23 @@ mod tests {
         };
         let state3 = hub.join_party(3, &join3, now + 3_000).unwrap();
         assert_eq!(state3.members.len(), 3);
-        assert_eq!(hub.leave_http(3, &SyncLeaveRequest {
-            client_id: "party-third".into(),
-            kind: MediaKind::Movie,
-            tmdb_id: 603,
-            position_sec: 123.0,
-            duration_sec: Some(600.0),
-            finished: false,
-        }, now + 3_000).unwrap().user_id, 3);
+        assert_eq!(
+            hub.leave_http(
+                3,
+                &SyncLeaveRequest {
+                    client_id: "party-third".into(),
+                    kind: MediaKind::Movie,
+                    tmdb_id: 603,
+                    position_sec: 123.0,
+                    duration_sec: Some(600.0),
+                    finished: false,
+                },
+                now + 3_000
+            )
+            .unwrap()
+            .user_id,
+            3
+        );
         let mut last = None;
         while let Ok(msg) = host_rx.try_recv() {
             last = Some(msg);

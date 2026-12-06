@@ -935,6 +935,13 @@ impl PauseCache {
             let Some(ctx) = guard.get_mut(key) else {
                 return;
             };
+            // Ignore brief TCP backpressure while the player is still actively playing from its RAM buffer.
+            if ctx
+                .last_progress_moved_at
+                .is_some_and(|t| t.elapsed() < PROGRESS_ACTIVE_WINDOW)
+            {
+                return;
+            }
             ctx.transcode_stalled = true;
             ctx.capture_gen = ctx.capture_gen.wrapping_add(1);
             ctx.capture_gen
@@ -1189,9 +1196,9 @@ impl PauseCache {
         let mut file = ctx.file.clone();
         file.length = file_len;
         let resolved_ct = detected_ct.unwrap_or_else(|| ctx.content_type.clone());
-        let ready = self
-            .build_ready_transcode(ctx, staging_dir, file_len, &resolved_ct, &stream_url, &slices)
-            .await;
+        // Pre-transcoded ready.mp4 splice is disabled to prevent A/V desync on resume;
+        // raw SSD slices (head/tail/window) still provide fast single-ffmpeg startup.
+        let ready = None;
         let now = Utc::now().timestamp();
         let meta = CachedEntryMeta {
             user_id: ctx.key.user_id,
@@ -1214,6 +1221,7 @@ impl PauseCache {
         Ok(meta)
     }
 
+    #[allow(dead_code)]
     async fn build_ready_transcode(
         &self,
         ctx: &PlayContext,

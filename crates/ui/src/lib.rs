@@ -90,13 +90,14 @@ impl Tab {
             (Tab::Search, false) => icons::SEARCH,
             (Tab::Mine, true) => icons::BOOKMARK_FILLED,
             (Tab::Mine, false) => icons::BOOKMARK,
-            (Tab::Profile, _) => icons::HOME,
+            (Tab::Profile, true) => icons::PERSON_FILLED,
+            (Tab::Profile, false) => icons::PERSON,
         }
     }
 }
 
-/// First three slots of the 4-tab mobile bottom bar; the 4th slot is the user's Telegram avatar.
-const MOBILE_TABS: [Tab; 3] = [Tab::Home, Tab::Search, Tab::Mine];
+/// Slots of the 4-tab mobile floating bottom bar.
+const MOBILE_TABS: [Tab; 4] = [Tab::Home, Tab::Search, Tab::Mine, Tab::Profile];
 
 fn hue(id: i64) -> i64 {
     (id.wrapping_mul(47)).rem_euclid(360)
@@ -504,23 +505,13 @@ pub fn Shell(
                 for t in MOBILE_TABS {
                     button {
                         class: if tab == Some(t) { "active" } else { "" },
+                        "aria-label": "{t.label()}",
                         onclick: move |_| on_tab.call(t),
                         span { class: "tab-pill",
+                            if t == Tab::Profile && dl_percent.is_some() {
+                                span { class: "tab-dot" }
+                            }
                             Icon { svg: t.icon_svg(tab == Some(t)), class: "ic lg" }
-                        }
-                        span { class: "tab-lbl", "{t.label()}" }
-                    }
-                }
-                button {
-                    class: if tab == Some(Tab::Profile) { "tab-profile active" } else { "tab-profile" },
-                    "aria-label": "Профиль",
-                    onclick: move |_| on_tab.call(Tab::Profile),
-                    span { class: "tab-pill tab-pill-avatar",
-                        if dl_percent.is_some() {
-                            span { class: "tab-dot" }
-                        }
-                        span { class: "tab-avatar",
-                            AvatarContent { initial: user_initial, url: avatar_url, alt: "Профиль".to_owned() }
                         }
                     }
                 }
@@ -596,7 +587,11 @@ pub fn PosterCard(
     let is_wait_ep = eff_status == Some(TitleStatus::WaitingEpisode);
     let is_wait_rel = eff_status == Some(TitleStatus::WaitingRelease);
     let already_watched = eff_status == Some(TitleStatus::Watched) || has_my_rating;
-    let peer_chip = if already_watched { None } else { peer_card_chip(&item.peers) };
+    let peer_chip = if already_watched {
+        None
+    } else {
+        peer_card_chip(&item.peers)
+    };
     let has_dots = item.preloaded
         || is_watched
         || is_watching

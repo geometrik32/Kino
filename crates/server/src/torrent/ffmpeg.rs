@@ -270,7 +270,23 @@ pub fn probe_start_pts_args(input: &str, start: u64) -> Vec<String> {
 fn transcode_args_base(input: &str, seek_ss: Option<&str>, audio: i32, copy_video: bool, hw: HwAccel) -> Vec<String> {
     let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
     if is_http(input) {
-        a.extend(["-rw_timeout".into(), "30000000".into()]);
+        a.extend(
+            [
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_on_network_error",
+                "1",
+                "-reconnect_on_http_error",
+                "5xx",
+                "-reconnect_delay_max",
+                "5",
+                "-rw_timeout",
+                "90000000",
+            ]
+            .map(String::from),
+        );
     }
     if !copy_video {
         match hw {
@@ -353,7 +369,23 @@ fn transcode_args_base(input: &str, seek_ss: Option<&str>, audio: i32, copy_vide
 pub fn subtitle_args(input: &str, index: i32, start: u64) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error"].map(String::from).to_vec();
     if is_http(input) {
-        a.extend(["-rw_timeout".into(), "30000000".into()]);
+        a.extend(
+            [
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_on_network_error",
+                "1",
+                "-reconnect_on_http_error",
+                "5xx",
+                "-reconnect_delay_max",
+                "5",
+                "-rw_timeout",
+                "90000000",
+            ]
+            .map(String::from),
+        );
     }
     if start > 0 {
         a.extend(["-ss".into(), start.to_string()]);
@@ -411,7 +443,8 @@ mod tests {
     #[test]
     fn args() {
         let a = transcode_args("http://ts/stream", 600, 1, false, HwAccel::Qsv).join(" ");
-        assert!(a.contains("-rw_timeout 30000000"));
+        assert!(a.contains("-reconnect 1"));
+        assert!(a.contains("-rw_timeout 90000000"));
         assert!(a.contains("-hwaccel qsv"));
         assert!(!a.contains("-noaccurate_seek"));
         assert!(a.contains("-ss 600 -i http://ts/stream"));
@@ -425,7 +458,7 @@ mod tests {
         assert!(!a.contains("rw_timeout") && !a.contains("hwaccel") && !a.contains("-ss") && a.contains("-c:v copy"));
         assert_eq!(subtitle_args("f.mkv", 2, 0)[6], "0:s:2");
         let s = subtitle_args("http://ts/stream", 0, 90).join(" ");
-        assert!(s.contains("-rw_timeout 30000000") && s.contains("-ss 90 -i http://ts/stream"));
+        assert!(s.contains("-rw_timeout 90000000") && s.contains("-ss 90 -i http://ts/stream"));
         assert!(s.contains("-vn -an -dn"));
 
         let f = transcode_prefix_to_file_args("http://127.0.0.1/s", 120, 1, true, HwAccel::None, 30, "/tmp/r.mp4")

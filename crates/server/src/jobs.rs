@@ -114,11 +114,10 @@ pub async fn check_released_movies(state: &AppState) -> anyhow::Result<usize> {
         let cutoff = (Utc::now().with_timezone(&msk) - chrono::Duration::days(180))
             .format("%Y-%m-%d")
             .to_string();
-        let want_movies = sqlx::query(
-            "SELECT user_id, tmdb_id FROM title_state WHERE media_kind = 'movie' AND status = 'want'",
-        )
-        .fetch_all(&state.pool)
-        .await?;
+        let want_movies =
+            sqlx::query("SELECT user_id, tmdb_id FROM title_state WHERE media_kind = 'movie' AND status = 'want'")
+                .fetch_all(&state.pool)
+                .await?;
         for r in want_movies {
             let user_id: i64 = r.try_get("user_id")?;
             let tmdb_id: i64 = r.try_get("tmdb_id")?;

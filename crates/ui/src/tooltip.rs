@@ -222,10 +222,7 @@ pub(crate) fn TooltipLayer(host: TooltipHost) -> Element {
 
 /// Single-line title that shows ellipsis when clipped and smoothly scrolls the full text automatically.
 #[component]
-pub(crate) fn ScrollTitle(
-    title: String,
-    #[props(default = "name".to_owned())] class: String,
-) -> Element {
+pub(crate) fn ScrollTitle(title: String, #[props(default = "name".to_owned())] class: String) -> Element {
     let mut el = use_signal(|| None::<Rc<MountedData>>);
     let mut scroll_px = use_signal(|| 0.0f64);
     let mut dur_s = use_signal(|| 0.0f64);

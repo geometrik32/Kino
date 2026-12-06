@@ -79,7 +79,7 @@ const DEFAULT_MAX_TRANSCODES: usize = 6;
 /// How many subtitle extractions run concurrently.
 const MAX_SUBTITLES: usize = 2;
 /// Capture a pause-cache snapshot after client reading pauses for this long.
-const TRANSCODE_STALL_CAPTURE: std::time::Duration = std::time::Duration::from_secs(10);
+const TRANSCODE_STALL_CAPTURE: std::time::Duration = std::time::Duration::from_secs(30);
 /// Drops a paused/stalled transcode if the client stops reading for this long.
 const TRANSCODE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(540);
 /// Remember stalled zero-byte releases this long when auto-picking another candidate.
@@ -1176,19 +1176,9 @@ async fn play(
 
     let (audio_track, subtitle_track) =
         preferred_tracks(&state, user.0, req.kind, req.tmdb_id, &probe, preloaded, req.native).await?;
-    let stream_start_at = if torrent_ts.is_some() && start_at > 0 && !req.native {
-        media.pause_cache.lookup_ready_stream_start(
-            user.0,
-            &hash,
-            file.index,
-            audio_track.unwrap_or(0),
-            start_at as u64,
-            probe.video_copyable(),
-            media.hw,
-        )
-    } else {
-        None
-    };
+    // Splice of pre-transcoded ready.mp4 is disabled to prevent A/V desync at the splice boundary;
+    // raw SSD slices (head/tail/window) still accelerate single-ffmpeg resume.
+    let stream_start_at: Option<f64> = None;
     if let Some(ts) = torrent_ts {
         media.pause_cache.register_play(
             user.0,
@@ -1592,22 +1582,8 @@ async fn stream(
         .and_then(Result::ok)
         .ok_or_else(|| unavailable("Сервер уже перекодирует другие видео, попробуйте позже"))?;
 
-        if c.p.is_none() {
-            if let Some(ready) = pause_cache
-                .lookup_ready_transcode(c.uid, &c.h, c.i, audio, start, c.v, media.hw)
-                .await
-            {
-                return Ok(stream_ready_with_spliced_continuation(
-                    &media.ffmpeg,
-                    input,
-                    audio,
-                    ready,
-                    pause_cache,
-                    cache_key,
-                    permit,
-                ));
-            }
-        }
+        // Pre-transcoded ready.mp4 splice is disabled to avoid A/V desync at the splice boundary;
+        // `input` already uses the local SSD pause-cache HTTP server for fast startup.
 
         let args = ffmpeg::transcode_args(&input, start, audio, c.v, media.hw);
         let mut child = ffmpeg::spawn(&media.ffmpeg, &args).map_err(|e| {
@@ -1655,18 +1631,32 @@ async fn stream(
             if !send_with_idle_capture(&tx, Ok(first), &pause_cache, &cache_key).await {
                 return;
             }
+            let mut upstream_ended = false;
             loop {
                 let next_chunk = tokio::select! {
                     biased;
                     _ = tx.closed() => break,
                     chunk = reader.next() => chunk,
                 };
-                let Some(chunk) = next_chunk else { break };
+                let Some(chunk) = next_chunk else {
+                    upstream_ended = true;
+                    break;
+                };
                 if !send_with_idle_capture(&tx, chunk, &pause_cache, &cache_key).await {
                     break;
                 }
             }
-            drop(stderr_handle);
+            if upstream_ended {
+                if let Some(h) = stderr_handle {
+                    if let Ok(Ok(err)) = tokio::time::timeout(std::time::Duration::from_secs(1), h).await {
+                        if !err.is_empty() {
+                            tracing::warn!(stderr = %err, "ffmpeg exited during stream");
+                        }
+                    }
+                }
+            } else {
+                drop(stderr_handle);
+            }
         });
         let body = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
         return Ok((
@@ -1723,6 +1713,7 @@ async fn send_with_idle_capture(
 
 /// Streams a cached pre-transcoded `ready.mp4` prefix immediately from SSD while launching
 /// the live continuation `ffmpeg` process in parallel and splicing its `moof`/`mdat` boxes seamlessly.
+#[allow(dead_code)]
 fn stream_ready_with_spliced_continuation(
     ffmpeg_bin: &str,
     input: String,
@@ -1862,6 +1853,7 @@ fn stream_ready_with_spliced_continuation(
         .into_response()
 }
 
+#[allow(dead_code)]
 async fn stream_ready_file(
     path: &std::path::Path,
     tx: &tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>,
