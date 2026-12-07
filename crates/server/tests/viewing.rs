@@ -123,3 +123,72 @@ async fn viewing_time_survives_a_new_session_and_stays_private(pool: PgPool) {
     assert_eq!(guest_state["completed_movie_views"], 0);
     assert_eq!(guest_state["status"], "watching");
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn same_day_rewatch_and_remark_do_not_add_second_view(pool: PgPool) {
+    let app = test_app(pool.clone());
+    let user = login_ok(&app, ADMIN_TG, None).await;
+    for kind in ["movie", "tv"] {
+        let mark = |watched| json!({"kind":kind,"tmdb_id":603,"season":1,"episodes":[1],"watched":watched});
+        let (code, _) = call(&app, Method::POST, "/api/marks", Some(&user.token), Some(mark(true))).await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        let (code, _) = call(&app, Method::POST, "/api/marks", Some(&user.token), Some(mark(false))).await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        let (code, _) = call(&app, Method::POST, "/api/marks", Some(&user.token), Some(mark(true))).await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+
+        let started = chrono::Utc::now().timestamp_millis() + 100;
+        let body = |watched| {
+            json!({
+                "kind": kind, "tmdb_id": 603, "season": if kind == "tv" { 1 } else { 0 },
+                "episode": if kind == "tv" { 1 } else { 0 }, "position_sec": 75.0,
+                "duration_sec": 100.0, "playback_started_at_ms": started, "watched_sec": watched
+            })
+        };
+        call(&app, Method::PUT, "/api/progress", Some(&user.token), Some(body(0.0))).await;
+        elapse(&pool).await;
+        let (code, saved) = call(&app, Method::PUT, "/api/progress", Some(&user.token), Some(body(75.0))).await;
+        assert_eq!(code, StatusCode::OK, "{saved}");
+        assert_eq!(saved["finished"], true);
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT cardinality(completed_at)::bigint FROM viewing_state WHERE media_kind=$1 AND tmdb_id=603",
+        )
+        .bind(kind)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1, "{kind} must not gain a second view on the same day");
+
+        sqlx::query(
+            "UPDATE viewing_state SET completed_at = ARRAY[now() - interval '1 day'] WHERE media_kind=$1 AND tmdb_id=603",
+        )
+        .bind(kind)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let next_day_started = started + 1000;
+        let next_body = |watched| {
+            json!({
+                "kind": kind, "tmdb_id": 603, "season": if kind == "tv" { 1 } else { 0 },
+                "episode": if kind == "tv" { 1 } else { 0 }, "position_sec": 75.0,
+                "duration_sec": 100.0, "playback_started_at_ms": next_day_started, "watched_sec": watched
+            })
+        };
+        call(&app, Method::PUT, "/api/progress", Some(&user.token), Some(next_body(0.0))).await;
+        elapse(&pool).await;
+        let (code, saved) = call(&app, Method::PUT, "/api/progress", Some(&user.token), Some(next_body(75.0))).await;
+        assert_eq!(code, StatusCode::OK, "{saved}");
+        assert_eq!(saved["finished"], true);
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT cardinality(completed_at)::bigint FROM viewing_state WHERE media_kind=$1 AND tmdb_id=603",
+        )
+        .bind(kind)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 2, "{kind} must gain a second view on a different day");
+    }
+}

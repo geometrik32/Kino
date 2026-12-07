@@ -39,7 +39,8 @@ use crate::{
 
 const TICKET_TTL_SECS: i64 = 120;
 const JOIN_HANDSHAKE_TIMEOUT_MS: i64 = 15_000;
-const HEARTBEAT_TIMEOUT_MS: i64 = 18_000;
+const HEARTBEAT_TIMEOUT_MS: i64 = 45_000;
+const WS_PING_INTERVAL_SECS: u64 = 15;
 const BARRIER_TIMEOUT_MS: i64 = 30_000;
 const AUTO_SAVE_INTERVAL_MS: i64 = 10_000;
 const MAX_ROOMS_PER_USER: usize = 8;
@@ -844,6 +845,25 @@ impl SyncHub {
         Some((key, conn_id, state))
     }
 
+    /// Refreshes `last_seen_ms` for an active WebSocket connection (e.g. on protocol Pong).
+    /// Returns `false` if the room or connection has already been evicted.
+    pub fn touch_member(&self, key: RoomKey, client_id: &str, conn_id: u64, now_ms: i64) -> bool {
+        let Some(room_arc) = self.rooms.lock().expect("sync rooms lock").get(&key).cloned() else {
+            return false;
+        };
+        let mut room = room_arc.lock().expect("sync room lock");
+        if let Some(member) = room
+            .members
+            .iter_mut()
+            .find(|m| m.client_id == client_id && m.conn_id == conn_id)
+        {
+            member.last_seen_ms = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn handle_ws_msg(
         &self,
         key: RoomKey,
@@ -1503,26 +1523,58 @@ async fn handle_socket(state: AppState, claims: SyncTicketClaims, socket: WebSoc
         }
     }
 
-    let send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            let Ok(json) = serde_json::to_string(&msg) else {
-                continue;
-            };
-            if ws_tx.send(Message::Text(json.into())).await.is_err() {
-                break;
+    let mut send_task = tokio::spawn(async move {
+        let mut ping_tick = tokio::time::interval(Duration::from_secs(WS_PING_INTERVAL_SECS));
+        ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_tick.tick().await;
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    let Some(msg) = msg else {
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    };
+                    let Ok(json) = serde_json::to_string(&msg) else {
+                        continue;
+                    };
+                    if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = ping_tick.tick() => {
+                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    loop {
+        let frame = tokio::select! {
+            _ = &mut send_task => break,
+            next = ws_rx.next() => match next {
+                Some(Ok(f)) => f,
+                _ => break,
+            },
+        };
         let text = match frame {
             Message::Text(t) => t,
             Message::Close(_) => break,
-            Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => continue,
+            Message::Pong(_) | Message::Ping(_) => {
+                if !state.sync.touch_member(key, &claims.cid, conn_id, SyncHub::now_ms()) {
+                    break;
+                }
+                continue;
+            }
+            Message::Binary(_) => continue,
         };
         let Ok(msg) = serde_json::from_str::<SyncClientMsg>(&text) else {
             continue;
         };
+        if !state.sync.touch_member(key, &claims.cid, conn_id, SyncHub::now_ms()) {
+            break;
+        }
 
         let episode_resume = match &msg {
             SyncClientMsg::Episode { season, episode, .. } => {
@@ -2648,5 +2700,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pong_keeps_paused_room_alive_and_eviction_closes_channel() {
+        let hub = SyncHub::new();
+        let mut t = SyncHub::now_ms();
+        let req = join_req("host", "Host screen");
+        let _ = hub.join_in_memory(3, &req, &[], None, t);
+        let (tx, mut rx) = mpsc::channel(16);
+        let (key, conn, _) = hub
+            .attach_ws(
+                &SyncTicketClaims {
+                    uid: 3,
+                    party_host: None,
+                    kind: MediaKind::Movie,
+                    tmdb_id: 603,
+                    cid: "host".into(),
+                    exp: t / 1000 + 120,
+                },
+                tx,
+                t,
+            )
+            .unwrap();
+        hub.handle_ws_msg(
+            key,
+            "host",
+            conn,
+            SyncClientMsg::Ready {
+                position_sec: 120.0,
+                duration_sec: Some(8500.0),
+                file_index: Some(0),
+            },
+            None,
+            t,
+        );
+        hub.handle_ws_msg(key, "host", conn, SyncClientMsg::Pause { position_sec: 120.0 }, None, t);
+
+        // Simulate 2 minutes paused while only WebSocket protocol Pongs refresh the connection.
+        for _ in 0..8 {
+            t += 15_000;
+            assert!(hub.touch_member(key, "host", conn, t));
+            let _ = hub.sweep(t);
+            assert_eq!(hub.watch_parties(1).len(), 1);
+        }
+
+        // Once the connection genuinely dies past HEARTBEAT_TIMEOUT_MS, sweep evicts the member,
+        // drops its outbound sender (triggering socket close), and touch_member reports false.
+        t += HEARTBEAT_TIMEOUT_MS + 1_000;
+        let _ = hub.sweep(t);
+        assert!(hub.watch_parties(1).is_empty());
+        assert!(!hub.touch_member(key, "host", conn, t));
+        while rx.try_recv().is_ok() {}
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
     }
 }

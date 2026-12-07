@@ -351,6 +351,7 @@ const SAVE_EVERY: f64 = 10.0;
 
 /// How often the player sends a sync heartbeat & checks drift, milliseconds.
 const SYNC_TICK_MS: u32 = 2_000;
+const SYNC_MAX_MISSED_PONGS: u32 = 10;
 
 /// How long the controls stay on screen during playback after user activity, milliseconds.
 const CONTROLS_MS: u32 = 3_500;
@@ -734,6 +735,7 @@ pub fn Player(
     // Synchronization state.
     let mut sync_state = use_signal(|| None::<SyncState>);
     let mut sync_connected = use_signal(|| false);
+    let mut last_sync_rx_ms = use_signal(|| 0_i64);
     let mut last_revision = use_signal(|| 0_u64);
     let mut clock = use_signal(sync::ClockSync::default);
     let mut desired_paused = use_signal(|| false);
@@ -1948,6 +1950,7 @@ pub fn Player(
                                     sync::WsBridgeEvent::Open => {
                                         backoff_ms = 1_500;
                                         sync_connected.set(true);
+                                        last_sync_rx_ms.set(platform::now_ms());
                                         sync::send(&SyncClientMsg::Ping {
                                             client_ms: platform::now_ms(),
                                         });
@@ -1973,6 +1976,7 @@ pub fn Player(
                                         );
                                     }
                                     sync::WsBridgeEvent::Msg { data } => {
+                                        last_sync_rx_ms.set(platform::now_ms());
                                         let Some(msg) = sync::parse_server_msg(&data) else {
                                             continue;
                                         };
@@ -2612,6 +2616,8 @@ pub fn Player(
     use_future(move || async move {
         let mut drift_nudge: f64 = 1.0;
         let mut last_sync_rate: Option<f64> = None;
+        let mut last_seen_rx: i64 = 0;
+        let mut missed_pongs: u32 = 0;
         loop {
             platform::sleep(SYNC_TICK_MS).await;
             if closing() {
@@ -2620,7 +2626,22 @@ pub fn Player(
             if !sync_connected() {
                 drift_nudge = 1.0;
                 last_sync_rate = None;
+                last_seen_rx = 0;
+                missed_pongs = 0;
                 continue;
+            }
+            let cur_rx = *last_sync_rx_ms.peek();
+            if cur_rx != last_seen_rx {
+                last_seen_rx = cur_rx;
+                missed_pongs = 0;
+            } else {
+                missed_pongs = missed_pongs.saturating_add(1);
+                if missed_pongs >= SYNC_MAX_MISSED_PONGS {
+                    sync_connected.set(false);
+                    missed_pongs = 0;
+                    sync::force_reconnect();
+                    continue;
+                }
             }
             let now_ms = platform::now_ms();
             sync::send(&SyncClientMsg::Ping { client_ms: now_ms });
@@ -2685,20 +2706,24 @@ pub fn Player(
                     }
                     (target_rate * drift_nudge).clamp(0.25, 4.0)
                 }
-            } else if abs_drift > 3.5 {
+            } else if abs_drift > 8.0 {
                 last_seek_cmd_ms.set(now_ms);
                 drift_nudge = 1.0;
                 load_source(expected);
                 target_rate
             } else {
+                let step = if abs_drift > 2.0 { 0.05 } else { 0.03 };
                 if (drift_nudge - 1.0).abs() < 0.001 {
                     if abs_drift > 0.8 {
-                        drift_nudge = if drift > 0.0 { 0.97 } else { 1.03 };
+                        drift_nudge = if drift > 0.0 { 1.0 - step } else { 1.0 + step };
                     }
                 } else if abs_drift <= 0.3 {
                     drift_nudge = 1.0;
-                } else if (drift > 0.0 && drift_nudge > 1.0) || (drift < 0.0 && drift_nudge < 1.0) {
-                    drift_nudge = if drift > 0.0 { 0.97 } else { 1.03 };
+                } else {
+                    let target_nudge = if drift > 0.0 { 1.0 - step } else { 1.0 + step };
+                    if (drift_nudge - target_nudge).abs() > 0.001 {
+                        drift_nudge = target_nudge;
+                    }
                 }
                 (target_rate * drift_nudge).clamp(0.25, 4.0)
             };

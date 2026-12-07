@@ -714,8 +714,10 @@ pub fn MyView(
                                                     },
                                                     span { class: "cal-day-num", "{day}" }
                                                     if has_events {
-                                                        span { class: "cal-day-dot",
-                                                            if ev_cnt > 1 { "{ev_cnt}" }
+                                                        if ev_cnt > 1 {
+                                                            span { class: "cal-day-dot count", "{ev_cnt}" }
+                                                        } else {
+                                                            span { class: "cal-day-dot" }
                                                         }
                                                     }
                                                 }

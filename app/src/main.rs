@@ -33,7 +33,7 @@ use kino_ui::{
     icons, play_target, AppUpdateUi, DesktopDragStrip, GridSkeleton, HomeView, Icon, LoginView, MyFilters,
     MyKindFilter, MySection, MyView, PersonView, PickerPanel, PlayTarget, ProfileView, ReleaseFilter, ReleaseOption,
     ReleasePicker, ReleaseSort, SearchView, ShelfView, Shell, Tab, Theme, TitleExtrasView, TitleSkeleton, TitleView,
-    UpdateBanner, WindowChrome, WindowControls, FAVICON_URI, STYLE,
+    UpdateBanner, WatchPartyCard, WindowChrome, WindowControls, FAVICON_URI, STYLE,
 };
 
 const FONTS_URL: &str = "https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&display=swap";
@@ -2160,45 +2160,10 @@ fn Home(
                 div { class: "sec-head", h2 { "Сейчас смотрят" } }
                 div { class: "watch-party-list",
                     for party in watch_parties() {
-                        {
-                            let title = party.title.as_ref().map(|t| t.title.as_str())
-                                .unwrap_or(if party.target.kind == MediaKind::Tv { "Сериал" } else { "Фильм" });
-                            let poster = party.title.as_ref().and_then(|t| t.poster_path.as_deref())
-                                .map(|path| image_url(path, ImageSize::Poster));
-                            let join = party.clone();
-                            let position = kino_core::clock(party.position_sec);
-                            let duration = party.duration_sec.filter(|d| d.is_finite() && *d > 0.0);
-                            let percent = duration.map(|d| (party.position_sec / d * 100.0).clamp(0.0, 100.0));
-                            rsx! {
-                                button {
-                                    key: "{party.target.room_id}",
-                                    class: "watch-party-card",
-                                    onclick: move |_| on_join_party.call(join.clone()),
-                                    if let Some(src) = poster {
-                                        img { src, alt: "" }
-                                    }
-                                    span { class: "watch-party-meta",
-                                        span { class: "muted", "{party.host_name}" }
-                                        strong { "{title}" }
-                                        if party.target.kind == MediaKind::Tv {
-                                            span { class: "muted", "Сезон {party.season}, серия {party.episode}" }
-                                        }
-                                        span { class: "muted",
-                                            if let Some(duration) = duration {
-                                                "{position} / {kino_core::clock(duration)}"
-                                            } else {
-                                                "{position}"
-                                            }
-                                        }
-                                        if let Some(percent) = percent {
-                                            span { class: "watch-party-progress", "aria-hidden": "true",
-                                                span { style: "width: {percent}%" }
-                                            }
-                                        }
-                                    }
-                                    span { class: "watch-party-join", "Присоединиться" }
-                                }
-                            }
+                        WatchPartyCard {
+                            key: "{party.target.room_id}",
+                            party,
+                            on_join: on_join_party,
                         }
                     }
                 }
@@ -4144,55 +4109,19 @@ fn Title(
                 },
             }
         }
-        if !auto()
-            && playing().is_none()
-            && picker().is_none()
-            && notice().is_none()
-            && mismatch_prompt().is_none()
-            && !resolving()
-            && !title_parties.read().is_empty()
-        {
-            section { class: "section",
-                div { class: "watch-party-list",
-                    for party in title_parties() {
-                        {
-                            let join = party.clone();
-                            let position = kino_core::clock(party.position_sec);
-                            let duration = party.duration_sec.filter(|d| d.is_finite() && *d > 0.0);
-                            let percent = duration.map(|d| (party.position_sec / d * 100.0).clamp(0.0, 100.0));
-                            rsx! {
-                                button {
-                                    key: "{party.target.room_id}",
-                                    class: "watch-party-card",
-                                    onclick: move |_| on_join_party.call(join.clone()),
-                                    span { class: "watch-party-meta",
-                                        span { class: "muted", "Сейчас смотрят" }
-                                        strong { "{party.host_name}" }
-                                        if party.target.kind == MediaKind::Tv {
-                                            span { class: "muted", "Сезон {party.season}, серия {party.episode}" }
-                                        }
-                                        span { class: "muted",
-                                            if let Some(duration) = duration {
-                                                "{position} / {kino_core::clock(duration)}"
-                                            } else {
-                                                "{position}"
-                                            }
-                                        }
-                                        if let Some(percent) = percent {
-                                            span { class: "watch-party-progress", "aria-hidden": "true",
-                                                span { style: "width: {percent}%" }
-                                            }
-                                        }
-                                    }
-                                    span { class: "watch-party-join", "Присоединиться" }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
         TitleView {
+            parties: if !auto()
+                && playing().is_none()
+                && picker().is_none()
+                && notice().is_none()
+                && mismatch_prompt().is_none()
+                && !resolving()
+            {
+                title_parties()
+            } else {
+                Vec::new()
+            },
+            on_join_party: Some(on_join_party),
             details: details.clone(),
             season: cur_season_data,
             selected_season,

@@ -106,6 +106,12 @@ pub fn stop(leave: Option<&SyncClientMsg>) {
     ));
 }
 
+pub fn force_reconnect() {
+    let _ = dioxus::document::eval(
+        "if (window.__kinoSyncReconnect) { try { window.__kinoSyncReconnect(); } catch (e) {} }",
+    );
+}
+
 pub fn start_bridge(
     ticket: &str,
     token: &str,
@@ -186,6 +192,7 @@ pub fn start_bridge(
             window.removeEventListener('beforeunload', unloadHandler);
             window.__kinoSyncSend = null;
             window.__kinoSyncStop = null;
+            window.__kinoSyncReconnect = null;
             try {{
               if (leaveText && ws && ws.readyState === 1) {{
                 ws.send(leaveText);
@@ -196,6 +203,21 @@ pub fn start_bridge(
                 ws.close(1000, 'leave');
               }}
             }} catch (e) {{}}
+          }};
+          window.__kinoSyncReconnect = function() {{
+            if (stopped) return;
+            stopped = true;
+            window.removeEventListener('pagehide', unloadHandler);
+            window.removeEventListener('beforeunload', unloadHandler);
+            window.__kinoSyncSend = null;
+            window.__kinoSyncStop = null;
+            window.__kinoSyncReconnect = null;
+            try {{
+              if (ws && (ws.readyState === 0 || ws.readyState === 1)) {{
+                ws.close(4000, 'timeout');
+              }}
+            }} catch (e) {{}}
+            try {{ dioxus.send(JSON.stringify({{ type: 'closed' }})); }} catch (e) {{}}
           }};
         }})();"
     );

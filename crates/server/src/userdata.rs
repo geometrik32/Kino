@@ -734,8 +734,10 @@ async fn mark_many_tx(
              floor(extract(epoch FROM clock_timestamp())*1000)::bigint
          FROM UNNEST($4::int[],$5::int[]) AS t(s,e)
          ON CONFLICT (user_id,media_kind,tmdb_id,season,episode) DO UPDATE SET
-             completed_at=CASE WHEN $6 AND NOT viewing_state.finished
-                 THEN array_append(viewing_state.completed_at,now()) ELSE viewing_state.completed_at END,
+             completed_at=CASE WHEN $6 AND NOT viewing_state.finished AND NOT EXISTS (
+                 SELECT 1 FROM unnest(viewing_state.completed_at) AS d
+                 WHERE (d AT TIME ZONE 'Europe/Moscow')::date = (now() AT TIME ZONE 'Europe/Moscow')::date
+             ) THEN array_append(viewing_state.completed_at,now()) ELSE viewing_state.completed_at END,
              finished=$6,watched_sec=0,
              closed_at_ms=floor(extract(epoch FROM clock_timestamp())*1000)::bigint",
     )

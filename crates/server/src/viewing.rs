@@ -98,7 +98,11 @@ pub async fn record(
     let finished = update.duration_sec > 0.0 && accumulated >= update.duration_sec * 0.7;
     sqlx::query(
         "UPDATE viewing_state SET watched_sec=CASE WHEN $6 THEN 0 ELSE $7 END,
-             finished=$6, completed_at=CASE WHEN $6 THEN array_append(completed_at, now()) ELSE completed_at END,
+             finished=$6,
+             completed_at=CASE WHEN $6 AND NOT EXISTS (
+                 SELECT 1 FROM unnest(completed_at) AS d
+                 WHERE (d AT TIME ZONE 'Europe/Moscow')::date = (now() AT TIME ZONE 'Europe/Moscow')::date
+             ) THEN array_append(completed_at, now()) ELSE completed_at END,
              closed_at_ms=CASE WHEN $6 THEN $8 ELSE closed_at_ms END
          WHERE user_id=$1 AND media_kind=$2 AND tmdb_id=$3 AND season=$4 AND episode=$5",
     )

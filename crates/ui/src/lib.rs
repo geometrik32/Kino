@@ -13,7 +13,7 @@ use dioxus::prelude::*;
 use kino_core::{
     clock, episode_code, format_rating_short, image_url, rating_description, CastMember, ContinueItem, EpisodeRating,
     HomeFeed, ImageSize, MediaKind, PeerBadge, PersonDetails, PreloadItem, PreloadState, Progress, RewatchMode,
-    SearchResults, Season, SeasonRating, TitleDetails, TitleExtras, TitleStatus, TitleSummary,
+    SearchResults, Season, SeasonRating, TitleDetails, TitleExtras, TitleStatus, TitleSummary, WatchParty,
 };
 
 /// The stylesheet all components rely on.
@@ -817,6 +817,67 @@ pub fn PosterCard(
                             span { "{peer_lbl}" }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Live watch-party card in the same 16:9 frame style as `ContinueCard`.
+#[component]
+pub fn WatchPartyCard(party: WatchParty, on_join: EventHandler<WatchParty>) -> Element {
+    let title = party
+        .title
+        .as_ref()
+        .map(|t| t.title.as_str())
+        .unwrap_or(if party.target.kind == MediaKind::Tv { "Сериал" } else { "Фильм" });
+    let bg = match party.title.as_ref() {
+        Some(t) => backdrop_style(t),
+        None => format!("background-image: {}", fallback_bg(party.target.tmdb_id)),
+    };
+    let pos = clock(party.position_sec);
+    let dur = party.duration_sec.filter(|d| d.is_finite() && *d > 0.0);
+    let pct = dur.map(|d| (party.position_sec / d * 100.0).clamp(0.0, 100.0));
+    let time_txt = match dur {
+        Some(d) => format!("{pos} / {}", clock(d)),
+        None => pos,
+    };
+    let pill_text = if party.target.kind == MediaKind::Tv {
+        format!("{} · {time_txt}", episode_code(party.season, party.episode))
+    } else {
+        time_txt
+    };
+    let join_party = party.clone();
+    rsx! {
+        div { class: "cw-card wp-card",
+            button {
+                class: "cw-thumb wp-thumb",
+                r#type: "button",
+                onclick: move |_| on_join.call(join_party.clone()),
+                div { class: "cw-bg", style: "{bg}" }
+                div { class: "cw-scrim" }
+                div { class: "wp-top-host",
+                    span { class: "wp-host-pill",
+                        span { class: "live-dot" }
+                        span { "{party.host_name}" }
+                    }
+                }
+                div { class: if pct.is_some() { "cw-overlay-meta has-bar" } else { "cw-overlay-meta" },
+                    span { class: "cw-time-pill", "{pill_text}" }
+                    span { class: "wp-join-pill", "Войти" }
+                }
+                if let Some(p) = pct {
+                    div { class: "cw-inset-bar",
+                        div { style: "width: {p:.1}%" }
+                    }
+                }
+            }
+            div { class: "cw-foot",
+                button {
+                    class: "cw-title",
+                    r#type: "button",
+                    onclick: move |_| on_join.call(party.clone()),
+                    "{title}"
                 }
             }
         }
@@ -1871,6 +1932,8 @@ pub fn TitleView(
     on_mark: EventHandler<(i32, Vec<i32>, bool)>,
     on_season: EventHandler<i32>,
     #[props(default)] on_external: Option<EventHandler<String>>,
+    #[props(default)] parties: Vec<WatchParty>,
+    #[props(default)] on_join_party: Option<EventHandler<WatchParty>>,
 ) -> Element {
     let mut rewatch_open = use_signal(|| false);
     let mut overview_expanded = use_signal(|| false);
@@ -2223,6 +2286,33 @@ pub fn TitleView(
                                 span { class: "rel-cta-txt", "{rel_text}" }
                             }
                             Icon { svg: icons::CHEV_R, class: "ic sm muted" }
+                        }
+                        if let Some(join_cb) = on_join_party {
+                            for party in parties {
+                                {
+                                    let pos = clock(party.position_sec);
+                                    let label = if party.target.kind == MediaKind::Tv {
+                                        format!(
+                                            "Присоединиться к {} · {} · {pos}",
+                                            party.host_name,
+                                            episode_code(party.season, party.episode)
+                                        )
+                                    } else {
+                                        format!("Присоединиться к {} · {pos}", party.host_name)
+                                    };
+                                    let join_p = party.clone();
+                                    rsx! {
+                                        button {
+                                            key: "{party.target.room_id}",
+                                            class: "join-party-btn",
+                                            r#type: "button",
+                                            onclick: move |_| join_cb.call(join_p.clone()),
+                                            span { class: "live-dot" }
+                                            span { class: "join-party-txt", "{label}" }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     {

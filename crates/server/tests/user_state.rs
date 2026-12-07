@@ -471,6 +471,10 @@ async fn rated_movie_can_be_rewatched_and_an_expired_rewatch_restarts_from_zero(
     let (code, body) = call(&app, Method::PUT, rating_path, Some(&token), Some(json!({"rating": 4}))).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     assert_eq!(body["completed_movie_views"], 1);
+    sqlx::query("UPDATE viewing_state SET completed_at = ARRAY[now() - interval '1 day'] WHERE media_kind='movie' AND tmdb_id=603")
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let first_rewatch = chrono::Utc::now().timestamp_millis() + 1;
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;

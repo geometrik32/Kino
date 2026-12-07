@@ -460,16 +460,22 @@ html.tg.tg-light:not([data-theme]) .tag.wait { background: #F0E4CC; color: var(-
 .home-cats { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin: 22px 0 4px; padding-bottom: 2px; -webkit-overflow-scrolling: touch; }
 .home-cats::-webkit-scrollbar { display: none; }
 .home-cats .chip { flex: none; white-space: nowrap; }
-.watch-party-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 10px; }
-.watch-party-card { display: flex; width: 100%; min-height: 76px; align-items: center; gap: 12px; padding: 8px 12px; text-align: left; color: inherit; font: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 14px; cursor: pointer; }
-.watch-party-card:is(:hover, :focus-visible) { border-color: var(--accent); }
-.watch-party-card img { width: 40px; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 6px; }
-.watch-party-meta { display: grid; flex: 1; min-width: 0; gap: 2px; }
-.watch-party-meta strong, .watch-party-meta span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.watch-party-meta span, .watch-party-join { font-size: .8rem; }
-.watch-party-join { color: var(--accent); font-weight: 600; }
-.watch-party-progress { display: block; height: 4px; background: var(--line); border-radius: 4px; overflow: hidden; }
-.watch-party-progress span { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
+.watch-party-list { display: flex; flex-wrap: wrap; gap: 14px; }
+.wp-thumb { display: block; width: 100%; padding: 0; text-align: left; }
+.wp-top-host { position: absolute; top: 10px; left: 10px; z-index: 2; max-width: calc(100% - 20px); }
+.wp-host-pill {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  padding: 4px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; color: #F2ECE1;
+  background: rgba(14,22,33,.78); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  border: 1px solid rgba(255,255,255,.14);
+}
+.wp-host-pill > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wp-join-pill {
+  padding: 3px 10px; border-radius: 999px;
+  background: var(--accent); color: var(--accent-fg);
+  font-size: 12px; font-weight: 700; flex: none;
+}
 .home-more { margin-top: 26px; display: grid; justify-items: center; gap: 8px; text-align: center; }
 .home-more .small { margin: 0; }
 
@@ -711,6 +717,17 @@ html[data-theme="light"] .play-cta-inset-track > div, html.tg.tg-light:not([data
 .rel-cta-btn:hover { background: var(--card); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .rel-cta-l { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .rel-cta-txt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.join-party-btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 0 16px; min-height: 48px; border-radius: 14px; max-width: 380px;
+  background: color-mix(in srgb, var(--accent) 14%, var(--glass));
+  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line));
+  color: var(--fg); font-weight: 600; font-size: 13.5px; cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.join-party-btn:hover { background: color-mix(in srgb, var(--accent) 24%, var(--card)); border-color: var(--accent); }
+.join-party-txt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .title-dl-note { display: grid; gap: 6px; margin-top: 10px; }
 .title-dl-item {
   display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
@@ -1126,7 +1143,7 @@ html[data-theme="light"] .play-cta-inset-track > div, html.tg.tg-light:not([data
 .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; }
 .cal-wd { text-align: center; font-size: 11.5px; font-weight: 700; color: var(--muted); padding: 4px 0; }
 .cal-cell {
-  position: relative; min-height: 44px; border-radius: 10px;
+  position: relative; min-height: 46px; border-radius: 10px;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
   font-size: 13.5px; font-weight: 600; color: var(--muted);
   background: var(--bg); border: 1px solid transparent; transition: background .15s, border-color .15s, color .15s;
@@ -1139,8 +1156,14 @@ html[data-theme="light"] .play-cta-inset-track > div, html.tg.tg-light:not([data
 .cal-cell.selected { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
 .cal-day-num { line-height: 1; font-variant-numeric: tabular-nums; }
 .cal-day-dot {
-  min-width: 7px; height: 7px; padding: 0 3px; border-radius: 999px;
-  background: var(--accent); color: var(--accent-fg); font-size: 10px; font-weight: 700; line-height: 12px;
+  width: 7px; height: 7px; border-radius: 999px;
+  background: var(--accent);
+}
+.cal-day-dot.count {
+  width: auto; min-width: 18px; height: 16px; padding: 0 5px;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--accent-fg); font-size: 11px; font-weight: 700; line-height: 1;
+  font-variant-numeric: tabular-nums;
 }
 .cal-cell.selected .cal-day-dot { background: var(--accent-fg); color: var(--accent); }
 .cal-sub-head { font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 2px; }
@@ -1759,6 +1782,8 @@ button.p-q-dl.busy:hover { background: var(--err-bg); color: var(--err); border-
   .title-dl-note { grid-column: 1 / -1; margin-top: 2px; }
   .rel-cta-btn { width: 100%; max-width: none; min-width: 0; height: 44px; min-height: 44px; padding: 0 10px; gap: 6px; border-radius: 12px; font-size: 12.5px; }
   .rel-cta-l { gap: 6px; }
+  .join-party-btn { grid-column: 1 / -1; width: 100%; max-width: none; min-width: 0; height: 44px; min-height: 44px; padding: 0 12px; border-radius: 12px; font-size: 13px; justify-content: center; }
+  .wp-card { flex: 1 1 100%; width: 100%; }
   .status-dd-wrap { width: 100%; min-width: 0; }
   .status-dd-btn { width: 100%; height: 44px; padding: 0 10px; gap: 6px; border-radius: 12px; background: var(--glass); border-color: var(--line); font-size: 12.5px; }
   .status-dd-left { min-width: 0; gap: 6px; }

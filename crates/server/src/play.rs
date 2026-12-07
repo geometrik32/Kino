@@ -1568,9 +1568,14 @@ async fn stream(
             return Err(AppError::bad_request("audio track index must be >= 0"));
         }
         let start = q.start.unwrap_or(0);
-        let pause_cache = media.pause_cache.clone();
-        let cache_key = torrent::pause_cache::CacheKey::new(c.uid, &c.h, c.i);
-        pause_cache.on_stream_audio(&cache_key, audio);
+        // Pause-cache only accelerates torrent streams; preloaded files already live on disk.
+        let pause_capture = c
+            .p
+            .is_none()
+            .then(|| (media.pause_cache.clone(), torrent::pause_cache::CacheKey::new(c.uid, &c.h, c.i)));
+        if let Some((ref pause_cache, ref cache_key)) = pause_capture {
+            pause_cache.on_stream_audio(cache_key, audio);
+        }
 
         // A seek drops the previous request (and its ffmpeg) first, so wait a moment for its slot.
         let permit = tokio::time::timeout(
@@ -1628,7 +1633,8 @@ async fn stream(
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
         tokio::spawn(async move {
             let _keep = (child, permit);
-            if !send_with_idle_capture(&tx, Ok(first), &pause_cache, &cache_key).await {
+            let pause_ref = pause_capture.as_ref().map(|(c, k)| (c, k));
+            if !send_with_idle_capture(&tx, Ok(first), pause_ref).await {
                 return;
             }
             let mut upstream_ended = false;
@@ -1642,7 +1648,7 @@ async fn stream(
                     upstream_ended = true;
                     break;
                 };
-                if !send_with_idle_capture(&tx, chunk, &pause_cache, &cache_key).await {
+                if !send_with_idle_capture(&tx, chunk, pause_ref).await {
                     break;
                 }
             }
@@ -1688,11 +1694,20 @@ async fn stream(
 async fn send_with_idle_capture(
     tx: &tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>,
     item: Result<axum::body::Bytes, std::io::Error>,
-    pause_cache: &torrent::pause_cache::PauseCache,
-    cache_key: &torrent::pause_cache::CacheKey,
+    pause_capture: Option<(&torrent::pause_cache::PauseCache, &torrent::pause_cache::CacheKey)>,
 ) -> bool {
     let send_fut = tx.send(item);
     tokio::pin!(send_fut);
+    let Some((pause_cache, cache_key)) = pause_capture else {
+        return match tokio::time::timeout(TRANSCODE_IDLE_TIMEOUT, send_fut).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                tracing::info!("stopping idle ffmpeg transcode after client stall");
+                false
+            }
+        };
+    };
     match tokio::time::timeout(TRANSCODE_STALL_CAPTURE, &mut send_fut).await {
         Ok(Ok(())) => true,
         Ok(Err(_)) => false,
@@ -1820,12 +1835,21 @@ fn stream_ready_with_spliced_continuation(
                         if torrent::fmp4::patch_moof(&mut moof, next_seq, &dts_deltas).is_err() {
                             break 'outer;
                         }
-                        if !send_with_idle_capture(&tx, Ok(axum::body::Bytes::from(moof)), &pause_cache, &cache_key)
-                            .await
+                        if !send_with_idle_capture(
+                            &tx,
+                            Ok(axum::body::Bytes::from(moof)),
+                            Some((&pause_cache, &cache_key)),
+                        )
+                        .await
                         {
                             break 'outer;
                         }
-                        if !send_with_idle_capture(&tx, Ok(axum::body::Bytes::from(bx)), &pause_cache, &cache_key).await
+                        if !send_with_idle_capture(
+                            &tx,
+                            Ok(axum::body::Bytes::from(bx)),
+                            Some((&pause_cache, &cache_key)),
+                        )
+                        .await
                         {
                             break 'outer;
                         }
@@ -1873,7 +1897,7 @@ async fn stream_ready_file(
             Ok(0) => return true,
             Ok(n) => {
                 let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
-                if !send_with_idle_capture(tx, Ok(chunk), pause_cache, cache_key).await {
+                if !send_with_idle_capture(tx, Ok(chunk), Some((pause_cache, cache_key))).await {
                     return false;
                 }
             }
