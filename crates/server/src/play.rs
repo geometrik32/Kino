@@ -1569,10 +1569,12 @@ async fn stream(
         }
         let start = q.start.unwrap_or(0);
         // Pause-cache only accelerates torrent streams; preloaded files already live on disk.
-        let pause_capture = c
-            .p
-            .is_none()
-            .then(|| (media.pause_cache.clone(), torrent::pause_cache::CacheKey::new(c.uid, &c.h, c.i)));
+        let pause_capture = c.p.is_none().then(|| {
+            (
+                media.pause_cache.clone(),
+                torrent::pause_cache::CacheKey::new(c.uid, &c.h, c.i),
+            )
+        });
         if let Some((ref pause_cache, ref cache_key)) = pause_capture {
             pause_cache.on_stream_audio(cache_key, audio);
         }

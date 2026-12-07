@@ -830,7 +830,11 @@ pub fn WatchPartyCard(party: WatchParty, on_join: EventHandler<WatchParty>) -> E
         .title
         .as_ref()
         .map(|t| t.title.as_str())
-        .unwrap_or(if party.target.kind == MediaKind::Tv { "Сериал" } else { "Фильм" });
+        .unwrap_or(if party.target.kind == MediaKind::Tv {
+            "Сериал"
+        } else {
+            "Фильм"
+        });
     let bg = match party.title.as_ref() {
         Some(t) => backdrop_style(t),
         None => format!("background-image: {}", fallback_bg(party.target.tmdb_id)),

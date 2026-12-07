@@ -176,9 +176,23 @@ async fn same_day_rewatch_and_remark_do_not_add_second_view(pool: PgPool) {
                 "duration_sec": 100.0, "playback_started_at_ms": next_day_started, "watched_sec": watched
             })
         };
-        call(&app, Method::PUT, "/api/progress", Some(&user.token), Some(next_body(0.0))).await;
+        call(
+            &app,
+            Method::PUT,
+            "/api/progress",
+            Some(&user.token),
+            Some(next_body(0.0)),
+        )
+        .await;
         elapse(&pool).await;
-        let (code, saved) = call(&app, Method::PUT, "/api/progress", Some(&user.token), Some(next_body(75.0))).await;
+        let (code, saved) = call(
+            &app,
+            Method::PUT,
+            "/api/progress",
+            Some(&user.token),
+            Some(next_body(75.0)),
+        )
+        .await;
         assert_eq!(code, StatusCode::OK, "{saved}");
         assert_eq!(saved["finished"], true);
 
