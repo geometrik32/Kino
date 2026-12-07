@@ -208,6 +208,8 @@ class MainActivity : WryActivity() {
             ensurePlayerContainer()
             applyLastCssInsets()
             findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
+            mainHandler.postDelayed({ applyLastCssInsets() }, 350L)
+            mainHandler.postDelayed({ applyLastCssInsets() }, 1000L)
         }
     }
 
@@ -221,6 +223,8 @@ class MainActivity : WryActivity() {
                 launchApkInstall(path)
             }
         }
+        applyLastCssInsets()
+        findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
     }
 
     fun kinoCacheDir(): String = cacheDir.absolutePath
@@ -299,6 +303,8 @@ class MainActivity : WryActivity() {
         currentBarColor = barColor
         runOnUiThread {
             applyWindowBarAppearance()
+            applyLastCssInsets()
+            findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
         }
     }
 
