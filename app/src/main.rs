@@ -3889,6 +3889,34 @@ fn Title(
             playing.set(Some((t, c, explicit_ep, explicit_rel, mode)));
         },
     );
+    let remember_and_play = {
+        let t_save = token.clone();
+        Callback::new(move |(t, choice, mode): (PlayTarget, ReleaseChoiceUpdate, RewatchMode)| {
+            if *saving_release.peek() {
+                return;
+            }
+            saving_release.set(true);
+            close_mismatch.call(());
+            let tok = t_save.clone();
+            let is_mobile = telegram::is_mobile();
+            spawn(async move {
+                let saved = api::save_release_and_quality(&tok, &choice, is_mobile)
+                    .await
+                    .map(|s| s.release)
+                    .unwrap_or(choice);
+                saving_release.set(false);
+                picked_now.with_mut(|v| {
+                    v.retain(|c| {
+                        !(c.season == saved.season
+                            && c.episode == saved.episode
+                            && c.quality_key == saved.quality_key)
+                    });
+                    v.insert(0, saved.clone());
+                });
+                start_playback.call((t, saved, mode, true));
+            });
+        })
+    };
     let close_resolving = Callback::new(move |_: ()| {
         let next = *resolve_gen.peek() + 1;
         resolve_gen.set(next);
@@ -4698,8 +4726,7 @@ fn Title(
                                 let t_m = t_m.clone();
                                 let preloaded_m = preloaded_m.clone();
                                 move |_| {
-                                    close_mismatch.call(());
-                                    start_playback.call((t_m.clone(), preloaded_m.clone(), mode_m, false));
+                                    remember_and_play.call((t_m.clone(), preloaded_m.clone(), mode_m));
                                 }
                             },
                             "Смотреть скачанную ({pre_q})"
@@ -4709,20 +4736,18 @@ fn Title(
                             onclick: {
                                 let t_m = t_m.clone();
                                 let fallback_m = fallback_m.clone();
-                                move |_| {
-                                    close_mismatch.call(());
-                                    match fallback_m.clone() {
-                                        ResolveReleaseResponse::Ready { choice, .. } => {
-                                            start_playback.call((t_m.clone(), choice, mode_m, false));
-                                        }
-                                        ResolveReleaseResponse::NeedsPicker { releases, .. } => {
-                                            let sk = if kind == MediaKind::Tv { t_m.season } else { 0 };
-                                            picker_preloaded.set(Some((sk, releases)));
-                                            open_picker_scope.call((t_m.clone(), false));
-                                        }
-                                        ResolveReleaseResponse::PreloadQualityMismatch { preloaded, .. } => {
-                                            start_playback.call((t_m.clone(), preloaded, mode_m, false));
-                                        }
+                                move |_| match fallback_m.clone() {
+                                    ResolveReleaseResponse::Ready { choice, .. } => {
+                                        remember_and_play.call((t_m.clone(), choice, mode_m));
+                                    }
+                                    ResolveReleaseResponse::NeedsPicker { releases, .. } => {
+                                        close_mismatch.call(());
+                                        let sk = if kind == MediaKind::Tv { t_m.season } else { 0 };
+                                        picker_preloaded.set(Some((sk, releases)));
+                                        open_picker_scope.call((t_m.clone(), false));
+                                    }
+                                    ResolveReleaseResponse::PreloadQualityMismatch { preloaded, .. } => {
+                                        remember_and_play.call((t_m.clone(), preloaded, mode_m));
                                     }
                                 }
                             },
