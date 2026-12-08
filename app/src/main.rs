@@ -3891,31 +3891,33 @@ fn Title(
     );
     let remember_and_play = {
         let t_save = token.clone();
-        Callback::new(move |(t, choice, mode): (PlayTarget, ReleaseChoiceUpdate, RewatchMode)| {
-            if *saving_release.peek() {
-                return;
-            }
-            saving_release.set(true);
-            close_mismatch.call(());
-            let tok = t_save.clone();
-            let is_mobile = telegram::is_mobile();
-            spawn(async move {
-                let saved = api::save_release_and_quality(&tok, &choice, is_mobile)
-                    .await
-                    .map(|s| s.release)
-                    .unwrap_or(choice);
-                saving_release.set(false);
-                picked_now.with_mut(|v| {
-                    v.retain(|c| {
-                        !(c.season == saved.season
-                            && c.episode == saved.episode
-                            && c.quality_key == saved.quality_key)
+        Callback::new(
+            move |(t, choice, mode): (PlayTarget, ReleaseChoiceUpdate, RewatchMode)| {
+                if *saving_release.peek() {
+                    return;
+                }
+                saving_release.set(true);
+                close_mismatch.call(());
+                let tok = t_save.clone();
+                let is_mobile = telegram::is_mobile();
+                spawn(async move {
+                    let saved = api::save_release_and_quality(&tok, &choice, is_mobile)
+                        .await
+                        .map(|s| s.release)
+                        .unwrap_or(choice);
+                    saving_release.set(false);
+                    picked_now.with_mut(|v| {
+                        v.retain(|c| {
+                            !(c.season == saved.season
+                                && c.episode == saved.episode
+                                && c.quality_key == saved.quality_key)
+                        });
+                        v.insert(0, saved.clone());
                     });
-                    v.insert(0, saved.clone());
+                    start_playback.call((t, saved, mode, true));
                 });
-                start_playback.call((t, saved, mode, true));
-            });
-        })
+            },
+        )
     };
     let close_resolving = Callback::new(move |_: ()| {
         let next = *resolve_gen.peek() + 1;
