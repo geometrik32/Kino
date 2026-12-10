@@ -384,8 +384,32 @@ pub async fn persist_progress(state: &AppState, user_id: i64, mut u: ProgressUpd
     let saved = db::save_progress(&state.pool, user_id, &u).await?;
     let p = saved.progress;
     if !saved.accepted {
+        tracing::warn!(
+            user_id,
+            kind = u.kind.as_str(),
+            tmdb_id = u.tmdb_id,
+            season = u.season,
+            episode = u.episode,
+            incoming_pos = u.position_sec,
+            stored_pos = p.position_sec,
+            finished = p.finished,
+            device = ?u.device,
+            "progress update rejected by viewing rules"
+        );
         return Ok(p);
     }
+    tracing::info!(
+        user_id,
+        kind = p.kind.as_str(),
+        tmdb_id = p.tmdb_id,
+        season = p.season,
+        episode = p.episode,
+        position_sec = p.position_sec,
+        duration_sec = p.duration_sec,
+        finished = p.finished,
+        device = ?u.device,
+        "progress saved"
+    );
     state.media.pause_cache.on_progress(
         user_id,
         p.kind,
@@ -425,6 +449,17 @@ async fn save_progress(
             .into_iter()
             .find(|p| p.season == season && p.episode == episode)
         {
+            tracing::warn!(
+                user_id = user.0,
+                kind = u.kind.as_str(),
+                tmdb_id = u.tmdb_id,
+                season,
+                episode,
+                incoming_pos = u.position_sec,
+                existing_pos = existing.position_sec,
+                device = ?u.device,
+                "returning stored progress after sync room rejection"
+            );
             return Ok(Json(existing));
         }
     }

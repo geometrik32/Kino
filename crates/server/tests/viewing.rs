@@ -39,7 +39,13 @@ async fn viewing_time_counts_once_for_movies_and_episodes(pool: PgPool) {
         let (_, saved) = send(update(40.0, 69.0)).await;
         assert_eq!(saved["finished"], false);
         elapse(&pool).await;
-        let (a, b) = tokio::join!(send(update(41.0, 70.0)), send(update(41.0, 70.0)));
+        let (_, saved) = send(update(41.0, 70.0)).await;
+        assert_eq!(
+            saved["finished"], false,
+            "watching 70% without reaching the end must not mark finished"
+        );
+        elapse(&pool).await;
+        let (a, b) = tokio::join!(send(update(95.0, 70.0)), send(update(95.0, 70.0)));
         assert_eq!(a.0, StatusCode::OK, "{:?}", a.1);
         assert_eq!(b.0, StatusCode::OK, "{:?}", b.1);
         assert_eq!(a.1["finished"], true);
@@ -141,13 +147,13 @@ async fn same_day_rewatch_and_remark_do_not_add_second_view(pool: PgPool) {
         let body = |watched| {
             json!({
                 "kind": kind, "tmdb_id": 603, "season": if kind == "tv" { 1 } else { 0 },
-                "episode": if kind == "tv" { 1 } else { 0 }, "position_sec": 75.0,
+                "episode": if kind == "tv" { 1 } else { 0 }, "position_sec": 95.0,
                 "duration_sec": 100.0, "playback_started_at_ms": started, "watched_sec": watched
             })
         };
         call(&app, Method::PUT, "/api/progress", Some(&user.token), Some(body(0.0))).await;
         elapse(&pool).await;
-        let (code, saved) = call(&app, Method::PUT, "/api/progress", Some(&user.token), Some(body(75.0))).await;
+        let (code, saved) = call(&app, Method::PUT, "/api/progress", Some(&user.token), Some(body(55.0))).await;
         assert_eq!(code, StatusCode::OK, "{saved}");
         assert_eq!(saved["finished"], true);
 
@@ -172,7 +178,7 @@ async fn same_day_rewatch_and_remark_do_not_add_second_view(pool: PgPool) {
         let next_body = |watched| {
             json!({
                 "kind": kind, "tmdb_id": 603, "season": if kind == "tv" { 1 } else { 0 },
-                "episode": if kind == "tv" { 1 } else { 0 }, "position_sec": 75.0,
+                "episode": if kind == "tv" { 1 } else { 0 }, "position_sec": 95.0,
                 "duration_sec": 100.0, "playback_started_at_ms": next_day_started, "watched_sec": watched
             })
         };
@@ -190,7 +196,7 @@ async fn same_day_rewatch_and_remark_do_not_add_second_view(pool: PgPool) {
             Method::PUT,
             "/api/progress",
             Some(&user.token),
-            Some(next_body(75.0)),
+            Some(next_body(55.0)),
         )
         .await;
         assert_eq!(code, StatusCode::OK, "{saved}");

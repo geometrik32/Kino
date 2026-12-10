@@ -349,6 +349,18 @@ fn best_per_quality(
 /// How often the position is saved while playing, seconds of video.
 const SAVE_EVERY: f64 = 10.0;
 
+/// Single-frame step duration (24 fps cinema standard) for keyboard frame stepping.
+const FRAME_STEP_SEC: f64 = 1.0 / 24.0;
+
+fn frame_step_target(current_pos: f64, duration: Option<f64>, forward: bool) -> f64 {
+    let delta = if forward { FRAME_STEP_SEC } else { -FRAME_STEP_SEC };
+    let next = (current_pos + delta).max(0.0);
+    match duration {
+        Some(d) if d.is_finite() && d > 0.0 => next.min((d - 0.05).max(0.0)),
+        _ => next,
+    }
+}
+
 /// How often the player sends a sync heartbeat & checks drift, milliseconds.
 const SYNC_TICK_MS: u32 = 2_000;
 const SYNC_MAX_MISSED_PONGS: u32 = 10;
@@ -1934,6 +1946,7 @@ pub fn Player(
                     spawn(async move {
                         let mut ticket = initial_ticket;
                         let mut backoff_ms: u32 = 1_500;
+                        let mut party_closed_fallback = false;
                         loop {
                             if ws_gen() != my_ws || closing() {
                                 break;
@@ -1957,8 +1970,14 @@ pub fn Player(
                                         if !awaiting_ready() && info.peek().is_some() {
                                             let s = ui.peek();
                                             let fi = info.peek().as_ref().map(|i| i.file_index);
+                                            let live_pos =
+                                                if pending_seek.peek().is_none() && seeking_target.peek().is_none() {
+                                                    video().map_or(s.position, |v| offset() + v.current_time()).max(0.0)
+                                                } else {
+                                                    s.position
+                                                };
                                             sync::send(&SyncClientMsg::Ready {
-                                                position_sec: s.position,
+                                                position_sec: live_pos,
                                                 duration_sec: s.duration,
                                                 file_index: fi,
                                             });
@@ -2167,9 +2186,29 @@ pub fn Player(
                                                             | SyncEventKind::Pause
                                                     );
                                                     if is_align {
+                                                        let exact_event = matches!(
+                                                            st.event,
+                                                            SyncEventKind::Pause | SyncEventKind::Seek
+                                                        );
                                                         if ui.peek().transcoded {
+                                                            let local_target = target_pos - offset();
+                                                            let in_buf = exact_event
+                                                                && diff > 0.02
+                                                                && video().is_some_and(|v| {
+                                                                    local_target >= 0.0
+                                                                        && local_target
+                                                                            <= v.current_time()
+                                                                                + v.buffered_ahead().unwrap_or(0.0)
+                                                                                + 0.05
+                                                                });
                                                             let min_diff = if is_seek { 1.0 } else { 2.8 };
-                                                            if diff > min_diff {
+                                                            if in_buf {
+                                                                if let Some(v) = video() {
+                                                                    last_seek_cmd_ms.set(platform::now_ms());
+                                                                    v.set_current_time(local_target);
+                                                                    ui.with_mut(|s| s.position = target_pos);
+                                                                }
+                                                            } else if diff > min_diff {
                                                                 last_seek_cmd_ms.set(platform::now_ms());
                                                                 load_source(target_pos);
                                                             } else if is_seek && !awaiting_ready() {
@@ -2180,22 +2219,39 @@ pub fn Player(
                                                                     file_index: fi,
                                                                 });
                                                             }
-                                                        } else if diff > 0.3 {
-                                                            if let Some(v) = video() {
-                                                                last_seek_cmd_ms.set(platform::now_ms());
-                                                                awaiting_ready.set(true);
-                                                                canplay_seen.set(false);
-                                                                seeking_target.set(Some(target_pos));
-                                                                v.set_current_time(target_pos);
-                                                                ui.with_mut(|s| s.position = target_pos);
+                                                        } else {
+                                                            let min_diff = if exact_event { 0.02 } else { 0.3 };
+                                                            if diff > 0.3 {
+                                                                if let Some(v) = video() {
+                                                                    last_seek_cmd_ms.set(platform::now_ms());
+                                                                    awaiting_ready.set(true);
+                                                                    canplay_seen.set(false);
+                                                                    seeking_target.set(Some(target_pos));
+                                                                    v.set_current_time(target_pos);
+                                                                    ui.with_mut(|s| s.position = target_pos);
+                                                                }
+                                                            } else if diff > min_diff {
+                                                                if let Some(v) = video() {
+                                                                    last_seek_cmd_ms.set(platform::now_ms());
+                                                                    v.set_current_time(target_pos);
+                                                                    ui.with_mut(|s| s.position = target_pos);
+                                                                }
+                                                                if is_seek && !awaiting_ready() {
+                                                                    let fi = info.peek().as_ref().map(|i| i.file_index);
+                                                                    sync::send(&SyncClientMsg::Ready {
+                                                                        position_sec: target_pos,
+                                                                        duration_sec: ui.peek().duration,
+                                                                        file_index: fi,
+                                                                    });
+                                                                }
+                                                            } else if is_seek && !awaiting_ready() {
+                                                                let fi = info.peek().as_ref().map(|i| i.file_index);
+                                                                sync::send(&SyncClientMsg::Ready {
+                                                                    position_sec: local_pos,
+                                                                    duration_sec: ui.peek().duration,
+                                                                    file_index: fi,
+                                                                });
                                                             }
-                                                        } else if is_seek && !awaiting_ready() {
-                                                            let fi = info.peek().as_ref().map(|i| i.file_index);
-                                                            sync::send(&SyncClientMsg::Ready {
-                                                                position_sec: local_pos,
-                                                                duration_sec: ui.peek().duration,
-                                                                file_index: fi,
-                                                            });
                                                         }
                                                     }
                                                 }
@@ -2346,6 +2402,16 @@ pub fn Player(
                                 }
                                 let (rs, re) = *target.peek();
                                 let rrel = release.peek().clone();
+                                let cur_pos = if !awaiting_ready()
+                                    && pending_seek.peek().is_none()
+                                    && seeking_target.peek().is_none()
+                                {
+                                    video()
+                                        .map_or_else(|| ui.peek().position, |v| offset() + v.current_time())
+                                        .max(0.0)
+                                } else {
+                                    ui.peek().position
+                                };
                                 let rejoin_req = SyncJoinRequest {
                                     client_id: ws_cid.clone(),
                                     device: ws_dev.clone(),
@@ -2356,11 +2422,17 @@ pub fn Player(
                                     release: rrel,
                                     explicit_episode: false,
                                     explicit_release: false,
-                                    reconnect_pos: Some(ui.peek().position),
+                                    reconnect_pos: Some(cur_pos),
                                     paused: Some(*desired_paused.peek()),
                                 };
-                                let rejoined = if let Some(party) = &party {
-                                    api::join_watch_party(&ws_token, &party.request).await
+                                let rejoined = if let (Some(party), false) = (&party, party_closed_fallback) {
+                                    match api::join_watch_party(&ws_token, &party.request).await {
+                                        Err(e) if e.code == "watch_party_closed" => {
+                                            party_closed_fallback = true;
+                                            api::sync_join(&ws_token, &rejoin_req).await
+                                        }
+                                        other => other,
+                                    }
                                 } else {
                                     api::sync_join(&ws_token, &rejoin_req).await
                                 };
@@ -2867,7 +2939,14 @@ pub fn Player(
             clear_disk_ready_prompt();
             invalidate_prefetch();
             ws_gen.set(ws_gen() + 1);
-            let s = ui.peek().clone();
+            let mut s = ui.peek().clone();
+            if !connecting() && !awaiting_ready() && pending_seek.peek().is_none() && seeking_target.peek().is_none() {
+                let live_pos = video().map_or(s.position, |v| offset() + v.current_time());
+                if live_pos.is_finite() && live_pos >= 0.0 && (played() || live_pos >= 1.0) {
+                    s.position = live_pos;
+                    ui.with_mut(|st| st.position = live_pos);
+                }
+            }
             save(false);
             pause_video();
             ui.with_mut(|s| {
@@ -3523,7 +3602,14 @@ pub fn Player(
             clear_disk_ready_prompt();
             invalidate_prefetch();
             ws_gen.set(ws_gen() + 1);
-            let s = ui.peek().clone();
+            let mut s = ui.peek().clone();
+            if !connecting() && !awaiting_ready() && pending_seek.peek().is_none() && seeking_target.peek().is_none() {
+                let live_pos = video().map_or(s.position, |v| offset() + v.current_time());
+                if live_pos.is_finite() && live_pos >= 0.0 && (played() || live_pos >= 1.0) {
+                    s.position = live_pos;
+                    ui.with_mut(|st| st.position = live_pos);
+                }
+            }
             save(false);
             pause_video();
             ui.with_mut(|s| {
@@ -3580,6 +3666,58 @@ pub fn Player(
         std::rc::Rc::new(PlayerModeGuard)
     });
     use_hook(show_controls);
+
+    let step_frame = move |forward: bool| {
+        if info.peek().is_none() || connecting() {
+            return;
+        }
+        let s = ui.peek().clone();
+        let cur_pos = if !awaiting_ready() && pending_seek.peek().is_none() && seeking_target.peek().is_none() {
+            video().map_or(s.position, |v| offset() + v.current_time()).max(0.0)
+        } else {
+            s.position.max(0.0)
+        };
+        let now_ms = platform::now_ms();
+        if !desired_paused() {
+            desired_paused.set(true);
+            paused_since_ms.set(Some(now_ms));
+            sync_state.with_mut(|st| {
+                if let Some(st) = st.as_mut() {
+                    st.paused = true;
+                }
+            });
+            pause_video();
+            ui.with_mut(|st| st.paused = true);
+            sync::send(&SyncClientMsg::Pause { position_sec: cur_pos });
+        }
+        let at = frame_step_target(cur_pos, s.duration, forward);
+        last_advance.set((at, now_ms));
+        last_seek_cmd_ms.set(now_ms);
+        sync::send(&SyncClientMsg::Seek { position_sec: at });
+        if s.transcoded {
+            let local_target = at - offset();
+            let in_buf = video().is_some_and(|v| {
+                local_target >= 0.0 && local_target <= v.current_time() + v.buffered_ahead().unwrap_or(0.0) + 0.05
+            });
+            if in_buf {
+                if let Some(v) = video() {
+                    v.set_current_time(local_target);
+                }
+                ui.with_mut(|st| st.position = at);
+                sync::set_playback_state(at, ui.peek().duration, played());
+            } else {
+                load_source(at);
+            }
+        } else if let Some(v) = video() {
+            if !s.native_video && v.ready_state() < 1 {
+                pending_seek.set(Some(at));
+            } else {
+                v.set_current_time(at);
+            }
+            ui.with_mut(|st| st.position = at);
+            sync::set_playback_state(at, ui.peek().duration, played());
+        }
+    };
 
     // Jump by seconds from the current place (double tap, buttons, keyboard).
     let mut flash_jump = move |forward: bool| {
@@ -3860,13 +3998,14 @@ pub fn Player(
                     match state.as_str() {
                         "hidden" => {
                             tab_hidden.set(true);
-                            if info.peek().is_some()
-                                && !connecting()
-                                && !awaiting_ready()
-                                && pending_seek.peek().is_none()
-                                && seeking_target.peek().is_none()
-                            {
-                                let pos = video().map_or_else(|| ui.peek().position, |v| offset() + v.current_time());
+                            if info.peek().is_some() && !connecting() {
+                                let pos = pending_seek.peek().or(*seeking_target.peek()).unwrap_or_else(|| {
+                                    if awaiting_ready() {
+                                        ui.peek().position
+                                    } else {
+                                        video().map_or_else(|| ui.peek().position, |v| offset() + v.current_time())
+                                    }
+                                });
                                 if pos.is_finite() && (played() || pos >= 1.0) {
                                     ui.with_mut(|s| s.position = pos);
                                     sync::set_playback_state(pos, ui.peek().duration, played());
@@ -3974,9 +4113,10 @@ pub fn Player(
         std::rc::Rc::new(FsGuard)
     });
 
-    // Desktop keyboard shortcuts (Space/K, ←/→/J/L, ↑/↓ volume, M mute, F fullscreen, Esc).
+    // Desktop keyboard shortcuts (Space/K, ←/→/J/L, ,/. frame step, ↑/↓ volume, M mute, F fullscreen, Esc).
     {
         let mut flash_jump = flash_jump;
+        let mut step_frame = step_frame;
         let mut set_vol = set_vol.clone();
         let mut toggle_mute = toggle_mute.clone();
         let mut show_controls = show_controls;
@@ -3993,6 +4133,8 @@ pub fn Player(
                        if (code === 'Space' || code === 'KeyK') { e.preventDefault(); dioxus.send('toggle'); }
                        else if (code === 'ArrowLeft' || code === 'KeyJ') { e.preventDefault(); dioxus.send('back'); }
                        else if (code === 'ArrowRight' || code === 'KeyL') { e.preventDefault(); dioxus.send('fwd'); }
+                       else if (code === 'Comma') { e.preventDefault(); dioxus.send('frame_back'); }
+                       else if (code === 'Period') { e.preventDefault(); dioxus.send('frame_fwd'); }
                        else if (code === 'ArrowUp') { e.preventDefault(); dioxus.send('vol_up'); }
                        else if (code === 'ArrowDown') { e.preventDefault(); dioxus.send('vol_dn'); }
                        else if (code === 'KeyM') { e.preventDefault(); dioxus.send('mute'); }
@@ -4027,6 +4169,8 @@ pub fn Player(
                             flash_jump(true);
                             show_controls();
                         }
+                        "frame_back" => step_frame(false),
+                        "frame_fwd" => step_frame(true),
                         "vol_up" => {
                             let current = *volume.peek();
                             set_vol(current + 0.1);
@@ -4993,5 +5137,10 @@ mod tests {
             transcode_stream_target(&info, 50.7, true, 1, Some(0)),
             (50.7, 50.0, 50.7)
         );
+
+        assert!((frame_step_target(10.0, Some(100.0), true) - (10.0 + FRAME_STEP_SEC)).abs() < 1e-6);
+        assert!((frame_step_target(10.0, Some(100.0), false) - (10.0 - FRAME_STEP_SEC)).abs() < 1e-6);
+        assert_eq!(frame_step_target(0.01, Some(100.0), false), 0.0);
+        assert_eq!(frame_step_target(99.98, Some(100.0), true), 99.95);
     }
 }

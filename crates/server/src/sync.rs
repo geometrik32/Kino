@@ -42,6 +42,7 @@ const JOIN_HANDSHAKE_TIMEOUT_MS: i64 = 15_000;
 const HEARTBEAT_TIMEOUT_MS: i64 = 45_000;
 const WS_PING_INTERVAL_SECS: u64 = 15;
 const BARRIER_TIMEOUT_MS: i64 = 30_000;
+const DORMANT_ROOM_TTL_MS: i64 = 15 * 60_000;
 const AUTO_SAVE_INTERVAL_MS: i64 = 10_000;
 const MAX_ROOMS_PER_USER: usize = 8;
 const MAX_MEMBERS_PER_ROOM: usize = 16;
@@ -132,7 +133,18 @@ struct Room {
     last_device: String,
     last_saved_ms: i64,
     guest_last_saved_ms: HashMap<i64, i64>,
+    dormant_since_ms: Option<i64>,
     members: Vec<Member>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveWatchParty {
+    pub target: kino_core::WatchPartyTarget,
+    pub member_user_ids: Vec<i64>,
+    pub season: i32,
+    pub episode: i32,
+    pub position_sec: f64,
+    pub duration_sec: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -362,32 +374,47 @@ impl SyncHub {
         Self::default()
     }
 
-    pub fn watch_parties(&self, viewer_id: i64) -> Vec<(kino_core::WatchPartyTarget, i32, i32, f64, Option<f64>)> {
+    pub fn watch_parties(&self) -> Vec<LiveWatchParty> {
         let now_ms = Self::now_ms();
         let rooms = self.rooms.lock().expect("sync rooms lock");
         let mut parties = Vec::new();
-        for (key, room) in rooms.iter().filter(|(key, _)| key.user_id != viewer_id) {
+        for (key, room) in rooms.iter() {
             let room = room.lock().expect("sync room lock");
-            if room
+            let has_started = room
                 .members
                 .iter()
-                .any(|m| m.connected && m.started && now_ms - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS)
-            {
-                parties.push((
-                    kino_core::WatchPartyTarget {
-                        host_id: key.user_id,
-                        kind: key.kind,
-                        tmdb_id: key.tmdb_id,
-                        room_id: room.id.clone(),
-                    },
-                    room.season,
-                    room.episode,
-                    room.current_pos(now_ms),
-                    room.duration_sec,
-                ));
+                .any(|m| m.connected && m.started && now_ms - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS);
+            if !has_started {
+                continue;
             }
+            let mut live_members: Vec<(&Member, i64)> = room
+                .members
+                .iter()
+                .filter(|m| m.connected && now_ms - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS)
+                .map(|m| (m, m.joined_at_ms))
+                .collect();
+            live_members.sort_by_key(|(_, joined)| *joined);
+            let mut member_user_ids = Vec::new();
+            for (m, _) in live_members {
+                if !member_user_ids.contains(&m.user_id) {
+                    member_user_ids.push(m.user_id);
+                }
+            }
+            parties.push(LiveWatchParty {
+                target: kino_core::WatchPartyTarget {
+                    host_id: key.user_id,
+                    kind: key.kind,
+                    tmdb_id: key.tmdb_id,
+                    room_id: room.id.clone(),
+                },
+                member_user_ids,
+                season: room.season,
+                episode: room.episode,
+                position_sec: room.current_pos(now_ms),
+                duration_sec: room.duration_sec,
+            });
         }
-        parties.sort_by(|a, b| (&a.0.host_id, &a.0.room_id).cmp(&(&b.0.host_id, &b.0.room_id)));
+        parties.sort_by(|a, b| (&a.target.host_id, &a.target.room_id).cmp(&(&b.target.host_id, &b.target.room_id)));
         parties
     }
 
@@ -402,15 +429,21 @@ impl SyncHub {
         };
         let rooms = self.rooms.lock().expect("sync rooms lock");
         let mut room = rooms.get(&key).ok_or_else(closed)?.lock().expect("sync room lock");
-        if room.id != req.target.room_id
-            || !room.members.iter().any(|m| {
-                m.connected
-                    && (m.started || m.user_id != key.user_id)
-                    && now_ms - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS
-            })
-        {
+        let has_live_member = room.members.iter().any(|m| {
+            if m.connected {
+                (m.started || m.user_id != key.user_id) && now_ms - m.last_seen_ms <= HEARTBEAT_TIMEOUT_MS
+            } else {
+                now_ms - m.joined_at_ms <= JOIN_HANDSHAKE_TIMEOUT_MS
+            }
+        });
+        let dormant_alive = room.members.is_empty()
+            && room
+                .dormant_since_ms
+                .is_some_and(|since| now_ms - since < DORMANT_ROOM_TTL_MS);
+        if room.id != req.target.room_id || (!has_live_member && !dormant_alive) {
             return Err(closed());
         }
+        room.dormant_since_ms = None;
         if let Some(member) = room.members.iter_mut().find(|m| m.client_id == req.client_id) {
             if member.user_id != user_id {
                 return Err(AppError::bad_request("invalid party client"));
@@ -585,7 +618,8 @@ impl SyncHub {
 
     /// Checks whether an incoming HTTP `PUT /api/progress` is compatible with
     /// any currently active sync room (preventing stale devices from overwriting
-    /// the room's live timecode).
+    /// a multi-device room's live timecode, while letting a sole viewer advance
+    /// and resync the room's anchor).
     pub fn should_accept_http_progress(&self, user_id: i64, u: &ProgressUpdate) -> bool {
         let (season, episode) = match u.kind {
             MediaKind::Movie => (0, 0),
@@ -594,15 +628,74 @@ impl SyncHub {
         if is_finished(u.position_sec, u.duration_sec) {
             return true;
         }
+        let incoming_device = u.device.as_deref().map(device_label);
+        let now_ms = Self::now_ms();
         let rooms = self.rooms.lock().expect("sync rooms lock");
         rooms
             .iter()
             .filter(|(key, _)| key.kind == u.kind && key.tmdb_id == u.tmdb_id)
-            .all(|(_, room)| {
-                let room = room.lock().expect("sync room lock");
-                !room.members.iter().any(|m| m.user_id == user_id)
-                    || ((room.season, room.episode) == (season, episode)
-                        && (u.position_sec - room.current_pos(Self::now_ms())).abs() <= 6.0)
+            .all(|(key, room)| {
+                let mut room = room.lock().expect("sync room lock");
+                if !room.members.iter().any(|m| m.user_id == user_id) {
+                    return true;
+                }
+                if (room.season, room.episode) != (season, episode) {
+                    tracing::warn!(
+                        user_id,
+                        kind = u.kind.as_str(),
+                        tmdb_id = u.tmdb_id,
+                        room_season = room.season,
+                        room_episode = room.episode,
+                        incoming_season = season,
+                        incoming_episode = episode,
+                        incoming_pos = u.position_sec,
+                        "http progress rejected: episode mismatch with active room"
+                    );
+                    return false;
+                }
+                let room_pos = room.current_pos(now_ms);
+                let solo_owner = room.members.len() == 1 && room.members[0].user_id == user_id;
+                let same_device = solo_owner && incoming_device.as_deref().is_some_and(|d| d == room.members[0].device);
+                let accept = if solo_owner {
+                    same_device || u.position_sec >= room_pos - 1.0 || (u.position_sec - room_pos).abs() <= 6.0
+                } else {
+                    (u.position_sec - room_pos).abs() <= 6.0
+                };
+                if accept && solo_owner && (u.position_sec - room_pos).abs() > 1.0 {
+                    let sanitized = sanitize_pos(u.position_sec, room.duration_sec);
+                    room.anchor_pos = sanitized;
+                    room.anchor_at_ms = now_ms;
+                    if let Some(d) = sanitize_duration(Some(u.duration_sec)) {
+                        if room.duration_sec.is_none() {
+                            room.duration_sec = Some(d);
+                        }
+                    }
+                    tracing::info!(
+                        user_id,
+                        room_host = key.user_id,
+                        kind = u.kind.as_str(),
+                        tmdb_id = u.tmdb_id,
+                        prev_room_pos = room_pos,
+                        synced_pos = sanitized,
+                        device = ?incoming_device,
+                        "synced solo room anchor from http progress"
+                    );
+                } else if !accept {
+                    tracing::warn!(
+                        user_id,
+                        room_host = key.user_id,
+                        kind = u.kind.as_str(),
+                        tmdb_id = u.tmdb_id,
+                        incoming_pos = u.position_sec,
+                        room_pos,
+                        members = room.members.len(),
+                        paused = room.paused,
+                        waiting = room.waiting,
+                        device = ?incoming_device,
+                        "http progress rejected by active sync room"
+                    );
+                }
+                accept
             })
     }
 
@@ -676,6 +769,7 @@ impl SyncHub {
                     last_device: device.clone(),
                     last_saved_ms: now_ms,
                     guest_last_saved_ms: HashMap::new(),
+                    dormant_since_ms: None,
                     members: vec![Member {
                         user_id,
                         client_id: req.client_id.clone(),
@@ -705,7 +799,15 @@ impl SyncHub {
 
         if room.members.is_empty() {
             room.revision += 1;
-            room.id = format!("{:032x}", rand::random::<u128>());
+            let keep_dormant_id = room.dormant_since_ms.is_some()
+                && req.reconnect_pos.is_some()
+                && room.season == season
+                && room.episode == episode
+                && room.release.infohash == req.release.infohash;
+            if !keep_dormant_id {
+                room.id = format!("{:032x}", rand::random::<u128>());
+            }
+            room.dormant_since_ms = None;
             room.season = season;
             room.episode = episode;
             room.release = req.release.clone();
@@ -780,9 +882,11 @@ impl SyncHub {
             if sole_self_rejoin {
                 if let Some(p) = req.paused {
                     room.paused = p;
-                    if let Some(rpos) = req.reconnect_pos.filter(|x| x.is_finite() && *x >= 0.0) {
-                        room.anchor_pos = sanitize_pos(rpos, room.duration_sec);
-                    }
+                }
+                if let Some(rpos) = req.reconnect_pos.filter(|x| x.is_finite() && *x >= 0.0) {
+                    room.anchor_pos = sanitize_pos(rpos, room.duration_sec);
+                    room.anchor_at_ms = now_ms;
+                } else if req.paused.is_some() {
                     room.anchor_at_ms = now_ms;
                 }
             }
@@ -1171,7 +1275,7 @@ impl SyncHub {
                     .then(|| room.make_save_job(user_id, now_ms, pos_override, finished))
                     .flatten();
                 drop(room);
-                self.remove_member(key, client_id, Some(conn_id), now_ms);
+                self.remove_member_internal(key, client_id, Some(conn_id), now_ms, true);
                 job
             }
         }
@@ -1208,7 +1312,7 @@ impl SyncHub {
                     ))
                 })?
         };
-        self.remove_member(key, &req.client_id, Some(conn_id), now_ms);
+        self.remove_member_internal(key, &req.client_id, Some(conn_id), now_ms, true);
         job
     }
 
@@ -1221,18 +1325,30 @@ impl SyncHub {
         expected_conn_id: Option<u64>,
         now_ms: i64,
     ) -> Option<SaveJob> {
+        self.remove_member_internal(key, client_id, expected_conn_id, now_ms, false)
+    }
+
+    fn remove_member_internal(
+        &self,
+        key: RoomKey,
+        client_id: &str,
+        expected_conn_id: Option<u64>,
+        now_ms: i64,
+        explicit_leave: bool,
+    ) -> Option<SaveJob> {
         let room_arc = {
             let rooms = self.rooms.lock().expect("sync rooms lock");
             rooms.get(&key).cloned()
         }?;
         let mut save_job = None;
-        let is_empty = {
+        let remove_room_now = {
             let mut room = room_arc.lock().expect("sync room lock");
             let idx = room.members.iter().position(|m| m.client_id == client_id)?;
             if expected_conn_id.is_some_and(|cid| room.members[idx].conn_id != cid) {
                 return None;
             }
             let user_id = room.members[idx].user_id;
+            let live_pos = room.current_pos(now_ms);
             if room.members[idx].started
                 && !room
                     .members
@@ -1240,13 +1356,24 @@ impl SyncHub {
                     .enumerate()
                     .any(|(i, m)| i != idx && m.user_id == user_id)
             {
-                save_job = room.make_save_job(user_id, now_ms, None, false);
+                save_job = room.make_save_job(user_id, now_ms, Some(live_pos), false);
             }
             let was_waiting = room.waiting;
             room.members.remove(idx);
             if room.members.is_empty() {
                 room.sound_client_id = None;
-                true
+                room.anchor_pos = live_pos;
+                room.anchor_at_ms = now_ms;
+                room.paused = true;
+                room.waiting = false;
+                room.waiting_for.clear();
+                if explicit_leave {
+                    room.dormant_since_ms = None;
+                    true
+                } else {
+                    room.dormant_since_ms = Some(now_ms);
+                    false
+                }
             } else {
                 room.ensure_sound_owner();
                 room.recompute_waiting(now_ms);
@@ -1261,7 +1388,7 @@ impl SyncHub {
                 false
             }
         };
-        if is_empty {
+        if remove_room_now {
             let mut rooms = self.rooms.lock().expect("sync rooms lock");
             let remove = rooms.get(&key).is_some_and(|current| {
                 Arc::ptr_eq(current, &room_arc) && current.lock().expect("sync room lock").members.is_empty()
@@ -1281,11 +1408,20 @@ impl SyncHub {
             rooms.iter().map(|(k, v)| (*k, v.clone())).collect()
         };
         let mut saves = Vec::new();
-        let mut empty_keys = Vec::new();
+        let mut expired_keys = Vec::new();
 
         for (key, room_arc) in room_list {
             let mut room = room_arc.lock().expect("sync room lock");
             let before = room.members.len();
+            if room.members.is_empty() {
+                if room
+                    .dormant_since_ms
+                    .is_none_or(|since| now_ms - since >= DORMANT_ROOM_TTL_MS)
+                {
+                    expired_keys.push((key, room_arc.clone()));
+                }
+                continue;
+            }
             let started_before: std::collections::HashSet<_> =
                 room.members.iter().filter(|m| m.started).map(|m| m.user_id).collect();
             let pre_retain_pos = room.current_pos(now_ms);
@@ -1306,7 +1442,13 @@ impl SyncHub {
             room.members.retain(still_live);
 
             if room.members.is_empty() {
-                empty_keys.push((key, room_arc.clone()));
+                room.sound_client_id = None;
+                room.anchor_pos = pre_retain_pos;
+                room.anchor_at_ms = now_ms;
+                room.paused = true;
+                room.waiting = false;
+                room.waiting_for.clear();
+                room.dormant_since_ms = Some(now_ms);
                 continue;
             }
 
@@ -1351,11 +1493,16 @@ impl SyncHub {
             }
         }
 
-        if !empty_keys.is_empty() {
+        if !expired_keys.is_empty() {
             let mut rooms = self.rooms.lock().expect("sync rooms lock");
-            for (key, arc) in empty_keys {
+            for (key, arc) in expired_keys {
                 let remove = rooms.get(&key).is_some_and(|cur| {
-                    Arc::ptr_eq(cur, &arc) && cur.lock().expect("sync room lock").members.is_empty()
+                    let room = cur.lock().expect("sync room lock");
+                    Arc::ptr_eq(cur, &arc)
+                        && room.members.is_empty()
+                        && room
+                            .dormant_since_ms
+                            .is_none_or(|since| now_ms - since >= DORMANT_ROOM_TTL_MS)
                 });
                 if remove {
                     rooms.remove(&key);
@@ -1377,7 +1524,7 @@ pub fn spawn_reaper(state: AppState) {
                 let st = state.clone();
                 tokio::spawn(async move {
                     if let Err(e) = persist_progress(&st, job.user_id, job.update).await {
-                        tracing::debug!(error = ?e, "sync background progress save failed");
+                        tracing::warn!(error = ?e, "sync background progress save failed");
                     }
                 });
             }
@@ -1413,6 +1560,33 @@ pub async fn join(
         title_state.audio_track,
         now.timestamp_millis(),
     );
+    let db_pos = saved_progress
+        .iter()
+        .find(|p| {
+            let (s, e) = match req.kind {
+                MediaKind::Movie => (0, 0),
+                MediaKind::Tv => (req.season.max(1), req.episode.max(1)),
+            };
+            p.season == s && p.episode == e && !p.finished
+        })
+        .map(|p| p.position_sec);
+    tracing::info!(
+        user_id = user.0,
+        kind = req.kind.as_str(),
+        tmdb_id = req.tmdb_id,
+        season = sync_state.season,
+        episode = sync_state.episode,
+        client_id = %req.client_id,
+        device = %sync_state.members.iter().find(|m| m.client_id == req.client_id).map_or("", |m| m.device.as_str()),
+        reconnect_pos = ?req.reconnect_pos,
+        db_pos = ?db_pos,
+        joined_pos = sync_state.position_sec,
+        paused = sync_state.paused,
+        waiting = sync_state.waiting,
+        members = sync_state.members.len(),
+        joined_existing,
+        "sync join"
+    );
 
     let ticket = issue_ticket(
         &state.config.session_secret,
@@ -1433,8 +1607,8 @@ pub async fn join(
     }))
 }
 
-pub async fn parties(State(state): State<AppState>, user: CurrentUser) -> Result<impl IntoResponse, AppError> {
-    let parties = crate::social::watch_parties(&state.pool, &state.sync, &*state.catalog, user.0).await?;
+pub async fn parties(State(state): State<AppState>, _user: CurrentUser) -> Result<impl IntoResponse, AppError> {
+    let parties = crate::social::watch_parties(&state.pool, &state.sync, &*state.catalog).await?;
     Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(parties)))
 }
 
@@ -1444,7 +1618,6 @@ pub async fn join_party(
     Json(req): Json<kino_core::WatchPartyJoin>,
 ) -> Result<Json<SyncJoinResponse>, AppError> {
     if req.target.host_id <= 0
-        || req.target.host_id == user.0
         || req.target.tmdb_id <= 0
         || req.client_id.len() > 128
         || !req.client_id.starts_with("party-")
@@ -1458,7 +1631,7 @@ pub async fn join_party(
         &state.config.session_secret,
         &SyncTicketClaims {
             uid: user.0,
-            party_host: Some(req.target.host_id),
+            party_host: (req.target.host_id != user.0).then_some(req.target.host_id),
             kind: req.target.kind,
             tmdb_id: req.target.tmdb_id,
             cid: req.client_id,
@@ -1480,7 +1653,18 @@ pub async fn leave(
     if req.tmdb_id <= 0 || req.client_id.trim().is_empty() {
         return Err(AppError::bad_request("invalid sync leave parameters"));
     }
-    if let Some(job) = state.sync.leave_http(user.0, &req, SyncHub::now_ms()) {
+    let job = state.sync.leave_http(user.0, &req, SyncHub::now_ms());
+    let saved_pos = job.as_ref().map(|j| j.update.position_sec);
+    tracing::info!(
+        user_id = user.0,
+        kind = req.kind.as_str(),
+        tmdb_id = req.tmdb_id,
+        client_id = %req.client_id,
+        req_pos = req.position_sec,
+        saved_pos = ?saved_pos,
+        "sync http leave"
+    );
+    if let Some(job) = job {
         persist_progress(&state, job.user_id, job.update).await?;
     }
     state
@@ -1591,19 +1775,34 @@ async fn handle_socket(state: AppState, claims: SyncTicketClaims, socket: WebSoc
         };
 
         let is_leave = matches!(msg, SyncClientMsg::Leave { .. });
+        let req_leave_pos = match &msg {
+            SyncClientMsg::Leave { position_sec, .. } => Some(*position_sec),
+            _ => None,
+        };
         let job = state
             .sync
             .handle_ws_msg(key, &claims.cid, conn_id, msg, episode_resume, SyncHub::now_ms());
+        if is_leave {
+            tracing::info!(
+                user_id = claims.uid,
+                kind = key.kind.as_str(),
+                tmdb_id = key.tmdb_id,
+                client_id = %claims.cid,
+                req_pos = ?req_leave_pos,
+                saved_pos = ?job.as_ref().map(|j| j.update.position_sec),
+                "sync ws leave"
+            );
+        }
         if let Some(job) = job {
             if is_leave {
                 if let Err(e) = persist_progress(&state, job.user_id, job.update).await {
-                    tracing::debug!(error = ?e, "sync progress save failed");
+                    tracing::warn!(error = ?e, "sync progress save failed");
                 }
             } else {
                 let st = state.clone();
                 tokio::spawn(async move {
                     if let Err(e) = persist_progress(&st, job.user_id, job.update).await {
-                        tracing::debug!(error = ?e, "sync progress save failed");
+                        tracing::warn!(error = ?e, "sync progress save failed");
                     }
                 });
             }
@@ -1617,8 +1816,16 @@ async fn handle_socket(state: AppState, claims: SyncTicketClaims, socket: WebSoc
         .sync
         .remove_member(key, &claims.cid, Some(conn_id), SyncHub::now_ms())
     {
+        tracing::info!(
+            user_id = job.user_id,
+            kind = key.kind.as_str(),
+            tmdb_id = key.tmdb_id,
+            client_id = %claims.cid,
+            saved_pos = job.update.position_sec,
+            "sync ws disconnect save"
+        );
         if let Err(e) = persist_progress(&state, job.user_id, job.update).await {
-            tracing::debug!(error = ?e, "sync disconnect progress save failed");
+            tracing::warn!(error = ?e, "sync disconnect progress save failed");
         }
     }
     send_task.abort();
@@ -1674,15 +1881,18 @@ mod tests {
         let (host_tx, mut host_rx) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         hub.join_in_memory(1, &request, &[], None, now);
         let (key, host_conn, _) = hub.attach_ws(&claims, host_tx, now).unwrap();
-        assert!(hub.watch_parties(2).is_empty());
+        assert!(hub.watch_parties().is_empty());
         let ready = SyncClientMsg::Ready {
             position_sec: 120.0,
             duration_sec: Some(600.0),
             file_index: Some(0),
         };
         hub.handle_ws_msg(key, "host", host_conn, ready.clone(), None, now);
-        assert!(hub.watch_parties(1).is_empty());
-        let (target, _, _, _, _) = hub.watch_parties(2).pop().unwrap();
+        // Own active rooms are visible too (so another device can join and continue).
+        let self_parties = hub.watch_parties();
+        assert_eq!(self_parties.len(), 1);
+        assert_eq!(self_parties[0].member_user_ids, vec![1]);
+        let target = self_parties[0].target.clone();
         let join = kino_core::WatchPartyJoin {
             target: target.clone(),
             client_id: "party-friend".into(),
@@ -1717,8 +1927,10 @@ mod tests {
         assert_eq!(friend_save.user_id, 2);
         assert_eq!(friend_save.update.position_sec, 123.0);
 
-        // A third user can still see and join the room even if the host temporarily leaves.
-        assert_eq!(hub.watch_parties(3).len(), 1);
+        // A third user can still see and join the room; live viewers reflect all present users.
+        let parties = hub.watch_parties();
+        assert_eq!(parties.len(), 1);
+        assert_eq!(parties[0].member_user_ids, vec![1, 2]);
         let join3 = kino_core::WatchPartyJoin {
             target: target.clone(),
             client_id: "party-third".into(),
@@ -1767,7 +1979,7 @@ mod tests {
                 .user_id,
             1
         );
-        assert!(hub.watch_parties(2).is_empty());
+        assert!(hub.watch_parties().is_empty());
         hub.join_in_memory(1, &request, &[], None, now + 3_000);
         let (tx, _rx) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         let (_, conn, _) = hub.attach_ws(&claims, tx, now + 3_000).unwrap();
@@ -2742,19 +2954,218 @@ mod tests {
             t += 15_000;
             assert!(hub.touch_member(key, "host", conn, t));
             let _ = hub.sweep(t);
-            assert_eq!(hub.watch_parties(1).len(), 1);
+            assert_eq!(hub.watch_parties().len(), 1);
         }
 
         // Once the connection genuinely dies past HEARTBEAT_TIMEOUT_MS, sweep evicts the member,
         // drops its outbound sender (triggering socket close), and touch_member reports false.
         t += HEARTBEAT_TIMEOUT_MS + 1_000;
         let _ = hub.sweep(t);
-        assert!(hub.watch_parties(1).is_empty());
+        assert!(hub.watch_parties().is_empty());
         assert!(!hub.touch_member(key, "host", conn, t));
         while rx.try_recv().is_ok() {}
         assert!(matches!(
             rx.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn solo_http_progress_advances_and_resyncs_paused_room() {
+        let hub = SyncHub::new();
+        let t = SyncHub::now_ms();
+        let req = join_req("phone", "Приложение, Android");
+        let _ = hub.join_in_memory(1, &req, &[], None, t);
+        let (tx, _rx) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let (key, conn, _) = hub
+            .attach_ws(
+                &SyncTicketClaims {
+                    uid: 1,
+                    party_host: None,
+                    kind: MediaKind::Movie,
+                    tmdb_id: 603,
+                    cid: "phone".into(),
+                    exp: t / 1000 + 120,
+                },
+                tx,
+                t,
+            )
+            .unwrap();
+        hub.handle_ws_msg(
+            key,
+            "phone",
+            conn,
+            SyncClientMsg::Ready {
+                position_sec: 2902.0,
+                duration_sec: Some(5208.0),
+                file_index: Some(0),
+            },
+            None,
+            t,
+        );
+        hub.handle_ws_msg(
+            key,
+            "phone",
+            conn,
+            SyncClientMsg::Pause { position_sec: 2902.0 },
+            None,
+            t,
+        );
+
+        let update = ProgressUpdate {
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            season: 0,
+            episode: 0,
+            position_sec: 3033.0,
+            duration_sec: 5208.0,
+            release: None,
+            device: Some("Приложение, Android".into()),
+            playback_started_at_ms: None,
+            watched_sec: None,
+        };
+        assert!(hub.should_accept_http_progress(1, &update));
+
+        let mut rejoin = join_req("phone", "Приложение, Android");
+        rejoin.reconnect_pos = None;
+        let (st, _) = hub.join_in_memory(1, &rejoin, &[], None, t + 1_000);
+        assert!((st.position_sec - 3033.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn sole_self_rejoin_updates_anchor_even_without_paused_flag() {
+        let hub = SyncHub::new();
+        let t = SyncHub::now_ms();
+        let req = join_req("phone", "Приложение, Android");
+        let _ = hub.join_in_memory(1, &req, &[], None, t);
+        let (tx, _rx) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let (key, conn, _) = hub
+            .attach_ws(
+                &SyncTicketClaims {
+                    uid: 1,
+                    party_host: None,
+                    kind: MediaKind::Movie,
+                    tmdb_id: 603,
+                    cid: "phone".into(),
+                    exp: t / 1000 + 120,
+                },
+                tx,
+                t,
+            )
+            .unwrap();
+        hub.handle_ws_msg(
+            key,
+            "phone",
+            conn,
+            SyncClientMsg::Ready {
+                position_sec: 3033.0,
+                duration_sec: Some(5208.0),
+                file_index: Some(0),
+            },
+            None,
+            t,
+        );
+
+        let mut rejoin = join_req("phone", "Приложение, Android");
+        rejoin.paused = None;
+        rejoin.reconnect_pos = Some(3413.7);
+        let (st, joined_existing) = hub.join_in_memory(1, &rejoin, &[], None, t + 5_000);
+        assert!(joined_existing);
+        assert!((st.position_sec - 3413.7).abs() < 0.5);
+    }
+
+    #[test]
+    fn dormant_room_survives_background_pause_and_keeps_viewer_names() {
+        let hub = SyncHub::new();
+        let mut t = SyncHub::now_ms();
+        let host_req = join_req("host", "Телефон А");
+        hub.join_in_memory(1, &host_req, &[], None, t);
+        let (tx_a, _rx_a) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let claims_a = SyncTicketClaims {
+            uid: 1,
+            party_host: None,
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "host".into(),
+            exp: i64::MAX,
+        };
+        let (key, conn_a, _) = hub.attach_ws(&claims_a, tx_a, t).unwrap();
+        let ready = SyncClientMsg::Ready {
+            position_sec: 500.0,
+            duration_sec: Some(5000.0),
+            file_index: Some(0),
+        };
+        hub.handle_ws_msg(key, "host", conn_a, ready.clone(), None, t);
+
+        let party = hub.watch_parties().pop().unwrap();
+        let guest_join = kino_core::WatchPartyJoin {
+            target: party.target.clone(),
+            client_id: "party-b".into(),
+            device: "Телефон Б".into(),
+        };
+        hub.join_party(2, &guest_join, t + 1_000).unwrap();
+        let (tx_b, _rx_b) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let claims_b = SyncTicketClaims {
+            uid: 2,
+            party_host: Some(1),
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "party-b".into(),
+            exp: i64::MAX,
+        };
+        let (_, conn_b, _) = hub.attach_ws(&claims_b, tx_b, t + 1_000).unwrap();
+        hub.handle_ws_msg(key, "party-b", conn_b, ready, None, t + 1_000);
+        hub.handle_ws_msg(
+            key,
+            "party-b",
+            conn_b,
+            SyncClientMsg::Pause { position_sec: 505.0 },
+            None,
+            t + 5_000,
+        );
+
+        // Host explicitly leaves -> room stays alive with guest's ID only (no vanished creator).
+        hub.leave_http(
+            1,
+            &SyncLeaveRequest {
+                client_id: "host".into(),
+                kind: MediaKind::Movie,
+                tmdb_id: 603,
+                position_sec: 505.0,
+                duration_sec: Some(5000.0),
+                finished: false,
+            },
+            t + 6_000,
+        );
+        let parties_after_host_left = hub.watch_parties();
+        assert_eq!(parties_after_host_left.len(), 1);
+        assert_eq!(parties_after_host_left[0].member_user_ids, vec![2]);
+
+        // Guest backgrounds phone past HEARTBEAT_TIMEOUT_MS -> room goes dormant instead of vanishing.
+        t += HEARTBEAT_TIMEOUT_MS + 10_000;
+        let _ = hub.sweep(t);
+        assert!(hub.watch_parties().is_empty());
+
+        // 2 minutes later, guest returns from background and reconnects to the SAME room_id.
+        t += 120_000;
+        let restored = hub.join_party(2, &guest_join, t).unwrap();
+        assert!((restored.position_sec - 505.0).abs() < 0.01);
+        assert!(restored.paused);
+
+        // And creator can also reconnect to the same room via WatchPartyJoin!
+        let self_rejoin = kino_core::WatchPartyJoin {
+            target: party.target.clone(),
+            client_id: "party-a2".into(),
+            device: "Планшет А".into(),
+        };
+        let restored_a = hub.join_party(1, &self_rejoin, t + 500).unwrap();
+        assert!((restored_a.position_sec - 505.0).abs() < 0.01);
+
+        // After DORMANT_ROOM_TTL_MS with nobody connected, the dormant room expires.
+        t += HEARTBEAT_TIMEOUT_MS + 10_000;
+        let _ = hub.sweep(t);
+        t += DORMANT_ROOM_TTL_MS + 1_000;
+        let _ = hub.sweep(t);
+        assert!(hub.join_party(2, &guest_join, t).is_err());
     }
 }

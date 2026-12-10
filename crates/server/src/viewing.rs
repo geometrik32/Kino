@@ -95,7 +95,9 @@ pub async fn record(
         });
     }
     accumulated += delta;
-    let finished = update.duration_sec > 0.0 && accumulated >= update.duration_sec * 0.7;
+    let finished = update.duration_sec > 0.0
+        && accumulated >= update.duration_sec * 0.5
+        && kino_core::is_finished(update.position_sec, update.duration_sec);
     sqlx::query(
         "UPDATE viewing_state SET watched_sec=CASE WHEN $6 THEN 0 ELSE $7 END,
              finished=$6,

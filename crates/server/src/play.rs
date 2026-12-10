@@ -1054,11 +1054,21 @@ async fn play(
     let episode = (req.kind == MediaKind::Tv).then_some((req.season.max(1), req.episode.max(1)));
     let (season, ep) = episode.unwrap_or((0, 0));
     let progress = db::title_progress(&state.pool, user.0, req.kind, req.tmdb_id).await?;
-    let start_at = progress
+    let progress_row = progress
         .iter()
-        .find(|p| p.season == season && p.episode == ep && !p.finished)
-        .map(|p| p.position_sec as i32)
-        .unwrap_or(0);
+        .find(|p| p.season == season && p.episode == ep && !p.finished);
+    let start_at = progress_row.map(|p| p.position_sec as i32).unwrap_or(0);
+    tracing::info!(
+        user_id = user.0,
+        kind = req.kind.as_str(),
+        tmdb_id = req.tmdb_id,
+        season,
+        episode = ep,
+        start_at,
+        db_pos = ?progress_row.map(|p| p.position_sec),
+        native = req.native,
+        "play requested"
+    );
 
     // A release downloaded in advance is played from disk; otherwise through pause-cache / TorrServer.
     let local = preloaded_files(&state, &hash, episode).await;

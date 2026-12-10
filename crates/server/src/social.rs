@@ -417,17 +417,18 @@ pub async fn watch_parties(
     pool: &PgPool,
     sync: &SyncHub,
     catalog: &dyn Catalog,
-    viewer_id: i64,
 ) -> Result<Vec<kino_core::WatchParty>, sqlx::Error> {
-    let parties = sync.watch_parties(viewer_id);
+    let parties = sync.watch_parties();
     if parties.is_empty() {
         return Ok(Vec::new());
     }
-    let host_ids: Vec<_> = parties.iter().map(|(target, _, _, _, _)| target.host_id).collect();
+    let mut user_ids: Vec<i64> = parties.iter().flat_map(|p| p.member_user_ids.iter().copied()).collect();
+    user_ids.sort_unstable();
+    user_ids.dedup();
     let names: HashMap<_, _> = sqlx::query_as::<_, (i64, Option<String>, Option<String>, Option<String>)>(
         "SELECT id, first_name, last_name, username FROM users WHERE id = ANY($1)",
     )
-    .bind(&host_ids)
+    .bind(&user_ids)
     .fetch_all(pool)
     .await?
     .into_iter()
@@ -438,29 +439,33 @@ pub async fn watch_parties(
         )
     })
     .collect();
-    Ok(stream::iter(
-        parties
-            .into_iter()
-            .filter_map(|(target, season, episode, position_sec, duration_sec)| {
-                let host_name = names.get(&target.host_id)?.clone();
-                Some(async move {
-                    let title = catalog
-                        .details(target.kind, target.tmdb_id)
-                        .await
-                        .ok()
-                        .map(|d| d.summary);
-                    kino_core::WatchParty {
-                        target,
-                        host_name,
-                        season,
-                        episode,
-                        position_sec,
-                        duration_sec,
-                        title,
-                    }
-                })
-            }),
-    )
+    Ok(stream::iter(parties.into_iter().filter_map(|p| {
+        let member_names: Vec<String> = p
+            .member_user_ids
+            .iter()
+            .filter_map(|uid| names.get(uid).cloned())
+            .collect();
+        if member_names.is_empty() {
+            return None;
+        }
+        let viewers_label = member_names.join(", ");
+        Some(async move {
+            let title = catalog
+                .details(p.target.kind, p.target.tmdb_id)
+                .await
+                .ok()
+                .map(|d| d.summary);
+            kino_core::WatchParty {
+                target: p.target,
+                host_name: viewers_label,
+                season: p.season,
+                episode: p.episode,
+                position_sec: p.position_sec,
+                duration_sec: p.duration_sec,
+                title,
+            }
+        })
+    }))
     .buffered(6)
     .collect()
     .await)

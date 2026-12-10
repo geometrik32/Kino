@@ -79,6 +79,7 @@ class MainActivity : WryActivity() {
     @Volatile private var openSeq: Long = 0L
     @Volatile private var seekSeq: Long = 0L
     @Volatile private var currentPosSec: Double = 0.0
+    @Volatile private var lastKnownPosMs: Long = 0L
     @Volatile private var durationSec: Double = Double.NaN
     @Volatile private var isPaused: Boolean = true
     @Volatile private var isBuffering: Boolean = false
@@ -278,6 +279,7 @@ class MainActivity : WryActivity() {
         tickerRunning = false
         mainHandler.removeCallbacks(tickRunnable)
         player?.let { exo ->
+            updateSnapshot(exo)
             if (exo.playWhenReady) {
                 exo.pause()
             }
@@ -609,7 +611,8 @@ class MainActivity : WryActivity() {
                 if (isIoError && ioRetryCount < MAX_IO_RETRIES) {
                     ioRetryCount += 1
                     val seqAtErr = openSeq
-                    val resumeMs = exo.currentPosition.coerceAtLeast(0L)
+                    val rawResumeMs = exo.currentPosition.coerceAtLeast(0L)
+                    val resumeMs = if (rawResumeMs > 0L) rawResumeMs else lastKnownPosMs
                     val wantPlay = exo.playWhenReady
                     Log.w(
                         TAG,
@@ -640,7 +643,15 @@ class MainActivity : WryActivity() {
     }
 
     private fun updateSnapshot(exo: ExoPlayer) {
-        val posMs = exo.currentPosition.coerceAtLeast(0L)
+        val rawMs = exo.currentPosition.coerceAtLeast(0L)
+        val posMs = if (rawMs > 0L || exo.playbackState == Player.STATE_READY || lastKnownPosMs == 0L) {
+            if (rawMs > 0L) {
+                lastKnownPosMs = rawMs
+            }
+            rawMs
+        } else {
+            lastKnownPosMs
+        }
         currentPosSec = posMs / 1000.0
         val durMs = exo.duration
         durationSec = if (durMs != C.TIME_UNSET && durMs > 0L) durMs / 1000.0 else Double.NaN
@@ -726,6 +737,7 @@ class MainActivity : WryActivity() {
     ) {
         seekSeq = 0L
         currentPosSec = startSec.coerceAtLeast(0.0)
+        lastKnownPosMs = if (startSec > 0.5) (startSec * 1000.0).toLong() else 0L
         durationSec = Double.NaN
         isPaused = !autoplay
         isBuffering = true
@@ -803,6 +815,7 @@ class MainActivity : WryActivity() {
             player?.let { exo ->
                 val ms = (sec.coerceAtLeast(0.0) * 1000.0).toLong()
                 currentPosSec = sec.coerceAtLeast(0.0)
+                lastKnownPosMs = ms
                 exo.seekTo(ms)
             }
         }
@@ -853,6 +866,7 @@ class MainActivity : WryActivity() {
 
     fun kinoNativeClose(seq: Long) {
         seekSeq = 0L
+        lastKnownPosMs = 0L
         isPaused = true
         isBuffering = false
         isReady = false
