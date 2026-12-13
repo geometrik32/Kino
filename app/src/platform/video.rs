@@ -620,8 +620,9 @@ mod imp {
             url.to_owned()
         };
 
-        let (opts, existing) = {
+        let (opts, existing, prev_seq) = {
             let mut m = DESKTOP_MPV.lock().expect("desktop mpv");
+            let prev_seq = m.seq;
             m.seq = seq;
             m.events.clear();
             m.paused = !autoplay;
@@ -644,7 +645,7 @@ mod imp {
                 wid: None,
             };
             let existing = m.session.take();
-            (opts, existing)
+            (opts, existing, prev_seq)
         };
 
         NATIVE_ACTIVE.store(true, Ordering::Relaxed);
@@ -656,8 +657,21 @@ mod imp {
                 let mut m = DESKTOP_MPV.lock().expect("desktop mpv");
                 m.events.push_back("error");
             } else {
-                let mut m = DESKTOP_MPV.lock().expect("desktop mpv");
-                m.session = Some(sess);
+                let stale = {
+                    let mut m = DESKTOP_MPV.lock().expect("desktop mpv");
+                    if m.seq == seq {
+                        // Reuse the existing session's event callback, which captured `prev_seq`.
+                        m.seq = prev_seq;
+                        m.session = Some(sess);
+                        None
+                    } else {
+                        Some(sess)
+                    }
+                };
+                if let Some(old) = stale {
+                    old.close();
+                    std::thread::spawn(move || drop(old));
+                }
             }
             return;
         }

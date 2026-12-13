@@ -510,6 +510,8 @@ pub fn PlayerView(
     let mut rate_tick = use_signal(|| 0u32);
     let mut last_mouse = use_signal(|| None::<(f64, f64)>);
     let mut tap_gen = use_signal(|| 0u64);
+    let mut win_drag_start = use_signal(|| None::<(f64, f64)>);
+    let mut win_dragged = use_signal(|| false);
     let ping_activity = move || {
         if let Some(cb) = on_activity {
             cb.call(());
@@ -602,6 +604,25 @@ pub fn PlayerView(
         (true, false) => "player show",
         (false, true) => "player native-video",
         (false, false) => "player",
+    };
+
+    let has_win_chrome = window_chrome.is_some();
+    let zone_chrome = window_chrome.clone();
+    let mut handle_zone_click = move || {
+        if *win_dragged.peek() {
+            win_dragged.set(false);
+            return;
+        }
+        let n = *tap_gen.peek() + 1;
+        tap_gen.set(n);
+        spawn(async move {
+            let _ = dioxus::document::eval("await new Promise(r => setTimeout(r, 220)); return 0;")
+                .join::<i32>()
+                .await;
+            if *tap_gen.peek() == n {
+                on_tap.call(());
+            }
+        });
     };
 
     rsx! {
@@ -739,21 +760,50 @@ pub fn PlayerView(
                 }
             } else {
                 // Taps on the picture: debounce single tap vs double tap so jumping ±10s never fires pause+play first.
-                div { class: "p-zones",
+                // On desktop windowed mode, dragging with primary mouse button moves the window.
+                div {
+                    class: "p-zones",
+                    onmousedown: move |e| {
+                        if has_win_chrome
+                            && !s.fullscreen
+                            && e.trigger_button() == Some(dioxus::html::input_data::MouseButton::Primary)
+                        {
+                            let p = e.client_coordinates();
+                            win_drag_start.set(Some((p.x, p.y)));
+                            win_dragged.set(false);
+                        }
+                    },
+                    onmousemove: move |e| {
+                        let Some((sx, sy)) = *win_drag_start.peek() else {
+                            return;
+                        };
+                        if !e
+                            .held_buttons()
+                            .contains(dioxus::html::input_data::MouseButton::Primary)
+                        {
+                            win_drag_start.set(None);
+                            return;
+                        }
+                        let p = e.client_coordinates();
+                        let dx = p.x - sx;
+                        let dy = p.y - sy;
+                        if dx * dx + dy * dy > 25.0 {
+                            win_drag_start.set(None);
+                            win_dragged.set(true);
+                            if let Some(chrome) = &zone_chrome {
+                                chrome.on_drag.call(());
+                            }
+                        }
+                    },
+                    onmouseup: move |_| {
+                        win_drag_start.set(None);
+                    },
+                    onmouseleave: move |_| {
+                        win_drag_start.set(None);
+                    },
                     div {
                         class: "p-zone",
-                        onclick: move |_| {
-                            let n = *tap_gen.peek() + 1;
-                            tap_gen.set(n);
-                            spawn(async move {
-                                let _ = dioxus::document::eval("await new Promise(r => setTimeout(r, 220)); return 0;")
-                                    .join::<i32>()
-                                    .await;
-                                if *tap_gen.peek() == n {
-                                    on_tap.call(());
-                                }
-                            });
-                        },
+                        onclick: move |_| handle_zone_click(),
                         ondoubleclick: move |_| {
                             let next = *tap_gen.peek() + 1;
                             tap_gen.set(next);
@@ -762,18 +812,7 @@ pub fn PlayerView(
                     }
                     div {
                         class: "p-zone",
-                        onclick: move |_| {
-                            let n = *tap_gen.peek() + 1;
-                            tap_gen.set(n);
-                            spawn(async move {
-                                let _ = dioxus::document::eval("await new Promise(r => setTimeout(r, 220)); return 0;")
-                                    .join::<i32>()
-                                    .await;
-                                if *tap_gen.peek() == n {
-                                    on_tap.call(());
-                                }
-                            });
-                        },
+                        onclick: move |_| handle_zone_click(),
                         ondoubleclick: move |_| {
                             let next = *tap_gen.peek() + 1;
                             tap_gen.set(next);
