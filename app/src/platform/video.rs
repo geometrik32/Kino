@@ -15,9 +15,31 @@ pub enum PlayOutcome {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoErrorKind {
+    Unknown,
+    Aborted,
+    Network,
+    Decode,
+    NotSupported,
+}
+
+impl VideoErrorKind {
+    #[allow(dead_code)]
+    pub fn from_media_code(code: u16) -> Self {
+        match code {
+            1 => Self::Aborted,
+            2 => Self::Network,
+            3 => Self::Decode,
+            4 => Self::NotSupported,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod imp {
-    use super::{PlayOutcome, VIDEO_ID};
+    use super::{PlayOutcome, VideoErrorKind, VIDEO_ID};
     use wasm_bindgen::JsCast;
 
     pub struct Video(web_sys::HtmlVideoElement);
@@ -47,6 +69,15 @@ mod imp {
         }
         pub fn ready_state(&self) -> u16 {
             self.0.ready_state()
+        }
+        pub fn error_kind(&self) -> VideoErrorKind {
+            let code = js_sys::Reflect::get(&self.0, &"error".into())
+                .ok()
+                .filter(|v| !v.is_null() && !v.is_undefined())
+                .and_then(|err| js_sys::Reflect::get(&err, &"code".into()).ok())
+                .and_then(|c| c.as_f64())
+                .unwrap_or(0.0) as u16;
+            VideoErrorKind::from_media_code(code)
         }
         pub fn buffered_ahead(&self) -> Option<f64> {
             let cur = self.0.current_time();
@@ -112,6 +143,9 @@ mod imp {
         }
         /// Playback speed (1.0 is normal).
         pub fn set_rate(&self, rate: f64) {
+            let _ = js_sys::Reflect::set(&self.0, &"preservesPitch".into(), &true.into());
+            let _ = js_sys::Reflect::set(&self.0, &"webkitPreservesPitch".into(), &true.into());
+            let _ = js_sys::Reflect::set(&self.0, &"mozPreservesPitch".into(), &true.into());
             self.0.set_default_playback_rate(rate);
             self.0.set_playback_rate(rate);
         }
@@ -173,7 +207,7 @@ mod imp {
 
     use dioxus::{document::eval, prelude::*};
 
-    use super::{PlayOutcome, VIDEO_ID};
+    use super::{PlayOutcome, VideoErrorKind, VIDEO_ID};
 
     #[cfg(any(target_os = "android", all(feature = "desktop", not(target_os = "android"))))]
     use std::{
@@ -191,6 +225,7 @@ mod imp {
         paused: bool,
         ready_state: u16,
         buffered_ahead: f64,
+        error_code: u16,
     }
 
     static SNAPSHOT: Mutex<Snapshot> = Mutex::new(Snapshot {
@@ -199,6 +234,7 @@ mod imp {
         paused: true,
         ready_state: 0,
         buffered_ahead: f64::NAN,
+        error_code: 0,
     });
 
     static NATIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -577,6 +613,7 @@ mod imp {
             paused: !autoplay,
             ready_state: 0,
             buffered_ahead: f64::NAN,
+            error_code: 0,
         };
         NATIVE_SCALE_MODE.store(if scale_mode == 2 { 2 } else { 1 }, Ordering::Relaxed);
         let seq = super::super::android::native_open(url, start, rate as f32, audio, subtitle, autoplay, scale_mode);
@@ -611,6 +648,7 @@ mod imp {
             paused: !autoplay,
             ready_state: 0,
             buffered_ahead: f64::NAN,
+            error_code: 0,
         };
         NATIVE_SCALE_MODE.store(eff_scale, Ordering::Relaxed);
         let seq = NATIVE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
@@ -916,6 +954,9 @@ mod imp {
         pub fn ready_state(&self) -> u16 {
             snapshot().ready_state
         }
+        pub fn error_kind(&self) -> VideoErrorKind {
+            VideoErrorKind::from_media_code(snapshot().error_code)
+        }
         pub fn buffered_ahead(&self) -> Option<f64> {
             #[cfg(any(target_os = "android", all(feature = "desktop", not(target_os = "android"))))]
             if is_native_active() {
@@ -1123,12 +1164,12 @@ mod imp {
                              }} \
                            }} \
                          }} \
-                         dioxus.send([v.currentTime, isFinite(v.duration) ? v.duration : -1, v.paused, v.readyState, buf]); \
+                         dioxus.send([v.currentTime, isFinite(v.duration) ? v.duration : -1, v.paused, v.readyState, buf, v.error ? v.error.code : 0]); \
                        }} \
                      }}, 250);"
                 ));
-                while let Ok((time, duration, paused, ready_state, buffered_ahead)) =
-                    bridge.recv::<(f64, f64, bool, u16, f64)>().await
+                while let Ok((time, duration, paused, ready_state, buffered_ahead, error_code)) =
+                    bridge.recv::<(f64, f64, bool, u16, f64, u16)>().await
                 {
                     if !is_native_active() {
                         *SNAPSHOT.lock().expect("video snapshot") = Snapshot {
@@ -1137,6 +1178,7 @@ mod imp {
                             paused,
                             ready_state,
                             buffered_ahead: if buffered_ahead < 0.0 { f64::NAN } else { buffered_ahead },
+                            error_code,
                         };
                     }
                 }

@@ -510,6 +510,11 @@ pub fn PlayerView(
     let mut rate_tick = use_signal(|| 0u32);
     let mut last_mouse = use_signal(|| None::<(f64, f64)>);
     let mut tap_gen = use_signal(|| 0u64);
+    let mut pending_tap_side = use_signal(|| None::<(u64, bool)>);
+    let mut chain_tap_side = use_signal(|| None::<(u64, bool)>);
+    let mut seek_bar_guard = use_signal(|| false);
+    let mut seek_bar_guard_gen = use_signal(|| 0u64);
+    let mut prev_shown = use_signal(|| false);
     let mut win_drag_start = use_signal(|| None::<(f64, f64)>);
     let mut win_dragged = use_signal(|| false);
     let ping_activity = move || {
@@ -608,18 +613,64 @@ pub fn PlayerView(
 
     let has_win_chrome = window_chrome.is_some();
     let zone_chrome = window_chrome.clone();
-    let mut handle_zone_click = move || {
+    let mut arm_seek_bar_guard = move |ms: u32| {
+        let g = *seek_bar_guard_gen.peek() + 1;
+        seek_bar_guard_gen.set(g);
+        seek_bar_guard.set(true);
+        spawn(async move {
+            let _ = dioxus::document::eval(&format!("await new Promise(r => setTimeout(r, {ms})); return 0;"))
+                .join::<i32>()
+                .await;
+            if *seek_bar_guard_gen.peek() == g {
+                seek_bar_guard.set(false);
+            }
+        });
+    };
+    if shown != *prev_shown.peek() {
+        prev_shown.set(shown);
+        if shown {
+            // Prevent a touch revealing the dock from immediately triggering a scrub at the finger's X position.
+            arm_seek_bar_guard(220);
+        }
+    }
+    let mut trigger_zone_double_tap = move |forward: bool| {
+        pending_tap_side.set(None);
+        let n = *tap_gen.peek() + 1;
+        tap_gen.set(n);
+        chain_tap_side.set(Some((n, forward)));
+        arm_seek_bar_guard(750);
+        on_double_tap.call(forward);
+        spawn(async move {
+            let _ = dioxus::document::eval("await new Promise(r => setTimeout(r, 650)); return 0;")
+                .join::<i32>()
+                .await;
+            if chain_tap_side.peek().is_some_and(|(g, _)| g == n) {
+                chain_tap_side.set(None);
+            }
+        });
+    };
+    let mut handle_zone_click = move |forward: bool| {
         if *win_dragged.peek() {
             win_dragged.set(false);
             return;
         }
+        if chain_tap_side.peek().is_some_and(|(_, side)| side == forward) {
+            trigger_zone_double_tap(forward);
+            return;
+        }
+        if pending_tap_side.peek().is_some_and(|(_, side)| side == forward) {
+            trigger_zone_double_tap(forward);
+            return;
+        }
         let n = *tap_gen.peek() + 1;
         tap_gen.set(n);
+        pending_tap_side.set(Some((n, forward)));
         spawn(async move {
-            let _ = dioxus::document::eval("await new Promise(r => setTimeout(r, 220)); return 0;")
+            let _ = dioxus::document::eval("await new Promise(r => setTimeout(r, 290)); return 0;")
                 .join::<i32>()
                 .await;
             if *tap_gen.peek() == n {
+                pending_tap_side.set(None);
                 on_tap.call(());
             }
         });
@@ -803,20 +854,22 @@ pub fn PlayerView(
                     },
                     div {
                         class: "p-zone",
-                        onclick: move |_| handle_zone_click(),
-                        ondoubleclick: move |_| {
-                            let next = *tap_gen.peek() + 1;
-                            tap_gen.set(next);
-                            on_double_tap.call(false);
+                        onclick: move |_| handle_zone_click(false),
+                        ondoubleclick: move |e| {
+                            e.prevent_default();
+                            if !chain_tap_side.peek().is_some_and(|(_, side)| !side) {
+                                trigger_zone_double_tap(false);
+                            }
                         },
                     }
                     div {
                         class: "p-zone",
-                        onclick: move |_| handle_zone_click(),
-                        ondoubleclick: move |_| {
-                            let next = *tap_gen.peek() + 1;
-                            tap_gen.set(next);
-                            on_double_tap.call(true);
+                        onclick: move |_| handle_zone_click(true),
+                        ondoubleclick: move |e| {
+                            e.prevent_default();
+                            if !chain_tap_side.peek().is_some_and(|(_, side)| side) {
+                                trigger_zone_double_tap(true);
+                            }
                         },
                     }
                 }
@@ -1183,7 +1236,7 @@ pub fn PlayerView(
                             class: "p-track",
                             onmounted: move |e| track_el.set(Some(e.data())),
                             onpointerdown: move |e| {
-                                if dur <= 0.0 {
+                                if dur <= 0.0 || s.flash.is_some() || *seek_bar_guard.peek() {
                                     return;
                                 }
                                 let Some(el) = track_el() else { return };
@@ -1296,7 +1349,7 @@ pub fn PlayerView(
                                 max: "{dur.max(1.0)}",
                                 step: "1",
                                 value: "{display_pos.floor()}",
-                                disabled: dur <= 0.0,
+                                disabled: dur <= 0.0 || s.flash.is_some() || seek_bar_guard(),
                                 "aria-label": "Перемотка",
                                 oninput: move |e| {
                                     if let Ok(v) = e.value().parse::<f64>() {
@@ -1849,7 +1902,9 @@ pub fn PlayerView(
                                         } else {
                                             icons::LAPTOP
                                         };
-                                        let (status_txt, status_cls) = if !m.ready {
+                                        let (status_txt, status_cls) = if m.backgrounded {
+                                            ("Свёрнуто", "p-sync-badge wait")
+                                        } else if !m.ready {
                                             ("Подключается…", "p-sync-badge wait")
                                         } else if m.buffering {
                                             ("Буферизация…", "p-sync-badge wait")
@@ -1858,6 +1913,17 @@ pub fn PlayerView(
                                         } else {
                                             ("Смотрит", "p-sync-badge ok")
                                         };
+                                        let mut sub_notes: Vec<String> = Vec::new();
+                                        if is_self {
+                                            sub_notes.push("Это устройство".into());
+                                        }
+                                        if m.weakest_link && s.sync_members.len() > 1 {
+                                            sub_notes.push("Ориентир темпа".into());
+                                        }
+                                        if let Some(rtt) = m.rtt_ms {
+                                            sub_notes.push(format!("{rtt} мс"));
+                                        }
+                                        let sub_line = sub_notes.join(" · ");
                                         let sound_label = if is_self { "Звук здесь" } else { "Звук там" };
                                         let sound_title = if has_sound {
                                             format!("Звук сейчас на устройстве «{}»", m.device)
@@ -1877,8 +1943,8 @@ pub fn PlayerView(
                                                     Icon { svg: icon_svg, class: "ic sm muted" }
                                                     div { class: "p-sync-meta",
                                                         div { class: "p-sync-name", "{m.device}" }
-                                                        if is_self {
-                                                            div { class: "p-sync-sub", "Это устройство" }
+                                                        if !sub_line.is_empty() {
+                                                            div { class: "p-sync-sub", "{sub_line}" }
                                                         }
                                                     }
                                                     span { class: "{status_cls}", "{status_txt}" }
@@ -1995,6 +2061,11 @@ mod tests {
             ready: true,
             buffering: false,
             same_account: true,
+            native: false,
+            rtt_ms: None,
+            buffered_sec: None,
+            backgrounded: false,
+            weakest_link: false,
         };
         let mut s = PlayerState {
             sync_client_id: "a".into(),

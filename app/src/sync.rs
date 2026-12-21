@@ -20,12 +20,14 @@ pub enum WsBridgeEvent {
 pub struct ClockSync {
     pub offset_ms: i64,
     pub best_rtt_ms: i64,
+    pub last_rtt_ms: Option<u32>,
 }
 
 impl ClockSync {
     pub fn seed_from_server(&mut self, server_now_ms: i64, local_now_ms: i64) {
         self.offset_ms = server_now_ms - local_now_ms;
         self.best_rtt_ms = i64::MAX;
+        self.last_rtt_ms = None;
     }
 
     pub fn on_pong(&mut self, client_ms: i64, server_ms: i64, local_now_ms: i64) {
@@ -33,6 +35,7 @@ impl ClockSync {
         if rtt > 5_000 {
             return;
         }
+        self.last_rtt_ms = u32::try_from(rtt).ok();
         let sample_offset = server_ms + rtt / 2 - local_now_ms;
         if self.best_rtt_ms == i64::MAX || rtt <= self.best_rtt_ms + 25 {
             self.offset_ms = sample_offset;
@@ -41,6 +44,13 @@ impl ClockSync {
             // Exponential moving average when RTT is noisier than our best sample.
             self.offset_ms = (self.offset_ms * 3 + sample_offset) / 4;
         }
+    }
+
+    /// Milliseconds to wait locally until `target_server_ms` arrives (capped to 3s).
+    pub fn delay_until_server_ms(&self, target_server_ms: i64, local_now_ms: i64) -> u32 {
+        let server_now_est = local_now_ms + self.offset_ms;
+        let diff = (target_server_ms - server_now_est).clamp(0, 3_000);
+        diff as u32
     }
 
     /// Computes where the room's playback timeline should be right now.

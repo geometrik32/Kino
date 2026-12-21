@@ -831,7 +831,17 @@ pub async fn refresh_status(
         MediaKind::Tv => match catalog.details(kind, tmdb_id).await {
             Ok(d) => {
                 let ongoing = d.is_ongoing_series();
-                let done = match d.last_episode {
+                let tracker_last = crate::release_alerts::highest_detected_tv_episode(pool, user_id, tmdb_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let effective_last = match (d.last_episode, tracker_last) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let done = match effective_last {
                     Some(last) => progress.iter().any(|p| p.finished && (p.season, p.episode) >= last),
                     None => matches!(current, Some(TitleStatus::Watched | TitleStatus::WaitingEpisode)),
                 };

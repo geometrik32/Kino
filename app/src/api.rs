@@ -3,13 +3,14 @@
 use std::sync::LazyLock;
 
 use kino_core::{
-    ApiError, AuthResponse, CalendarEntry, CatalogRow, ContinueItem, EpisodeRatingUpdate, HistoryEntry, HomeFeed,
-    LoginLink, LoginLinkRequest, LoginLinkStatus, MarkWatched, Me, MediaKind, MediaSegment, PersonDetails, PlayInfo,
-    PlayProbe, PlayProbeRequest, PlayRequest, PreloadItem, PreloadRequest, Progress, ProgressUpdate, RatingUpdate,
-    ReleaseChoice, ReleaseChoiceUpdate, ReleaseList, ResolveReleaseRequest, ResolveReleaseResponse, SearchResults,
-    SearchSourcesSettings, SearchSourcesUpdate, Season, SeasonRatingUpdate, ShelfPage, StatusUpdate, StreamProgress,
-    SyncJoinRequest, SyncJoinResponse, SyncLeaveRequest, TitleDetails, TitleExtras, TitleState, TitleStatus,
-    TracksUpdate, UserPrefs, UserPublicProfile, UserSocialLibrary, VideoScale, WebAppAuthRequest, WidgetAuthRequest,
+    ApiError, AuthResponse, CalendarEntry, CatalogRow, ContinueItem, DismissReleaseAlert, EpisodeRatingUpdate,
+    HistoryEntry, HomeFeed, LoginLink, LoginLinkRequest, LoginLinkStatus, MarkWatched, Me, MediaKind, MediaSegment,
+    PersonDetails, PlayInfo, PlayProbe, PlayProbeRequest, PlayRequest, PreloadItem, PreloadRequest, Progress,
+    ProgressUpdate, RatingUpdate, ReleaseAlert, ReleaseChoice, ReleaseChoiceUpdate, ReleaseList, ResolveReleaseRequest,
+    ResolveReleaseResponse, SearchResults, SearchSourcesSettings, SearchSourcesUpdate, Season, SeasonRatingUpdate,
+    ShelfPage, StatusUpdate, StreamProgress, StreamStartMeta, SyncJoinRequest, SyncJoinResponse, SyncLeaveRequest,
+    TitleDetails, TitleExtras, TitleState, TitleStatus, TracksUpdate, UserPrefs, UserPublicProfile, UserSocialLibrary,
+    VideoScale, WebAppAuthRequest, WidgetAuthRequest,
 };
 use reqwest::{Client, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
@@ -17,6 +18,26 @@ use serde::de::DeserializeOwned;
 use crate::platform;
 
 const TOKEN_KEY: &str = "kino.token";
+const PENDING_PROGRESS_KEY: &str = "kino.pending_progress.v1";
+
+type ExitFlushFn = Box<dyn Fn()>;
+thread_local! {
+    static EXIT_FLUSH_HOOK: std::cell::RefCell<Option<ExitFlushFn>> = std::cell::RefCell::new(None);
+}
+
+pub fn set_exit_flush_hook(hook: Option<ExitFlushFn>) {
+    EXIT_FLUSH_HOOK.with(|slot| {
+        *slot.borrow_mut() = hook;
+    });
+}
+
+#[cfg_attr(not(all(feature = "desktop", not(feature = "mobile"))), allow(dead_code))]
+pub fn run_exit_flush_hook() {
+    let hook = EXIT_FLUSH_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(f) = hook {
+        f();
+    }
+}
 #[cfg(target_arch = "wasm32")]
 const RELOADED_WEB_ASSET_KEY: &str = "kino.web_reloaded_to";
 
@@ -230,7 +251,27 @@ pub async fn logout(token: &str) -> Result<(), Failure> {
 }
 
 pub async fn continue_watching(token: &str) -> Result<Vec<ContinueItem>, Failure> {
+    flush_pending_progress(token).await;
     get("/api/continue", token).await
+}
+
+pub async fn release_alerts(token: &str) -> Result<Vec<ReleaseAlert>, Failure> {
+    get("/api/release-alerts", token).await
+}
+
+pub async fn dismiss_release_alert(token: &str, req: &DismissReleaseAlert) -> Result<(), Failure> {
+    send("POST", "/api/release-alerts/dismiss", token, Some(req)).await
+}
+
+pub async fn stream_start_meta(url_or_path: &str) -> Result<StreamStartMeta, Failure> {
+    let full = if url_or_path.starts_with("http://") || url_or_path.starts_with("https://") {
+        url_or_path.to_owned()
+    } else {
+        platform::abs(url_or_path)
+    };
+    let req = with_timeout(CLIENT.get(full), 10);
+    let resp = req.send().await.map_err(Failure::network)?;
+    decode(resp).await
 }
 
 pub async fn hide_continue_title(token: &str, kind: MediaKind, id: i64) -> Result<(), Failure> {
@@ -533,8 +574,171 @@ pub async fn segments(
     get(&path, token).await
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn pending_progress_file_path() -> std::path::PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return std::path::PathBuf::from(local)
+            .join("Orel Kino")
+            .join("pending_progress.json");
+    }
+    std::env::temp_dir().join("orel_kino_pending_progress.json")
+}
+
+static PENDING_MEM: LazyLock<std::sync::Mutex<Vec<ProgressUpdate>>> =
+    LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+fn same_progress_slot(a: &ProgressUpdate, b: &ProgressUpdate) -> bool {
+    a.kind == b.kind && a.tmdb_id == b.tmdb_id && a.season == b.season && a.episode == b.episode
+}
+
+fn persist_pending_snapshot(list: &[ProgressUpdate]) {
+    if list.is_empty() {
+        platform::storage_remove(PENDING_PROGRESS_KEY);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = std::fs::remove_file(pending_progress_file_path());
+        }
+        return;
+    }
+    if let Ok(json) = serde_json::to_string(list) {
+        platform::storage_set(PENDING_PROGRESS_KEY, &json);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = pending_progress_file_path();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
+/// Synchronously records a progress update locally so even an abrupt app close,
+/// phone background kill, or dropped connection never loses the viewer's timestamp.
+pub fn queue_pending_progress(u: &ProgressUpdate) {
+    if !u.position_sec.is_finite() || u.position_sec < 0.0 || !u.duration_sec.is_finite() || u.duration_sec <= 0.0 {
+        return;
+    }
+    let snapshot = if let Ok(mut list) = PENDING_MEM.lock() {
+        if let Some(existing) = list.iter_mut().find(|item| same_progress_slot(item, u)) {
+            let add_watched = u.watched_sec.unwrap_or(0.0);
+            let prev_watched = existing.watched_sec.unwrap_or(0.0);
+            *existing = u.clone();
+            let combined = prev_watched.max(add_watched);
+            existing.watched_sec = (combined > 0.0).then_some(combined);
+        } else {
+            if list.len() >= 24 {
+                list.remove(0);
+            }
+            list.push(u.clone());
+        }
+        list.clone()
+    } else {
+        return;
+    };
+    persist_pending_snapshot(&snapshot);
+}
+
+fn clear_pending_slot(u: &ProgressUpdate) {
+    let snapshot = if let Ok(mut list) = PENDING_MEM.lock() {
+        let before = list.len();
+        list.retain(|item| !same_progress_slot(item, u));
+        if list.len() == before {
+            return;
+        }
+        list.clone()
+    } else {
+        return;
+    };
+    persist_pending_snapshot(&snapshot);
+}
+
+/// Fires a browser `keepalive: true` request (on WebAssembly) or detached background save (on native)
+/// alongside synchronous local storage persistence for minimize / tab close / window close events.
+pub fn save_progress_urgent(token: &str, u: &ProgressUpdate) {
+    queue_pending_progress(u);
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let (Ok(url), Ok(tok), Ok(body)) = (
+            serde_json::to_string(&platform::abs("/api/progress")),
+            serde_json::to_string(&format!("Bearer {token}")),
+            serde_json::to_string(u),
+        ) {
+            if let Ok(body_str) = serde_json::to_string(&body) {
+                let js = format!(
+                    "try {{ fetch({url}, {{ method: 'PUT', headers: {{ 'Content-Type': 'application/json', 'Authorization': {tok} }}, body: {body_str}, keepalive: true }}).catch(function(){{}}); }} catch(e) {{}}"
+                );
+                let _ = dioxus::document::eval(&js);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let token = token.to_owned();
+        let u = u.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = save_progress(&token, &u).await;
+            });
+        }
+    }
+}
+
+/// Flushes any unsent progress updates from previous sessions or offline periods.
+pub async fn flush_pending_progress(token: &str) {
+    let mut merged: Vec<ProgressUpdate> = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(raw) = std::fs::read_to_string(pending_progress_file_path()) {
+            if let Ok(items) = serde_json::from_str::<Vec<ProgressUpdate>>(&raw) {
+                merged.extend(items);
+            }
+        }
+    }
+    if let Some(raw) = platform::storage_get(PENDING_PROGRESS_KEY).await {
+        if let Ok(items) = serde_json::from_str::<Vec<ProgressUpdate>>(&raw) {
+            for item in items {
+                if let Some(ex) = merged.iter_mut().find(|m| same_progress_slot(m, &item)) {
+                    *ex = item;
+                } else {
+                    merged.push(item);
+                }
+            }
+        }
+    }
+    if let Ok(mem) = PENDING_MEM.lock() {
+        for item in mem.iter() {
+            if let Some(ex) = merged.iter_mut().find(|m| same_progress_slot(m, item)) {
+                *ex = item.clone();
+            } else {
+                merged.push(item.clone());
+            }
+        }
+    }
+    if merged.is_empty() {
+        return;
+    }
+    let mut remaining = Vec::new();
+    for item in merged {
+        match send_timeout::<Progress>("PUT", "/api/progress", token, Some(&item), Some(6)).await {
+            Ok(_) => {}
+            Err(f) if f.code == "network" => remaining.push(item),
+            Err(_) => {}
+        }
+    }
+    if let Ok(mut mem) = PENDING_MEM.lock() {
+        *mem = remaining.clone();
+    }
+    persist_pending_snapshot(&remaining);
+}
+
 pub async fn save_progress(token: &str, u: &ProgressUpdate) -> Result<Progress, Failure> {
-    send("PUT", "/api/progress", token, Some(u)).await
+    queue_pending_progress(u);
+    let res: Result<Progress, Failure> = send("PUT", "/api/progress", token, Some(u)).await;
+    if res.is_ok() {
+        clear_pending_slot(u);
+    }
+    res
 }
 
 pub async fn set_tracks(token: &str, kind: MediaKind, id: i64, t: &TracksUpdate) -> Result<TitleState, Failure> {

@@ -19,9 +19,12 @@ pub struct StreamClaims {
     /// Path inside the download folder when the file was preloaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p: Option<String>,
-    /// The video is H.264 and can be copied when re-packing.
+    /// The video is H.264 (<=1080p) and can be copied when re-packing.
     #[serde(default)]
     pub v: bool,
+    /// Video exceeds 1080p (e.g. 4K/1440p) and should be scaled down to 1080p when transcoded.
+    #[serde(default)]
+    pub d: bool,
 }
 
 /// A key of its own, so a stream link can never pass as a session token.
@@ -64,6 +67,7 @@ mod tests {
             exp: (now + chrono::Duration::hours(1)).timestamp(),
             p: None,
             v: false,
+            d: false,
         };
         let t = issue(SECRET, &c);
         assert_eq!(verify(SECRET, &t, now), Some(c));

@@ -10,6 +10,7 @@ pub mod error;
 pub mod jobs;
 pub mod play;
 mod popular_movies;
+pub mod release_alerts;
 pub mod segments;
 pub mod session;
 pub mod social;

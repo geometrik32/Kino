@@ -726,6 +726,11 @@ async fn main() -> anyhow::Result<()> {
                         ready: true,
                         buffering: false,
                         same_account: true,
+                        native: false,
+                        rtt_ms: Some(18),
+                        buffered_sec: Some(24.0),
+                        backgrounded: false,
+                        weakest_link: false,
                     },
                     kino_core::SyncMemberInfo {
                         client_id: "phone-2".into(),
@@ -733,6 +738,11 @@ async fn main() -> anyhow::Result<()> {
                         ready: true,
                         buffering: false,
                         same_account: true,
+                        native: true,
+                        rtt_ms: Some(42),
+                        buffered_sec: Some(15.0),
+                        backgrounded: false,
+                        weakest_link: true,
                     },
                 ],
                 ..player.clone()

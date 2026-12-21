@@ -62,7 +62,9 @@ const RESUME_MATCH_TOLERANCE_SEC: f64 = 120.0;
 const READY_MATCH_TOLERANCE_SECS: u64 = 2;
 const READY_PREFIX_TARGET_SECS: u64 = 30;
 const MIN_REMAINING_FOR_READY_SECS: f64 = 45.0;
+#[allow(dead_code)]
 const CAPTURE_DEBOUNCE: Duration = Duration::from_secs(8);
+#[allow(dead_code)]
 const PROGRESS_ACTIVE_WINDOW: Duration = Duration::from_secs(15);
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(12 * 3600);
 const PROBE_CACHE_MAX: usize = 128;
@@ -855,39 +857,9 @@ impl PauseCache {
         }
     }
 
-    /// Triggers an immediate pause-cache capture when the user explicitly closes the player.
-    pub fn on_player_leave(&self, user_id: i64, kind: MediaKind, tmdb_id: i64, position_sec: f64) {
-        if !self.is_enabled() {
-            return;
-        }
-        let target = {
-            let mut guard = self.inner.contexts.lock().unwrap_or_else(|e| e.into_inner());
-            let best_key = guard
-                .iter()
-                .filter(|(_, c)| c.key.user_id == user_id && c.kind == kind && c.tmdb_id == tmdb_id)
-                .max_by_key(|(_, c)| (c.open_streams > 0, c.last_active_at))
-                .map(|(k, _)| k.clone());
-            best_key.and_then(|k| {
-                let ctx = guard.get_mut(&k)?;
-                if ctx.last_duration_sec > 0.0 && position_sec >= ctx.last_duration_sec * FINISHED_RATIO {
-                    return None;
-                }
-                if position_sec >= MIN_PAUSE_POSITION_SEC {
-                    ctx.last_position_sec = position_sec;
-                }
-                ctx.leave_requested = true;
-                ctx.capture_gen = ctx.capture_gen.wrapping_add(1);
-                Some((k, ctx.capture_gen))
-            })
-        };
-        if let Some((key, gen)) = target {
-            let cache = self.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                cache.capture_if_eligible(key, gen).await;
-            });
-        }
-    }
+    /// SSD pause-cache capture is disabled to prevent SSD wear from repeated 55–145 MiB writes on pauses;
+    /// TorrServer's 192 MiB RAM cache and the shared room RAM ring buffer serve live streams directly from memory.
+    pub fn on_player_leave(&self, _user_id: i64, _kind: MediaKind, _tmdb_id: i64, _position_sec: f64) {}
 
     /// Evicts all pause-cache entries for a user's title (e.g. when marked Watched or Dropped).
     pub async fn evict_title(&self, user_id: i64, kind: MediaKind, tmdb_id: i64) {
@@ -925,33 +897,8 @@ impl PauseCache {
         }
     }
 
-    /// Called when an `ffmpeg` transcoded stream stalls on client read (user paused in browser).
-    pub fn on_transcode_stalled(&self, key: &CacheKey) {
-        if !self.is_enabled() {
-            return;
-        }
-        let gen = {
-            let mut guard = self.inner.contexts.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ctx) = guard.get_mut(key) else {
-                return;
-            };
-            // Ignore brief TCP backpressure while the player is still actively playing from its RAM buffer.
-            if ctx
-                .last_progress_moved_at
-                .is_some_and(|t| t.elapsed() < PROGRESS_ACTIVE_WINDOW)
-            {
-                return;
-            }
-            ctx.transcode_stalled = true;
-            ctx.capture_gen = ctx.capture_gen.wrapping_add(1);
-            ctx.capture_gen
-        };
-        let cache = self.clone();
-        let key = key.clone();
-        tokio::spawn(async move {
-            cache.capture_if_eligible(key, gen).await;
-        });
-    }
+    /// SSD pause-cache capture on pause/stall is disabled to prevent SSD wear.
+    pub fn on_transcode_stalled(&self, _key: &CacheKey) {}
 
     fn on_stream_open(&self, key: &CacheKey) {
         let mut guard = self.inner.contexts.lock().unwrap_or_else(|e| e.into_inner());
@@ -975,25 +922,14 @@ impl PauseCache {
     }
 
     fn on_stream_close(&self, key: &CacheKey) {
-        let gen = {
-            let mut guard = self.inner.contexts.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ctx) = guard.get_mut(key) else {
-                return;
-            };
+        let mut guard = self.inner.contexts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctx) = guard.get_mut(key) {
             ctx.open_streams = ctx.open_streams.saturating_sub(1);
-            if ctx.open_streams > 0 {
-                return;
-            }
             ctx.capture_gen = ctx.capture_gen.wrapping_add(1);
-            ctx.capture_gen
-        };
-        let cache = self.clone();
-        let key = key.clone();
-        tokio::spawn(async move {
-            cache.debounced_capture(key, gen).await;
-        });
+        }
     }
 
+    #[allow(dead_code)]
     async fn debounced_capture(&self, key: CacheKey, gen: u64) {
         tokio::time::sleep(CAPTURE_DEBOUNCE).await;
         // Wait while the client is still advancing through its own RAM buffer without HTTP reads.
@@ -1017,6 +953,7 @@ impl PauseCache {
         self.capture_if_eligible(key, gen).await;
     }
 
+    #[allow(dead_code)]
     async fn capture_if_eligible(&self, key: CacheKey, gen: u64) {
         let ctx = {
             let guard = self.inner.contexts.lock().unwrap_or_else(|e| e.into_inner());
@@ -2875,33 +2812,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_player_leave_triggers_immediate_capture() {
+    async fn on_player_leave_skips_ssd_writes_to_protect_disk() {
         let dir = temp_dir("leave_capture");
         let cache = PauseCache::new(Some(dir.clone()), 5120, 72);
         let hash = "3".repeat(40);
-        let full_data: Vec<u8> = (0..1024usize).map(|i| (i % 241) as u8).collect();
-        let full_for_ts = full_data.clone();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ts_url = format!("http://{}", listener.local_addr().unwrap());
-        let app = Router::new().route(
-            "/stream/video",
-            get(move |headers: HeaderMap| {
-                let data = full_for_ts.clone();
-                async move {
-                    let rng = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-                    let (_, s, e) = parse_range(rng, data.len() as u64).unwrap();
-                    (
-                        StatusCode::PARTIAL_CONTENT,
-                        [(header::CONTENT_RANGE, format!("bytes {s}-{e}/{}", data.len()))],
-                        data[s as usize..=e as usize].to_vec(),
-                    )
-                }
-            }),
-        );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let ts = TorrServer::new(&ts_url, None);
-
+        let ts = TorrServer::new("http://127.0.0.1:9", None);
         let src = Source {
             key: hash.clone(),
             infohash: Some(hash.clone()),
@@ -2913,7 +2828,7 @@ mod tests {
         let file = FileEntry {
             index: 1,
             path: "Leave.Test.mkv".into(),
-            length: full_data.len() as u64,
+            length: 1024,
         };
         let probe = Probe {
             duration: Some(1200.0),
@@ -2937,9 +2852,7 @@ mod tests {
             "kino-test-no-ffmpeg".into(),
         );
         cache.on_player_leave(8, MediaKind::Movie, 77, 350.0);
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        let hit = cache.lookup_for_play(8, &hash, 0, 0, 350);
-        assert!(hit.is_some());
+        assert!(cache.lookup_for_play(8, &hash, 0, 0, 350).is_none());
 
         let _ = std::fs::remove_dir_all(dir);
     }

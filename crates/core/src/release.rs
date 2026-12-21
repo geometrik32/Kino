@@ -647,6 +647,10 @@ pub const NEXT_PROMPT_END_RATIO: f64 = 0.03;
 pub const NEXT_PROMPT_MIN_SEC: f64 = 5.0;
 /// Seconds before a known credits (`Outro`) start when "Next episode" banner appears.
 pub const NEXT_CREDITS_LEAD_SEC: f64 = 5.0;
+/// Seconds before a known credits (`Outro`) start when background preparation of the next episode begins.
+pub const NEXT_PREFETCH_CREDITS_LEAD_SEC: f64 = 60.0;
+/// Fallback lead time (3.5 minutes) before the end of an episode when no credits (`Outro`) timestamp is known.
+pub const NEXT_PREFETCH_FALLBACK_LEAD_SEC: f64 = 210.0;
 
 /// Playback timestamp (seconds) from which the "Next episode" prompt should appear.
 /// Uses the known credits start (`Outro`) with a brief lead time, or falls back to
@@ -668,6 +672,29 @@ pub fn next_prompt_start(duration: f64, segments: &[MediaSegment]) -> Option<f64
         .max(NEXT_PROMPT_MIN_SEC)
         .min(duration * 0.25);
     Some((duration - lead).max(duration * 0.50))
+}
+
+/// Playback timestamp (seconds) from which background preparation of the next episode should begin.
+/// Starts [`NEXT_PREFETCH_CREDITS_LEAD_SEC`] (60s) before `Outro` when credits are known, or
+/// [`NEXT_PREFETCH_FALLBACK_LEAD_SEC`] (3.5 min) before the end of the episode otherwise.
+pub fn next_prefetch_start(duration: f64, segments: &[MediaSegment]) -> Option<f64> {
+    if !duration.is_finite() || duration <= 20.0 {
+        return None;
+    }
+    if let Some(outro) = segments.iter().find(|s| {
+        s.kind == SegmentKind::Outro
+            && s.start_sec.is_finite()
+            && s.start_sec > duration * 0.45
+            && s.start_sec < duration - 2.0
+    }) {
+        let start =
+            (outro.start_sec - NEXT_PREFETCH_CREDITS_LEAD_SEC).clamp(duration * 0.40, duration - NEXT_PROMPT_MIN_SEC);
+        return Some(start);
+    }
+    let lead = NEXT_PREFETCH_FALLBACK_LEAD_SEC
+        .min(duration * 0.30)
+        .max(NEXT_PROMPT_MIN_SEC);
+    Some((duration - lead).max(duration * 0.45))
 }
 
 /// Returns the intro/recap (or skippable outro) segment currently active at playback position `pos`.
@@ -736,6 +763,15 @@ pub struct PlayProbe {
     pub subtitle_track: Option<i32>,
 }
 
+/// Exact source timestamp metadata for a transcoded stream start (`GET /api/stream/{token}/meta`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamStartMeta {
+    pub requested_start_sec: u64,
+    pub actual_start_sec: f64,
+    #[serde(default)]
+    pub shared: bool,
+}
+
 impl PlayInfo {
     /// Whether the client can play the file as it is with this audio track.
     pub fn plays_directly(&self, audio: Option<i32>) -> bool {
@@ -755,12 +791,33 @@ impl PlayInfo {
 
     /// Re-encoded stream with this audio track, starting at second `start`.
     pub fn transcoded_url(&self, audio: Option<i32>, start: f64) -> String {
-        format!(
-            "{}?audio={}&start={}",
-            self.stream,
-            audio.unwrap_or(0),
-            start.max(0.0).floor() as i64
-        )
+        self.shared_transcoded_url(audio, start, None)
+    }
+
+    /// Re-encoded stream optionally bound to a shared Watch Party room buffer (`room_id`).
+    pub fn shared_transcoded_url(&self, audio: Option<i32>, start: f64, room_id: Option<&str>) -> String {
+        let start_int = start.max(0.0).floor() as i64;
+        match room_id.filter(|r| !r.is_empty()) {
+            Some(room) => format!(
+                "{}?audio={}&start={start_int}&room={room}",
+                self.stream,
+                audio.unwrap_or(0)
+            ),
+            None => format!("{}?audio={}&start={start_int}", self.stream, audio.unwrap_or(0)),
+        }
+    }
+
+    /// Endpoint returning the exact source keyframe timestamp (`actual_start_sec`) of a transcoded stream.
+    pub fn transcoded_meta_url(&self, audio: Option<i32>, start: f64, room_id: Option<&str>) -> String {
+        let start_int = start.max(0.0).floor() as i64;
+        match room_id.filter(|r| !r.is_empty()) {
+            Some(room) => format!(
+                "{}/meta?audio={}&start={start_int}&room={room}",
+                self.stream,
+                audio.unwrap_or(0)
+            ),
+            None => format!("{}/meta?audio={}&start={start_int}", self.stream, audio.unwrap_or(0)),
+        }
     }
 
     /// WebVTT URL of a subtitle track; `start` must match the video's (0 when direct).

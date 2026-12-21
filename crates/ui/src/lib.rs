@@ -12,8 +12,8 @@ use dioxus::html::{geometry::PixelsVector2D, MountedData, ScrollBehavior};
 use dioxus::prelude::*;
 use kino_core::{
     clock, episode_code, format_rating_short, image_url, rating_description, CastMember, ContinueItem, EpisodeRating,
-    HomeFeed, ImageSize, MediaKind, PeerBadge, PersonDetails, PreloadItem, PreloadState, Progress, RewatchMode,
-    SearchResults, Season, SeasonRating, TitleDetails, TitleExtras, TitleStatus, TitleSummary, WatchParty,
+    HomeFeed, ImageSize, MediaKind, PeerBadge, PersonDetails, PreloadItem, PreloadState, Progress, ReleaseAlert,
+    RewatchMode, SearchResults, Season, SeasonRating, TitleDetails, TitleExtras, TitleStatus, TitleSummary, WatchParty,
 };
 
 /// The stylesheet all components rely on.
@@ -882,6 +882,130 @@ pub fn WatchPartyCard(party: WatchParty, on_join: EventHandler<WatchParty>) -> E
                     r#type: "button",
                     onclick: move |_| on_join.call(party.clone()),
                     "{title}"
+                }
+            }
+        }
+    }
+}
+
+/// Newly available movie or series episode alert card in the 16:9 backdrop frame style.
+#[component]
+pub fn ReleaseAlertCard(
+    alert: ReleaseAlert,
+    on_play: EventHandler<ReleaseAlert>,
+    on_dismiss: EventHandler<ReleaseAlert>,
+    #[props(default)] on_open: Option<EventHandler<(MediaKind, i64)>>,
+) -> Element {
+    let tip = use_tip();
+    let title = alert.title.as_ref().map(|t| t.title.clone()).unwrap_or_else(|| {
+        if alert.kind == MediaKind::Tv {
+            "Сериал".into()
+        } else {
+            "Фильм".into()
+        }
+    });
+    let bg = match alert.title.as_ref() {
+        Some(t) => backdrop_style(t),
+        None => format!("background-image: {}", fallback_bg(alert.tmdb_id)),
+    };
+    let badge_txt = if !alert.badge.trim().is_empty() {
+        alert.badge.clone()
+    } else if alert.kind == MediaKind::Tv && alert.season > 0 && alert.episode > 0 {
+        format!("Релиз · {}", episode_code(alert.season, alert.episode))
+    } else {
+        "Релиз".to_owned()
+    };
+    let (kind, tmdb_id) = (alert.kind, alert.tmdb_id);
+    let href = title_href(kind, tmdb_id);
+    let a_play = alert.clone();
+    let a_play_title = alert.clone();
+    let a_dismiss = alert.clone();
+    let meta = alert.release_meta.clone();
+    rsx! {
+        div { class: "cw-card ra-card",
+            div { class: "cw-thumb",
+                a {
+                    class: "cw-thumb-link",
+                    href: "{href}",
+                    onclick: move |e: Event<MouseData>| {
+                        if is_plain_primary_click(&e) {
+                            e.prevent_default();
+                            on_play.call(a_play.clone());
+                        }
+                    },
+                    onauxclick: handle_aux_click,
+                    div { class: "cw-bg", style: "{bg}" }
+                    div { class: "cw-scrim" }
+                    div { class: "wp-top-host",
+                        span { class: "ra-badge",
+                            span { class: "ra-dot" }
+                            span { "{badge_txt}" }
+                        }
+                    }
+                    div { class: "cw-overlay-meta",
+                        if let Some(m) = &meta {
+                            span { class: "cw-time-pill", "{m}" }
+                        } else {
+                            span {}
+                        }
+                        span { class: "wp-join-pill", "Смотреть" }
+                    }
+                }
+                div { class: "cw-top-acts",
+                    if let Some(open_cb) = on_open {
+                        a {
+                            class: "glass-circle",
+                            href: "{href}",
+                            "aria-label": "Открыть страницу",
+                            onmounted: move |e| tip.mount(0, e.data()),
+                            onmouseenter: move |_| tip.show(0, "Открыть страницу"),
+                            onmouseleave: move |_| tip.hide(0),
+                            onmousedown: move |_| tip.hide(0),
+                            onclick: move |e: Event<MouseData>| {
+                                tip.hide(0);
+                                e.stop_propagation();
+                                if is_plain_primary_click(&e) {
+                                    e.prevent_default();
+                                    open_cb.call((kind, tmdb_id));
+                                }
+                            },
+                            onauxclick: handle_aux_click,
+                            Icon { svg: icons::INFO, class: "ic sm" }
+                        }
+                    }
+                    button {
+                        class: "glass-circle",
+                        r#type: "button",
+                        "aria-label": "Скрыть уведомление",
+                        onmounted: move |e| tip.mount(1, e.data()),
+                        onmouseenter: move |_| tip.show(1, "Скрыть уведомление"),
+                        onmouseleave: move |_| tip.hide(1),
+                        onmousedown: move |_| tip.hide(1),
+                        onclick: move |e| {
+                            tip.hide(1);
+                            e.stop_propagation();
+                            on_dismiss.call(a_dismiss.clone());
+                        },
+                        Icon { svg: icons::CLOSE, class: "ic sm" }
+                    }
+                }
+            }
+            div { class: "cw-foot",
+                a {
+                    class: "cw-title",
+                    href: "{href}",
+                    onclick: move |e: Event<MouseData>| {
+                        if is_plain_primary_click(&e) {
+                            e.prevent_default();
+                            if let Some(open_cb) = on_open {
+                                open_cb.call((kind, tmdb_id));
+                            } else {
+                                on_play.call(a_play_title.clone());
+                            }
+                        }
+                    },
+                    onauxclick: handle_aux_click,
+                    ScrollTitle { title, class: "cw-title-scroll".to_owned() }
                 }
             }
         }

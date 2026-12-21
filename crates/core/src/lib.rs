@@ -112,6 +112,42 @@ pub struct ContinueItem {
     pub stale: bool,
 }
 
+/// A newly available movie or TV episode verified against tracker quality rules,
+/// surfaced on the Home screen until watched or dismissed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReleaseAlert {
+    pub kind: MediaKind,
+    pub tmdb_id: i64,
+    /// 0 for movies.
+    #[serde(default)]
+    pub season: i32,
+    /// 0 for movies.
+    #[serde(default)]
+    pub episode: i32,
+    /// Short badge label such as `"Релиз"` or `"Релиз · S02E08"`.
+    pub badge: String,
+    /// Quality & voice summary, e.g. `"1080p · LE-Production"`.
+    #[serde(default)]
+    pub release_meta: Option<String>,
+    /// Matched release infohash when known.
+    #[serde(default)]
+    pub infohash: Option<String>,
+    #[serde(default)]
+    pub title: Option<TitleSummary>,
+    pub detected_at: DateTime<Utc>,
+}
+
+/// Body of `POST /api/release-alerts/dismiss`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DismissReleaseAlert {
+    pub kind: MediaKind,
+    pub tmdb_id: i64,
+    #[serde(default)]
+    pub season: i32,
+    #[serde(default)]
+    pub episode: i32,
+}
+
 /// An entry of the "Want to watch" list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WatchlistItem {

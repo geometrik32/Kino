@@ -55,7 +55,8 @@ class MainActivity : WryActivity() {
         private const val TAG = "KinoExo"
         private const val DARK_BAR_COLOR = 0xFF0E1621.toInt()
         private const val NO_VIDEO_FRAME_TIMEOUT_MS = 12_000L
-        private const val MAX_IO_RETRIES = 2
+        private const val MAX_IO_RETRIES = 5
+        private const val IDLE_REOPEN_THRESHOLD_MS = 20_000L
     }
 
     private var mWebViewRef: WebView? = null
@@ -94,6 +95,8 @@ class MainActivity : WryActivity() {
     private var pendingAudioIdx: Int = -1
     private var pendingSubIdx: Int = -1
     private var ioRetryCount: Int = 0
+    private var currentStreamUrl: String = ""
+    private var stoppedAtElapsedMs: Long = 0L
     private var userVolume: Float = 1.0f
     private var userMuted: Boolean = false
     @Volatile private var videoScaleMode: Int = 0
@@ -268,6 +271,28 @@ class MainActivity : WryActivity() {
 
     override fun onStart() {
         super.onStart()
+        val idleMs = if (stoppedAtElapsedMs > 0L) {
+            (SystemClock.elapsedRealtime() - stoppedAtElapsedMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        stoppedAtElapsedMs = 0L
+        ioRetryCount = 0
+        player?.let { exo ->
+            if (currentStreamUrl.isNotEmpty() && exo.mediaItemCount > 0 &&
+                (idleMs >= IDLE_REOPEN_THRESHOLD_MS || exo.playbackState == Player.STATE_IDLE || hasError)
+            ) {
+                val resumeMs = lastKnownPosMs.coerceAtLeast(0L)
+                Log.i(TAG, "Refreshing ExoPlayer HTTP stream after ${idleMs}ms in background at ${resumeMs}ms")
+                hasError = false
+                isEnded = false
+                exo.setMediaItem(MediaItem.fromUri(currentStreamUrl), resumeMs)
+                exo.playWhenReady = false
+                isPaused = true
+                exo.prepare()
+                applyTrackSelections(exo)
+            }
+        }
         if (player != null && !tickerRunning) {
             tickerRunning = true
             mainHandler.post(tickRunnable)
@@ -276,6 +301,7 @@ class MainActivity : WryActivity() {
 
     override fun onStop() {
         super.onStop()
+        stoppedAtElapsedMs = SystemClock.elapsedRealtime()
         tickerRunning = false
         mainHandler.removeCallbacks(tickRunnable)
         player?.let { exo ->
@@ -283,6 +309,7 @@ class MainActivity : WryActivity() {
             if (exo.playWhenReady) {
                 exo.pause()
             }
+            isPaused = true
         }
     }
 
@@ -513,6 +540,7 @@ class MainActivity : WryActivity() {
                     }
                     Player.STATE_READY -> {
                         mainHandler.removeCallbacks(bufferingRunnable)
+                        ioRetryCount = 0
                         val videoGroups = exo.currentTracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
                         if (videoGroups.isNotEmpty() && !exo.currentTracks.isTypeSupported(C.TRACK_TYPE_VIDEO, true)) {
                             Log.w(TAG, "Video track unsupported at READY; falling back to transcode")
@@ -614,19 +642,27 @@ class MainActivity : WryActivity() {
                     val rawResumeMs = exo.currentPosition.coerceAtLeast(0L)
                     val resumeMs = if (rawResumeMs > 0L) rawResumeMs else lastKnownPosMs
                     val wantPlay = exo.playWhenReady
+                    val delayMs = (800L * ioRetryCount).coerceAtMost(3_200L)
                     Log.w(
                         TAG,
-                        "Transient ExoPlayer I/O error (${error.errorCodeName}); retry $ioRetryCount/$MAX_IO_RETRIES at ${resumeMs}ms"
+                        "Transient ExoPlayer I/O error (${error.errorCodeName}); retry $ioRetryCount/$MAX_IO_RETRIES in ${delayMs}ms at ${resumeMs}ms"
                     )
                     isBuffering = true
                     hasError = false
                     mainHandler.postDelayed({
                         val active = player ?: return@postDelayed
                         if (active !== exo || seqAtErr != openSeq || hasError) return@postDelayed
-                        active.seekTo(resumeMs)
-                        active.playWhenReady = wantPlay
-                        active.prepare()
-                    }, 800L)
+                        if (currentStreamUrl.isNotEmpty() && ioRetryCount >= 2) {
+                            active.setMediaItem(MediaItem.fromUri(currentStreamUrl), resumeMs)
+                            active.playWhenReady = wantPlay
+                            active.prepare()
+                            applyTrackSelections(active)
+                        } else {
+                            active.seekTo(resumeMs)
+                            active.playWhenReady = wantPlay
+                            active.prepare()
+                        }
+                    }, delayMs)
                     return
                 }
                 Log.e(TAG, "ExoPlayer error: ${error.errorCodeName}: ${error.message}", error)
@@ -748,6 +784,8 @@ class MainActivity : WryActivity() {
         firstFrameRendered = false
         playbackStartedAtMs = 0L
         ioRetryCount = 0
+        currentStreamUrl = url
+        stoppedAtElapsedMs = 0L
         videoScaleMode = scaleMode
         videoRatio = 0f
         openSeq = seq
@@ -876,6 +914,8 @@ class MainActivity : WryActivity() {
         firstFrameRendered = false
         playbackStartedAtMs = 0L
         ioRetryCount = 0
+        currentStreamUrl = ""
+        stoppedAtElapsedMs = 0L
         openSeq = seq
         runOnUiThread {
             if (seq != openSeq) return@runOnUiThread

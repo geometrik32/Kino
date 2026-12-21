@@ -14,6 +14,10 @@ pub struct Probe {
     pub container: String,
     pub video_codec: Option<String>,
     pub video_pix_fmt: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
     pub audio: Vec<MediaTrack>,
     pub subtitles: Vec<MediaTrack>,
 }
@@ -28,10 +32,17 @@ impl Probe {
         }
     }
 
+    /// True when the video resolution exceeds Full HD (1920x1080), e.g. 1440p or 4K.
+    pub fn exceeds_1080p(&self) -> bool {
+        self.width.unwrap_or(0) > 1920 || self.height.unwrap_or(0) > 1080
+    }
+
     /// Whether a browser plays the file without our help, with the default audio.
     pub fn browser_ok(&self) -> bool {
         let container = self.container.starts_with("mov,mp4");
-        let video = matches!(self.video_codec.as_deref(), Some("h264" | "vp9" | "av1")) && self.video_is_8bit();
+        let video = matches!(self.video_codec.as_deref(), Some("h264" | "vp9" | "av1"))
+            && self.video_is_8bit()
+            && !self.exceeds_1080p();
         let audio = self
             .audio
             .iter()
@@ -41,9 +52,9 @@ impl Probe {
         container && video && audio
     }
 
-    /// Whether the video stream can be copied as it is when re-packing.
+    /// Whether the video stream can be copied as it is when re-packing (8-bit H.264 up to 1080p).
     pub fn video_copyable(&self) -> bool {
-        self.video_codec.as_deref() == Some("h264") && self.video_is_8bit()
+        self.video_codec.as_deref() == Some("h264") && self.video_is_8bit() && !self.exceeds_1080p()
     }
 }
 
@@ -65,6 +76,8 @@ struct RawStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
     pix_fmt: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
     channels: Option<i32>,
     duration: Option<String>,
     #[serde(default)]
@@ -132,6 +145,8 @@ pub fn parse_probe(json: &[u8]) -> Result<Probe, serde_json::Error> {
             Some("video") if p.video_codec.is_none() && st.disposition.get("attached_pic") != Some(&1) => {
                 p.video_codec = Some(codec.clone());
                 p.video_pix_fmt = st.pix_fmt.clone();
+                p.width = st.width;
+                p.height = st.height;
             }
             Some("audio") => {
                 p.audio.push(track(a));
@@ -205,8 +220,22 @@ impl HwAccel {
 
 /// ffmpeg arguments for a browser-friendly fragmented MP4 to stdout.
 pub fn transcode_args(input: &str, start: u64, audio: i32, copy_video: bool, hw: HwAccel) -> Vec<String> {
+    transcode_args_scaled(input, start, audio, copy_video, false, hw)
+}
+
+/// ffmpeg arguments for a browser-friendly fragmented MP4 to stdout, optionally scaling >1080p down to 1080p.
+pub fn transcode_args_scaled(
+    input: &str,
+    start: u64,
+    audio: i32,
+    copy_video: bool,
+    downscale_1080p: bool,
+    hw: HwAccel,
+) -> Vec<String> {
     let seek = (start > 0).then(|| start.to_string());
-    transcode_args_seek(input, seek.as_deref(), audio, copy_video, hw)
+    let mut a = transcode_args_base(input, seek.as_deref(), audio, copy_video, downscale_1080p, hw);
+    a.push("pipe:1".into());
+    a
 }
 
 /// ffmpeg arguments seeking to an arbitrary timestamp string (`"120"` or `"120.500000"`).
@@ -217,7 +246,7 @@ pub fn transcode_args_seek(
     copy_video: bool,
     hw: HwAccel,
 ) -> Vec<String> {
-    let mut a = transcode_args_base(input, seek_ss, audio, copy_video, hw);
+    let mut a = transcode_args_base(input, seek_ss, audio, copy_video, false, hw);
     a.push("pipe:1".into());
     a
 }
@@ -233,9 +262,37 @@ pub fn transcode_prefix_to_file_args(
     out_path: &str,
 ) -> Vec<String> {
     let seek = (start > 0).then(|| start.to_string());
-    let mut a = transcode_args_base(input, seek.as_deref(), audio, copy_video, hw);
+    let mut a = transcode_args_base(input, seek.as_deref(), audio, copy_video, false, hw);
     a.extend(["-t".into(), duration_secs.to_string(), "-y".into(), out_path.into()]);
     a
+}
+
+/// Probes the exact keyframe start timestamp (in seconds) that `-noaccurate_seek -ss start` snaps to
+/// when `copy_video` is true; returns `start as f64` immediately when re-encoding or starting at 0.
+pub async fn resolve_actual_start_sec(ffmpeg_bin: &str, input: &str, start: u64, copy_video: bool) -> f64 {
+    if !copy_video || start == 0 {
+        return start as f64;
+    }
+    let args = probe_start_pts_args(input, start);
+    let Ok(Ok(out)) = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        Command::new(ffmpeg_bin).args(&args).kill_on_drop(true).output(),
+    )
+    .await
+    else {
+        return start as f64;
+    };
+    if !out.status.success() {
+        return start as f64;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .and_then(|l| l.parse::<f64>().ok())
+        .map(|ms| (ms / 1000.0).max(0.0))
+        .filter(|sec| sec.is_finite() && (*sec - start as f64).abs() <= 45.0)
+        .unwrap_or(start as f64)
 }
 
 /// Fast single-frame copy probe outputting the exact snapped source start timestamp in milliseconds.
@@ -267,7 +324,14 @@ pub fn probe_start_pts_args(input: &str, start: u64) -> Vec<String> {
     a
 }
 
-fn transcode_args_base(input: &str, seek_ss: Option<&str>, audio: i32, copy_video: bool, hw: HwAccel) -> Vec<String> {
+fn transcode_args_base(
+    input: &str,
+    seek_ss: Option<&str>,
+    audio: i32,
+    copy_video: bool,
+    downscale_1080p: bool,
+    hw: HwAccel,
+) -> Vec<String> {
     let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
     if is_http(input) {
         a.extend(
@@ -319,28 +383,37 @@ fn transcode_args_base(input: &str, seek_ss: Option<&str>, audio: i32, copy_vide
     } else {
         match hw {
             HwAccel::Qsv => {
+                if downscale_1080p {
+                    a.extend(["-vf", "scale_qsv=w=1920:h=-1:format=nv12"].map(String::from));
+                }
                 a.extend(["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23"].map(String::from))
             }
             HwAccel::Vaapi => {
                 // Works both for hardware-decoded VAAPI surfaces and software-decoded fallback (AV1, MPEG4, 10-bit H.264).
+                let vf = if downscale_1080p {
+                    "format=nv12|vaapi,hwupload,scale_vaapi=w=1920:h=1080:force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12"
+                } else {
+                    "format=nv12|vaapi,hwupload,scale_vaapi=format=nv12"
+                };
+                a.extend(["-vf", vf, "-c:v", "h264_vaapi", "-qp", "23"].map(String::from))
+            }
+            HwAccel::None => {
+                if downscale_1080p {
+                    a.extend(
+                        [
+                            "-vf",
+                            "scale=w=1920:h=1080:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                        ]
+                        .map(String::from),
+                    );
+                }
                 a.extend(
                     [
-                        "-vf",
-                        "format=nv12|vaapi,hwupload,scale_vaapi=format=nv12",
-                        "-c:v",
-                        "h264_vaapi",
-                        "-qp",
-                        "23",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
                     ]
                     .map(String::from),
                 )
             }
-            HwAccel::None => a.extend(
-                [
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-                ]
-                .map(String::from),
-            ),
         }
         a.extend(["-g", "48"].map(String::from));
     }

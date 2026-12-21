@@ -31,10 +31,13 @@ pub struct WatchPartyJoin {
     pub target: WatchPartyTarget,
     pub client_id: String,
     pub device: String,
+    /// True when the joining device plays containers natively (desktop/Android app) rather than via browser `<video>`.
+    #[serde(default)]
+    pub native: bool,
 }
 
 /// One connected device inside a synchronized playback room.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncMemberInfo {
     pub client_id: String,
     pub device: String,
@@ -43,6 +46,21 @@ pub struct SyncMemberInfo {
     /// Whether this device belongs to the account receiving the snapshot.
     #[serde(default = "same_account_by_default")]
     pub same_account: bool,
+    /// Whether this device supports native direct container playback.
+    #[serde(default)]
+    pub native: bool,
+    /// Smoothed round-trip network latency in milliseconds, when measured.
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+    /// Seconds of forward media buffered locally on this device, when reported.
+    #[serde(default)]
+    pub buffered_sec: Option<f32>,
+    /// True while the app/tab on this device is minimized/backgrounded.
+    #[serde(default)]
+    pub backgrounded: bool,
+    /// True when this member is currently pacing the room as the weakest link.
+    #[serde(default)]
+    pub weakest_link: bool,
 }
 
 fn same_account_by_default() -> bool {
@@ -75,6 +93,9 @@ pub struct SyncJoinRequest {
     /// Client's local paused state when reconnecting after a disconnect so pause survives room recreation.
     #[serde(default)]
     pub paused: Option<bool>,
+    /// True when the client is a native app (`mpv`/`ExoPlayer`) rather than a web browser.
+    #[serde(default)]
+    pub native: bool,
 }
 
 /// Answer of `POST /api/sync/join`.
@@ -152,6 +173,21 @@ pub struct SyncState {
     pub updated_by: Option<String>,
     pub event: SyncEventKind,
     pub members: Vec<SyncMemberInfo>,
+    /// True when a multi-viewer room includes a browser/transcoding viewer, requiring all members to share one transcoded stream.
+    #[serde(default)]
+    pub force_transcode: bool,
+    /// Room identifier passed to shared transcoded stream URLs when `force_transcode` is active.
+    #[serde(default)]
+    pub shared_room_id: Option<String>,
+    /// Coordinated server timestamp (ms) at which playback starts/resumes so nearer peers wait out the weakest link's delivery delay.
+    #[serde(default)]
+    pub start_at_server_ms: Option<i64>,
+    /// `client_id` currently selected as the room's weakest link.
+    #[serde(default)]
+    pub weakest_client_id: Option<String>,
+    /// True on pause events so slightly lagging peers play smoothly up to `position_sec` while ahead peers roll back to `position_sec`.
+    #[serde(default)]
+    pub pause_catchup: bool,
 }
 
 /// Messages sent from a player client to the server over WebSocket.
@@ -212,6 +248,20 @@ pub enum SyncClientMsg {
     Ping {
         client_ms: i64,
     },
+    /// Live network RTT, local forward buffer, and transcode mode telemetry for weakest-link pacing.
+    Telemetry {
+        #[serde(default)]
+        rtt_ms: Option<u32>,
+        #[serde(default)]
+        buffered_sec: Option<f32>,
+        #[serde(default)]
+        transcoded: Option<bool>,
+    },
+    /// App/tab minimized to background or restored to foreground.
+    Background {
+        backgrounded: bool,
+        position_sec: f64,
+    },
     /// Clean exit before closing the socket.
     Leave {
         position_sec: f64,
@@ -233,6 +283,10 @@ pub enum SyncServerMsg {
     },
     Error {
         message: String,
+    },
+    /// Room was closed automatically by the server (e.g. paused for more than 30 minutes).
+    RoomClosed {
+        reason: String,
     },
     /// A requested download finished on server disk while a matching player is open.
     PreloadReady {

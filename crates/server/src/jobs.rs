@@ -1048,6 +1048,11 @@ pub fn spawn(state: AppState, every: Duration) {
             {
                 tracing::warn!(%error, "could not prune expired session revocations");
             }
+            match crate::release_alerts::check_all_users(&state).await {
+                Ok(n) if n > 0 => tracing::info!(created = n, "verified release and episode alerts updated"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "verified release alerts sweep failed"),
+            }
             since_check += Duration::from_secs(3600);
             if since_check >= every {
                 since_check = Duration::ZERO;

@@ -476,6 +476,17 @@ html.tg.tg-light:not([data-theme]) .tag.wait { background: #F0E4CC; color: var(-
   background: var(--accent); color: var(--accent-fg);
   font-size: 12px; font-weight: 700; flex: none;
 }
+.ra-badge {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  padding: 4px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 700; color: #0B141B;
+  background: linear-gradient(135deg, #58DAD2 0%, #38C6BD 100%);
+  box-shadow: 0 4px 14px rgba(56, 198, 189, .38);
+}
+.ra-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: none;
+  background: #0B141B; opacity: .82;
+}
 .home-more { margin-top: 26px; display: grid; justify-items: center; gap: 8px; text-align: center; }
 .home-more .small { margin: 0; }
 
@@ -1365,9 +1376,10 @@ html[data-theme="light"] .play-cta-inset-track > div, html.tg.tg-light:not([data
 }
 .player video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
 .player video::cue { background: rgba(0,0,0,.62); font-size: 1.1em; }
-.player.native-video { background: transparent; }
+.player.native-video { background: #000; }
 .p-native-slot { position: absolute; inset: 0; width: 100%; height: 100%; }
 html.native-video, html.native-video body { background: transparent !important; visibility: hidden !important; }
+html.native-video:not(.native-canvas) .player.native-video { background: transparent !important; }
 html.native-canvas, html.native-canvas body, html.native-canvas .player.native-video { background: #000 !important; }
 html.native-video .player.native-video,
 html.native-video .player.native-video *,

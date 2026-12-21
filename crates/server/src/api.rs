@@ -65,12 +65,12 @@ fn client_key(headers: &HeaderMap) -> String {
 }
 use chrono::{FixedOffset, Utc};
 use kino_core::{
-    AuthResponse, CalendarEntry, CatalogRow, ContinueItem, EpisodeRatingUpdate, HistoryEntry, HomeFeed, LoginLink,
-    LoginLinkRequest, LoginLinkStatus, MarkWatched, Me, MediaKind, PersonDetails, PreloadItem, PreloadPhase,
-    PreloadRequest, PreloadState, Progress, ProgressUpdate, RatingUpdate, ReleaseChoice, ReleaseChoiceUpdate, Role,
-    ScaleUpdate, SearchResults, SearchSourcesSettings, SearchSourcesUpdate, Season, SeasonRatingUpdate, ShelfPage,
-    StatusUpdate, TitleDetails, TitleExtras, TitleState, TitleStatus, TitleSummary, TracksUpdate, UserPrefs,
-    UserPublicProfile, UserSocialLibrary, WatchlistItem, WebAppAuthRequest, WidgetAuthRequest,
+    AuthResponse, CalendarEntry, CatalogRow, ContinueItem, DismissReleaseAlert, EpisodeRatingUpdate, HistoryEntry,
+    HomeFeed, LoginLink, LoginLinkRequest, LoginLinkStatus, MarkWatched, Me, MediaKind, PersonDetails, PreloadItem,
+    PreloadPhase, PreloadRequest, PreloadState, Progress, ProgressUpdate, RatingUpdate, ReleaseAlert, ReleaseChoice,
+    ReleaseChoiceUpdate, Role, ScaleUpdate, SearchResults, SearchSourcesSettings, SearchSourcesUpdate, Season,
+    SeasonRatingUpdate, ShelfPage, StatusUpdate, TitleDetails, TitleExtras, TitleState, TitleStatus, TitleSummary,
+    TracksUpdate, UserPrefs, UserPublicProfile, UserSocialLibrary, WatchlistItem, WebAppAuthRequest, WidgetAuthRequest,
 };
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +106,8 @@ pub fn router() -> Router<AppState> {
         .route("/me", get(me))
         .route("/continue", get(continue_watching))
         .route("/continue/{kind}/{tmdb_id}", axum::routing::delete(hide_continue_title))
+        .route("/release-alerts", get(get_release_alerts))
+        .route("/release-alerts/dismiss", post(post_dismiss_release_alert))
         .route("/progress", put(save_progress))
         .route("/progress/{kind}/{tmdb_id}", get(title_progress))
         .route("/release-choice", put(save_release_choice))
@@ -421,6 +423,10 @@ pub async fn persist_progress(state: &AppState, user_id: i64, mut u: ProgressUpd
         p.duration_sec,
         p.finished,
     );
+    if p.finished || p.position_sec >= 60.0 {
+        let _ =
+            crate::release_alerts::dismiss_on_watch(&state.pool, user_id, p.kind, p.tmdb_id, p.season, p.episode).await;
+    }
     if p.kind == MediaKind::Tv {
         userdata::refresh_status(&state.pool, &*state.catalog, user_id, p.kind, p.tmdb_id, true).await?;
     }
@@ -571,6 +577,26 @@ async fn summary_of(state: &AppState, kind: MediaKind, tmdb_id: i64) -> Option<k
     state.catalog.details(kind, tmdb_id).await.ok().map(|d| d.summary)
 }
 
+async fn get_release_alerts(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> Result<Json<Vec<ReleaseAlert>>, AppError> {
+    crate::release_alerts::trigger_background_user_refresh(&state, user.0, false);
+    Ok(Json(crate::release_alerts::list_active_alerts(&state, user.0).await?))
+}
+
+async fn post_dismiss_release_alert(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Json(req): Json<DismissReleaseAlert>,
+) -> Result<StatusCode, AppError> {
+    if req.tmdb_id <= 0 || req.season < 0 || req.episode < 0 {
+        return Err(AppError::bad_request("invalid release alert coordinates"));
+    }
+    crate::release_alerts::dismiss_alert(&state.pool, user.0, &req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn title_state(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -578,6 +604,19 @@ async fn title_state(
 ) -> Result<Json<TitleState>, AppError> {
     let kind = parse_kind(&kind)?;
     let mut st = userdata::get_state(&state.pool, user.0, kind, tmdb_id).await?;
+    if kind == MediaKind::Tv && st.status == Some(TitleStatus::WaitingEpisode) {
+        if let Ok(updated) = userdata::refresh_status(&state.pool, &*state.catalog, user.0, kind, tmdb_id, false).await
+        {
+            st.status = updated;
+        }
+        if st.status == Some(TitleStatus::WaitingEpisode) && state.media.has_indexers() {
+            let bg_state = state.clone();
+            let uid = user.0;
+            tokio::spawn(async move {
+                let _ = crate::release_alerts::check_single_series_for_user(&bg_state, uid, tmdb_id).await;
+            });
+        }
+    }
     st.peers = social::title_peers(
         &state.pool,
         &state.config.session_secret,
@@ -984,6 +1023,14 @@ async fn my_titles(
         Some(s) => Some(TitleStatus::parse(s).ok_or_else(|| AppError::bad_request("unknown status"))?),
     };
     let mut list = userdata::list_states(&state.pool, user.0, status).await?;
+    if list.iter().any(|it| {
+        matches!(
+            it.status,
+            Some(TitleStatus::WaitingEpisode | TitleStatus::WaitingRelease)
+        )
+    }) {
+        crate::release_alerts::trigger_background_user_refresh(&state, user.0, false);
+    }
     let keys: Vec<(usize, MediaKind, i64)> = list
         .iter()
         .enumerate()
@@ -1042,6 +1089,7 @@ async fn post_marks(
             }
         }
         let last = m.episodes.iter().copied().max().unwrap_or(0);
+        let _ = crate::release_alerts::dismiss_on_watch(&state.pool, user.0, m.kind, m.tmdb_id, m.season, last).await;
         after_finished(&state, user.0, m.kind, m.tmdb_id, m.season, last).await?;
     }
     Ok(StatusCode::NO_CONTENT)
@@ -2014,7 +2062,20 @@ async fn catalog_details(
     user: CurrentUser,
     Path((kind, tmdb_id)): Path<(String, i64)>,
 ) -> Result<Json<TitleDetails>, AppError> {
-    let mut details = state.catalog.details(parse_kind(&kind)?, tmdb_id).await?;
+    let parsed_kind = parse_kind(&kind)?;
+    let mut details = state.catalog.details(parsed_kind, tmdb_id).await?;
+    if parsed_kind == MediaKind::Tv {
+        if let Ok(Some(detected)) =
+            crate::release_alerts::highest_detected_tv_episode(&state.pool, user.0, tmdb_id).await
+        {
+            if details.last_episode.is_none_or(|last| detected > last) {
+                details.last_episode = Some(detected);
+            }
+            if let Some(sec) = details.seasons.iter_mut().find(|s| s.number == detected.0) {
+                sec.episode_count = sec.episode_count.max(detected.1);
+            }
+        }
+    }
     // Whoever opens a new title is likely to press "Смотреть": look for releases meanwhile.
     crate::play::prefetch_releases(&state, user.0, details.clone());
     let mut one = [details.summary.clone()];

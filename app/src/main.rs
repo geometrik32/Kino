@@ -23,17 +23,18 @@ use std::collections::{HashMap, VecDeque};
 
 use dioxus::prelude::*;
 use kino_core::{
-    image_url, normalize_quality_key, AuthResponse, CalendarEntry, CatalogRow, ContinueItem, HistoryEntry,
-    HomeCategory, HomeFeed, ImageSize, MarkWatched, MediaKind, PersonDetails, PreloadItem, PreloadRequest,
-    PreloadState, Progress, ReleaseChoice, ReleaseChoiceUpdate, ResolveReleaseRequest, ResolveReleaseResponse,
-    RewatchMode, SearchResults, SearchSourcesSettings, Season, TitleDetails, TitleExtras, TitleState, TitleStatus,
-    TitleSummary, UserPrefs, UserPublicProfile, UserSocialLibrary, VideoScale, WidgetAuthRequest,
+    image_url, normalize_quality_key, AuthResponse, CalendarEntry, CatalogRow, ContinueItem, DismissReleaseAlert,
+    HistoryEntry, HomeCategory, HomeFeed, ImageSize, MarkWatched, MediaKind, PersonDetails, PreloadItem,
+    PreloadRequest, PreloadState, Progress, ReleaseAlert, ReleaseChoice, ReleaseChoiceUpdate, ResolveReleaseRequest,
+    ResolveReleaseResponse, RewatchMode, SearchResults, SearchSourcesSettings, Season, TitleDetails, TitleExtras,
+    TitleState, TitleStatus, TitleSummary, UserPrefs, UserPublicProfile, UserSocialLibrary, VideoScale,
+    WidgetAuthRequest,
 };
 use kino_ui::{
     icons, play_target, AppUpdateUi, DesktopDragStrip, GridSkeleton, HomeView, Icon, LoginView, MyFilters,
-    MyKindFilter, MySection, MyView, PersonView, PickerPanel, PlayTarget, ProfileView, ReleaseFilter, ReleaseOption,
-    ReleasePicker, ReleaseSort, SearchView, ShelfView, Shell, Tab, Theme, TitleExtrasView, TitleSkeleton, TitleView,
-    UpdateBanner, WatchPartyCard, WindowChrome, WindowControls, FAVICON_URI, STYLE,
+    MyKindFilter, MySection, MyView, PersonView, PickerPanel, PlayTarget, ProfileView, ReleaseAlertCard, ReleaseFilter,
+    ReleaseOption, ReleasePicker, ReleaseSort, ScrollRow, SearchView, ShelfView, Shell, Tab, Theme, TitleExtrasView,
+    TitleSkeleton, TitleView, UpdateBanner, WatchPartyCard, WindowChrome, WindowControls, FAVICON_URI, STYLE,
 };
 
 const FONTS_URL: &str = "https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&display=swap";
@@ -140,6 +141,7 @@ fn use_window_chrome() -> Option<WindowChrome> {
                     platform::video::sync_desktop_host();
                 }
                 WindowEvent::Destroyed | WindowEvent::CloseRequested => {
+                    api::run_exit_flush_hook();
                     platform::video::native_close();
                 }
                 _ => {}
@@ -191,6 +193,7 @@ fn use_window_chrome() -> Option<WindowChrome> {
             w_max.toggle_maximized();
         }),
         on_close: Callback::new(move |_| {
+            api::run_exit_flush_hook();
             w_close.close();
         }),
     })
@@ -1280,29 +1283,31 @@ fn Main(
             Some(active)
         }
     };
-    let open_title = move |kind: MediaKind, id: i64, play: bool| {
-        let url = format!("/?open={}_{id}", kind.as_str());
-        push_view(
-            view,
-            trail,
-            home_category,
-            cache,
-            scroll_req,
-            live_scroll_y,
-            View::Title {
-                kind,
-                id,
-                autoplay: play,
-                season: None,
-                release: None,
-            },
-            Some(&url),
-            true,
-        );
-        if !telegram::is_telegram() {
-            let _ = api::reload_for_web_update(play);
-        }
-    };
+    let open_title_target =
+        move |kind: MediaKind, id: i64, play: bool, season: Option<i32>, release: Option<String>| {
+            let url = format!("/?open={}_{id}", kind.as_str());
+            push_view(
+                view,
+                trail,
+                home_category,
+                cache,
+                scroll_req,
+                live_scroll_y,
+                View::Title {
+                    kind,
+                    id,
+                    autoplay: play,
+                    season,
+                    release,
+                },
+                Some(&url),
+                true,
+            );
+            if !telegram::is_telegram() {
+                let _ = api::reload_for_web_update(play);
+            }
+        };
+    let open_title = move |kind: MediaKind, id: i64, play: bool| open_title_target(kind, id, play, None, None);
     let open = move |t: TitleSummary| open_title(t.kind, t.tmdb_id, false);
     let open_person = move |id: i64| {
         telegram::haptic(telegram::Haptic::Tap);
@@ -1656,6 +1661,11 @@ fn Main(
                                 on_open: open,
                                 on_open_title: move |(k, id)| open_title(k, id, false),
                                 on_play: move |(k, id)| open_title(k, id, true),
+                                on_play_alert: move |alert: ReleaseAlert| {
+                                    telegram::haptic(telegram::Haptic::Tap);
+                                    let season = (alert.kind == MediaKind::Tv && alert.season > 0).then_some(alert.season);
+                                    open_title_target(alert.kind, alert.tmdb_id, true, season, alert.infohash);
+                                },
                                 on_join_party: move |party: kino_core::WatchParty| {
                                     telegram::haptic(telegram::Haptic::Tap);
                                     push_view(view, trail, home_category, cache, scroll_req,
@@ -1843,6 +1853,7 @@ fn Home(
     on_open: EventHandler<TitleSummary>,
     on_open_title: EventHandler<(MediaKind, i64)>,
     on_play: EventHandler<(MediaKind, i64)>,
+    on_play_alert: EventHandler<ReleaseAlert>,
     on_join_party: EventHandler<kino_core::WatchParty>,
     on_open_shelf: EventHandler<(String, String, Option<String>)>,
 ) -> Element {
@@ -1872,15 +1883,35 @@ fn Home(
 
     let mut cont_items_state = use_signal(|| initial_cont);
     let mut watch_parties = use_signal(Vec::<kino_core::WatchParty>::new);
+    let mut release_alerts_state = use_signal(Vec::<ReleaseAlert>::new);
+    let token_alerts = token.clone();
+    let mut alerts_res = use_resource(move || {
+        let t = token_alerts.clone();
+        async move { api::release_alerts(&t).await }
+    });
+    use_effect(move || {
+        if let Some(Ok(items)) = &*alerts_res.read() {
+            release_alerts_state.set(items.clone());
+        }
+    });
     use_future({
         let token = token.clone();
         move || {
             let token = token.clone();
             async move {
+                let mut tick: u32 = 0;
                 loop {
                     let parties = api::watch_parties(&token).await.unwrap_or_default();
                     if *watch_parties.peek() != parties {
                         watch_parties.set(parties);
+                    }
+                    tick = tick.wrapping_add(1);
+                    if tick.is_multiple_of(9) {
+                        if let Ok(alerts) = api::release_alerts(&token).await {
+                            if *release_alerts_state.peek() != alerts {
+                                release_alerts_state.set(alerts);
+                            }
+                        }
                     }
                     platform::sleep(5_000).await;
                 }
@@ -1916,6 +1947,7 @@ fn Home(
         if active {
             cont_res.restart();
             preloaded_res.restart();
+            alerts_res.restart();
         }
     }
 
@@ -2152,6 +2184,8 @@ fn Home(
         });
     }
     let t_hide = token.clone();
+    let t_dismiss_alert = token.clone();
+    let alerts_list = release_alerts_state();
     let mut lb_cat = load_batch.clone();
     let mut lb_more = load_batch;
     rsx! {
@@ -2164,6 +2198,49 @@ fn Home(
                             key: "{party.target.room_id}",
                             party,
                             on_join: on_join_party,
+                        }
+                    }
+                }
+            }
+        }
+        if !alerts_list.is_empty() {
+            section { class: "section continue-section",
+                div { class: "sec-head", h2 { "Новые релизы" } }
+                ScrollRow {
+                    row_class: "row".to_owned(),
+                    items_len: alerts_list.len(),
+                    for alert in alerts_list {
+                        ReleaseAlertCard {
+                            key: "{alert.kind.as_str()}-{alert.tmdb_id}-{alert.season}-{alert.episode}",
+                            alert,
+                            on_play: move |a: ReleaseAlert| on_play_alert.call(a),
+                            on_open: Some(on_open_title),
+                            on_dismiss: {
+                                let t = t_dismiss_alert.clone();
+                                move |a: ReleaseAlert| {
+                                    release_alerts_state.with_mut(|items| {
+                                        items.retain(|it| {
+                                            !(it.kind == a.kind
+                                                && it.tmdb_id == a.tmdb_id
+                                                && it.season == a.season
+                                                && it.episode == a.episode)
+                                        });
+                                    });
+                                    let t = t.clone();
+                                    spawn(async move {
+                                        let _ = api::dismiss_release_alert(
+                                            &t,
+                                            &DismissReleaseAlert {
+                                                kind: a.kind,
+                                                tmdb_id: a.tmdb_id,
+                                                season: a.season,
+                                                episode: a.episode,
+                                            },
+                                        )
+                                        .await;
+                                    });
+                                }
+                            },
                         }
                     }
                 }
@@ -2251,6 +2328,7 @@ fn PartyPlayer(
         target: party.target.clone(),
         client_id: format!("party-{}", platform::random_id()),
         device: platform::device_name(),
+        native: platform::video::supports_native(),
     });
     let mut joined = use_resource({
         let token = token.clone();

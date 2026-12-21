@@ -67,6 +67,8 @@ pub struct Media {
     pub segment_notify: std::sync::Arc<tokio::sync::Notify>,
     /// SSD pause-resume cache for torrent streams (Direct and transcoded).
     pub pause_cache: torrent::pause_cache::PauseCache,
+    /// Shared in-memory 64 MiB x 4 rooms transcode broadcaster for Watch Party rooms.
+    pub shared_streams: torrent::shared_stream::SharedStreamHub,
     /// Live `(speed_bps, dl_phase)` telemetry by lowercase infohash from qBittorrent polling.
     pub preload_telemetry: std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<String, (u64, PreloadPhase)>>>,
     pub(crate) preload_operations: tokio::sync::Mutex<()>,
@@ -164,6 +166,7 @@ impl Media {
             analysis_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             segment_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             pause_cache,
+            shared_streams: torrent::shared_stream::SharedStreamHub::new(),
             preload_telemetry: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             preload_operations: tokio::sync::Mutex::default(),
             dead_releases: std::sync::Mutex::default(),
@@ -251,6 +254,7 @@ pub fn routes() -> Router<AppState> {
             // subtitles included: let any page read them.
             Router::new()
                 .route("/stream/{token}", get(stream))
+                .route("/stream/{token}/meta", get(stream_meta))
                 .route("/stream/{token}/sub/{file}", get(subtitle))
                 .layer(
                     tower_http::cors::CorsLayer::new()
@@ -378,7 +382,7 @@ fn dedup_releases(releases: Vec<ReleaseOption>) -> Vec<ReleaseOption> {
     kept
 }
 
-async fn fetch_release_list(
+pub(crate) async fn fetch_release_list(
     state: &AppState,
     details: &TitleDetails,
     season: Option<i32>,
@@ -1181,6 +1185,7 @@ async fn play(
         exp: (Utc::now() + STREAM_TTL).timestamp(),
         p: preloaded.then(|| file.path.clone()),
         v: probe.video_copyable(),
+        d: probe.exceeds_1080p(),
     };
     let stream = format!("/api/stream/{}", token::issue(&state.config.session_secret, &claims));
 
@@ -1304,6 +1309,7 @@ async fn play_probe(
         preferred_tracks(&state, user.0, req.kind, req.tmdb_id, &probe, preloaded, req.native).await?;
     let updated = StreamClaims {
         v: probe.video_copyable(),
+        d: probe.exceeds_1080p(),
         ..c
     };
     let stream = Some(format!(
@@ -1554,11 +1560,51 @@ pub fn next_episode(d: &TitleDetails, (season, episode): (i32, i32)) -> Option<(
 struct StreamQuery {
     audio: Option<i32>,
     start: Option<u64>,
+    room: Option<String>,
+}
+
+fn sanitize_room_id(raw: Option<&str>) -> Option<&str> {
+    let s = raw?.trim();
+    (!s.is_empty() && s.len() <= 96 && s.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+        .then_some(s)
 }
 
 fn claims(state: &AppState, token: &str) -> Result<StreamClaims, AppError> {
     token::verify(&state.config.session_secret, token, Utc::now())
         .ok_or_else(|| AppError::unauthorized("stream link expired, start playing again"))
+}
+
+/// Returns the exact source timestamp (`actual_start_sec`) of a transcoded stream so clients
+/// account for keyframe snapping (`-noaccurate_seek`) and shared room ring-buffer offsets.
+async fn stream_meta(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Query(q): Query<StreamQuery>,
+) -> Result<Json<kino_core::StreamStartMeta>, AppError> {
+    let c = claims(&state, &token)?;
+    let audio = q.audio.unwrap_or(0).max(0);
+    let start = q.start.unwrap_or(0);
+    let room_id = sanitize_room_id(q.room.as_deref()).unwrap_or("");
+    let input = input_of(&state, &c).await?;
+    let params = torrent::shared_stream::SharedTranscodeParams {
+        room_id,
+        infohash: &c.h,
+        file_index: c.i,
+        input: &input,
+        start_sec: start,
+        audio,
+        copy_video: c.v,
+        downscale_1080p: c.d,
+        hw: state.media.hw,
+        ffmpeg_bin: &state.media.ffmpeg,
+        transcodes_sem: state.media.transcodes.clone(),
+    };
+    let actual_start_sec = state.media.shared_streams.resolve_start_meta(&params).await;
+    Ok(Json(kino_core::StreamStartMeta {
+        requested_start_sec: start,
+        actual_start_sec,
+        shared: !room_id.is_empty(),
+    }))
 }
 
 /// The video: the file as it is (with Range, for seeking), or re-encoded from
@@ -1572,12 +1618,49 @@ async fn stream(
     let c = claims(&state, &token)?;
     let media = &state.media;
     let input = input_of(&state, &c).await?;
-    if q.audio.is_some() || q.start.is_some() {
+    if q.audio.is_some() || q.start.is_some() || q.room.is_some() {
         let audio = q.audio.unwrap_or(0);
         if audio < 0 {
             return Err(AppError::bad_request("audio track index must be >= 0"));
         }
         let start = q.start.unwrap_or(0);
+        if let Some(room_id) = sanitize_room_id(q.room.as_deref()) {
+            let sub = media
+                .shared_streams
+                .subscribe(torrent::shared_stream::SharedTranscodeParams {
+                    room_id,
+                    infohash: &c.h,
+                    file_index: c.i,
+                    input: &input,
+                    start_sec: start,
+                    audio,
+                    copy_video: c.v,
+                    downscale_1080p: c.d,
+                    hw: media.hw,
+                    ffmpeg_bin: &media.ffmpeg,
+                    transcodes_sem: media.transcodes.clone(),
+                })
+                .await
+                .map_err(|msg| unavailable(&msg))?;
+            tracing::info!(
+                user_id = c.uid,
+                room_id,
+                infohash = %c.h,
+                file_index = c.i,
+                audio,
+                requested_start = start,
+                actual_start_sec = sub.actual_start_sec,
+                "serving shared room transcoded stream"
+            );
+            let body =
+                futures_util::stream::unfold(sub.rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+            return Ok((
+                [(header::CONTENT_TYPE, "video/mp4"), (header::CACHE_CONTROL, "no-store")],
+                Body::from_stream(body),
+            )
+                .into_response());
+        }
+
         // Pause-cache only accelerates torrent streams; preloaded files already live on disk.
         let pause_capture = c.p.is_none().then(|| {
             (
@@ -1602,7 +1685,7 @@ async fn stream(
         // Pre-transcoded ready.mp4 splice is disabled to avoid A/V desync at the splice boundary;
         // `input` already uses the local SSD pause-cache HTTP server for fast startup.
 
-        let args = ffmpeg::transcode_args(&input, start, audio, c.v, media.hw);
+        let args = ffmpeg::transcode_args_scaled(&input, start, audio, c.v, c.d, media.hw);
         let mut child = ffmpeg::spawn(&media.ffmpeg, &args).map_err(|e| {
             tracing::error!(error = %e, "ffmpeg did not start");
             unavailable("Перекодирование недоступно")
