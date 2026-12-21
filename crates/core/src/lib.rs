@@ -124,8 +124,11 @@ pub struct ReleaseAlert {
     /// 0 for movies.
     #[serde(default)]
     pub episode: i32,
-    /// Short badge label such as `"Релиз"` or `"Релиз · S02E08"`.
+    /// Short badge label such as `"Релиз"`, `"Релиз · S02E08"`, or `"На торрентах · S02E09"`.
     pub badge: String,
+    /// True when the release appeared on trackers before its official air/release date.
+    #[serde(default)]
+    pub is_early: bool,
     /// Quality & voice summary, e.g. `"1080p · LE-Production"`.
     #[serde(default)]
     pub release_meta: Option<String>,
@@ -1146,6 +1149,15 @@ pub struct CalendarEntry {
     #[serde(default)]
     pub title: Option<TitleSummary>,
     pub status: TitleStatus,
+    /// Availability badge when already verified on trackers (`"На торрентах"` or `"Релиз"`).
+    #[serde(default)]
+    pub release_badge: Option<String>,
+    /// True when the verified tracker release appeared before the official calendar date.
+    #[serde(default)]
+    pub is_early_release: bool,
+    /// Optional quality & voice summary for the verified tracker release.
+    #[serde(default)]
+    pub release_meta: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

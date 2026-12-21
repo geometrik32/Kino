@@ -579,6 +579,11 @@ pub async fn calendar_entries(
         })
         .collect();
 
+    let movie_ids: Vec<i64> = targets
+        .iter()
+        .filter(|(k, _, _)| *k == MediaKind::Movie)
+        .map(|(_, id, _)| *id)
+        .collect();
     let fetched = stream::iter(targets.into_iter().map(|(kind, id, status)| async move {
         let details = catalog.details(kind, id).await.ok();
         (kind, id, status, details)
@@ -586,6 +591,23 @@ pub async fn calendar_entries(
     .buffer_unordered(8)
     .collect::<Vec<_>>()
     .await;
+
+    let alerts = crate::release_alerts::alerts_for_calendar(pool, user_id)
+        .await
+        .unwrap_or_default();
+    let verified_movies: std::collections::HashSet<i64> = if movie_ids.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT tmdb_id FROM verified_movie WHERE has_release = TRUE AND tmdb_id = ANY($1)",
+        )
+        .bind(&movie_ids)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+    };
 
     let mut entries: Vec<CalendarEntry> = Vec::new();
     let mut summaries: Vec<TitleSummary> = Vec::new();
@@ -597,6 +619,17 @@ pub async fn calendar_entries(
                 if let Some(next) = &d.next_episode {
                     if let Some(date) = &next.air_date {
                         if date.as_str() >= today_ymd {
+                            let alert_hit = alerts.get(&(MediaKind::Tv, id, next.season, next.episode));
+                            let is_early_release = alert_hit.is_some() && date.as_str() > today_ymd;
+                            let release_badge = alert_hit.map(|_| {
+                                if is_early_release {
+                                    "На торрентах"
+                                } else {
+                                    "Релиз"
+                                }
+                                .to_owned()
+                            });
+                            let release_meta = alert_hit.and_then(|m| m.clone());
                             summaries.push(d.summary.clone());
                             entries.push(CalendarEntry {
                                 date: date.clone(),
@@ -607,6 +640,9 @@ pub async fn calendar_entries(
                                 episode_name: next.name.clone(),
                                 title: Some(d.summary),
                                 status,
+                                release_badge,
+                                is_early_release,
+                                release_meta,
                             });
                         }
                     }
@@ -623,6 +659,9 @@ pub async fn calendar_entries(
                                 episode_name: None,
                                 title: Some(d.summary),
                                 status,
+                                release_badge: None,
+                                is_early_release: false,
+                                release_meta: None,
                             });
                         }
                     }
@@ -633,6 +672,18 @@ pub async fn calendar_entries(
                     if date.as_str() >= today_ymd
                         && (status == TitleStatus::WaitingRelease || status == TitleStatus::Want)
                     {
+                        let alert_hit = alerts.get(&(MediaKind::Movie, id, 0, 0));
+                        let has_torrent = alert_hit.is_some() || verified_movies.contains(&id);
+                        let is_early_release = has_torrent && date.as_str() > today_ymd;
+                        let release_badge = has_torrent.then(|| {
+                            if is_early_release {
+                                "На торрентах"
+                            } else {
+                                "Релиз"
+                            }
+                            .to_owned()
+                        });
+                        let release_meta = alert_hit.and_then(|m| m.clone());
                         summaries.push(d.summary.clone());
                         entries.push(CalendarEntry {
                             date: date.clone(),
@@ -643,6 +694,9 @@ pub async fn calendar_entries(
                             episode_name: None,
                             title: Some(d.summary),
                             status,
+                            release_badge,
+                            is_early_release,
+                            release_meta,
                         });
                     }
                 }

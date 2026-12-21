@@ -1,12 +1,12 @@
 //! Home-page release & new-episode alerts verified against tracker quality rules.
 //!
-//! - For ongoing TV series (`watching` / `waiting_episode`), prioritizes updates to the
+//! - For waited TV series (`waiting_episode`), prioritizes updates to the
 //!   user's own chosen Russian season-pack release (automatically refreshing its `infohash`
 //!   when a new episode is appended to the pack), and falls back to any other verified
 //!   1080p+ Russian-voiced release if the user's pack has not updated or was abandoned.
 //! - For waited movies (`waiting_release`), verifies that a proper 1080p+ Russian-voiced
 //!   non-camrip single-movie release with enough seeders is actually available on trackers
-//!   before surfacing a `"Релиз"` card on the Home page.
+//!   before surfacing a `"Релиз"` / `"На торрентах"` card in «Продолжить просмотр».
 
 use std::{
     collections::{HashMap, HashSet},
@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use futures_util::stream::{self, StreamExt};
 use kino_core::{
     episode_code, normalize_quality_key, DismissReleaseAlert, MediaKind, ReleaseAlert, ReleaseChoice,
@@ -27,8 +27,58 @@ use crate::{api::AppState, db, social, userdata};
 const MIN_MOVIE_SEEDERS: u32 = 7;
 const MIN_PRIMARY_PACK_SEEDERS: u32 = 2;
 const MIN_FALLBACK_TV_SEEDERS: u32 = 5;
+const EARLY_MOVIE_LOOKAHEAD_DAYS: i64 = 60;
 const USER_REFRESH_COOLDOWN: Duration = Duration::from_secs(12 * 60);
 const BATCH_PAUSE: Duration = Duration::from_secs(3);
+
+/// Playback position (in seconds) after which an episode's release badge is automatically dismissed.
+pub const WATCH_DISMISS_SEC: f64 = 10.0;
+
+fn today_msk_ymd() -> String {
+    let msk = FixedOffset::east_opt(3 * 3600).expect("UTC+3");
+    Utc::now().with_timezone(&msk).format("%Y-%m-%d").to_string()
+}
+
+/// True when the official TMDB release/air date is strictly later than `today_ymd`.
+pub fn is_official_date_future(official_date: Option<&str>, today_ymd: &str) -> bool {
+    let today = if today_ymd.len() >= 10 {
+        &today_ymd[..10]
+    } else {
+        today_ymd
+    };
+    official_date.is_some_and(|d| d.len() >= 10 && &d[..10] > today)
+}
+
+/// Formats the Home alert badge distinguishing early torrent releases from official releases.
+pub fn format_alert_badge(is_early: bool, season: i32, episode: i32, episode_end: i32) -> String {
+    let prefix = if is_early {
+        "На торрентах"
+    } else {
+        "Релиз"
+    };
+    if season > 0 && episode > 0 {
+        if episode_end > episode {
+            format!("{prefix} · {}–E{:02}", episode_code(season, episode), episode_end)
+        } else {
+            format!("{prefix} · {}", episode_code(season, episode))
+        }
+    } else {
+        prefix.to_owned()
+    }
+}
+
+fn is_too_far_future_movie(release_date: Option<&str>, today_ymd: &str) -> bool {
+    let Some(rel_raw) = release_date else {
+        return false;
+    };
+    if rel_raw.len() < 10 || today_ymd.len() < 10 {
+        return false;
+    }
+    NaiveDate::parse_from_str(&rel_raw[..10], "%Y-%m-%d")
+        .ok()
+        .zip(NaiveDate::parse_from_str(&today_ymd[..10], "%Y-%m-%d").ok())
+        .is_some_and(|(rel, today)| (rel - today).num_days() > EARLY_MOVIE_LOOKAHEAD_DAYS)
+}
 
 static LAST_USER_CHECK: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -188,7 +238,7 @@ pub fn pick_tv_episode_release(
 /// Lists non-dismissed release alerts for `user_id`, enriched with catalog summaries.
 pub async fn list_active_alerts(state: &AppState, user_id: i64) -> Result<Vec<ReleaseAlert>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT a.media_kind, a.tmdb_id, a.season, a.episode, a.badge, a.release_meta, a.infohash, a.detected_at
+        "SELECT a.media_kind, a.tmdb_id, a.season, a.episode, a.badge, a.is_early, a.release_meta, a.infohash, a.detected_at
          FROM release_alert a
          WHERE a.user_id = $1
            AND NOT a.dismissed
@@ -199,12 +249,13 @@ pub async fn list_active_alerts(state: &AppState, user_id: i64) -> Result<Vec<Re
                  AND p.tmdb_id = a.tmdb_id
                  AND p.season = a.season
                  AND p.episode = a.episode
-                 AND (p.finished OR p.position_sec >= 60.0)
+                 AND (p.finished OR p.position_sec >= $2)
            )
          ORDER BY a.detected_at DESC
          LIMIT 24",
     )
     .bind(user_id)
+    .bind(WATCH_DISMISS_SEC)
     .fetch_all(&state.pool)
     .await?;
 
@@ -218,6 +269,7 @@ pub async fn list_active_alerts(state: &AppState, user_id: i64) -> Result<Vec<Re
         let season: i32 = r.try_get("season")?;
         let episode: i32 = r.try_get("episode")?;
         let badge: String = r.try_get("badge")?;
+        let is_early: bool = r.try_get("is_early").unwrap_or(false);
         let release_meta: Option<String> = r.try_get("release_meta")?;
         let infohash: Option<String> = r.try_get("infohash")?;
         let detected_at: DateTime<Utc> = r.try_get("detected_at")?;
@@ -227,6 +279,7 @@ pub async fn list_active_alerts(state: &AppState, user_id: i64) -> Result<Vec<Re
             season,
             episode,
             badge,
+            is_early,
             release_meta,
             infohash,
             title: None,
@@ -244,18 +297,54 @@ pub async fn list_active_alerts(state: &AppState, user_id: i64) -> Result<Vec<Re
         .map(|(idx, it)| (idx, it.kind, it.tmdb_id))
         .collect();
     let fetched = stream::iter(keys.into_iter().map(|(idx, kind, id)| async move {
-        let summary = state.catalog.details(kind, id).await.ok().map(|d| d.summary);
-        (idx, summary)
+        let details = state.catalog.details(kind, id).await.ok();
+        (idx, details)
     }))
     .buffer_unordered(6)
     .collect::<Vec<_>>()
     .await;
 
+    let today_ymd = today_msk_ymd();
     let mut summaries = Vec::new();
-    for (idx, summary) in fetched {
-        if let Some(s) = summary {
-            summaries.push(s.clone());
-            items[idx].title = Some(s);
+    for (idx, details_opt) in fetched {
+        if let Some(d) = details_opt {
+            if items[idx].is_early {
+                let it = &mut items[idx];
+                let still_early = match it.kind {
+                    MediaKind::Movie => is_official_date_future(d.release_date.as_deref(), &today_ymd),
+                    MediaKind::Tv => {
+                        if d.last_episode.is_some_and(|last| last >= (it.season, it.episode)) {
+                            false
+                        } else if let Some(next) = d
+                            .next_episode
+                            .as_ref()
+                            .filter(|n| n.season == it.season && n.episode == it.episode)
+                        {
+                            is_official_date_future(next.air_date.as_deref(), &today_ymd)
+                        } else {
+                            true
+                        }
+                    }
+                };
+                if !still_early {
+                    it.is_early = false;
+                    it.badge = it.badge.replacen("На торрентах", "Релиз", 1);
+                    let _ = sqlx::query(
+                        "UPDATE release_alert SET is_early = FALSE, badge = $6
+                         WHERE user_id = $1 AND media_kind = $2 AND tmdb_id = $3 AND season = $4 AND episode = $5",
+                    )
+                    .bind(user_id)
+                    .bind(it.kind.as_str())
+                    .bind(it.tmdb_id)
+                    .bind(it.season)
+                    .bind(it.episode)
+                    .bind(&it.badge)
+                    .execute(&state.pool)
+                    .await;
+                }
+            }
+            summaries.push(d.summary.clone());
+            items[idx].title = Some(d.summary);
         }
     }
     social::enrich_summaries(
@@ -342,6 +431,35 @@ pub async fn highest_detected_tv_episode(
     Ok(row.and_then(|r| Some((r.try_get("season").ok()?, r.try_get("episode").ok()?))))
 }
 
+/// Returns tracker-verified release alerts for `user_id` keyed by `(kind, tmdb_id, season, episode)`.
+/// Includes dismissed alerts because availability on trackers remains a Calendar fact.
+pub async fn alerts_for_calendar(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<HashMap<(MediaKind, i64, i32, i32), Option<String>>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT media_kind, tmdb_id, season, episode, release_meta
+         FROM release_alert
+         WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let kind_raw: String = r.try_get("media_kind")?;
+        let Some(kind) = MediaKind::parse(&kind_raw) else {
+            continue;
+        };
+        let tmdb_id: i64 = r.try_get("tmdb_id")?;
+        let season: i32 = r.try_get("season")?;
+        let episode: i32 = r.try_get("episode")?;
+        let meta: Option<String> = r.try_get("release_meta")?;
+        map.insert((kind, tmdb_id, season, episode), meta);
+    }
+    Ok(map)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upsert_alert(
     pool: &PgPool,
@@ -351,6 +469,7 @@ async fn upsert_alert(
     season: i32,
     episode: i32,
     badge: &str,
+    is_early: bool,
     release_meta: Option<&str>,
     infohash: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
@@ -370,10 +489,11 @@ async fn upsert_alert(
         .await;
     }
     let inserted: Option<bool> = sqlx::query_scalar(
-        "INSERT INTO release_alert (user_id, media_kind, tmdb_id, season, episode, badge, release_meta, infohash)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        "INSERT INTO release_alert (user_id, media_kind, tmdb_id, season, episode, badge, is_early, release_meta, infohash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (user_id, media_kind, tmdb_id, season, episode) DO UPDATE SET
            badge = EXCLUDED.badge,
+           is_early = EXCLUDED.is_early,
            release_meta = COALESCE(EXCLUDED.release_meta, release_alert.release_meta),
            infohash = COALESCE(EXCLUDED.infohash, release_alert.infohash)
          RETURNING (xmax = 0)",
@@ -384,6 +504,7 @@ async fn upsert_alert(
     .bind(season)
     .bind(episode)
     .bind(badge)
+    .bind(is_early)
     .bind(release_meta)
     .bind(infohash)
     .fetch_optional(pool)
@@ -417,13 +538,11 @@ pub async fn check_single_series_for_user(state: &AppState, user_id: i64, tmdb_i
     let Some(status) = cur.status else {
         return Ok(false);
     };
-    if !matches!(
-        status,
-        TitleStatus::WaitingEpisode | TitleStatus::Watching | TitleStatus::Watched
-    ) {
+    if status != TitleStatus::WaitingEpisode {
         return Ok(false);
     }
-    check_one_tv_series(state, user_id, 0, tmdb_id, status, false).await
+    let today = today_msk_ymd();
+    check_one_tv_series(state, user_id, 0, tmdb_id, status, &today, false).await
 }
 
 pub async fn refresh_for_user(state: &AppState, user_id: i64, queue_telegram: bool) -> anyhow::Result<usize> {
@@ -437,12 +556,13 @@ pub async fn refresh_for_user(state: &AppState, user_id: i64, queue_telegram: bo
     } else {
         0
     };
+    let today = today_msk_ymd();
 
-    // 1. Check followed TV series (`waiting_episode`, `watching`).
+    // 1. Check ONLY waited TV series (`waiting_episode`) — never mid-season `watching` series.
     let tv_rows = sqlx::query(
         "SELECT tmdb_id, status FROM title_state
-         WHERE user_id = $1 AND media_kind = 'tv' AND status IN ('waiting_episode', 'watching')
-         ORDER BY CASE WHEN status = 'waiting_episode' THEN 0 ELSE 1 END, updated_at DESC
+         WHERE user_id = $1 AND media_kind = 'tv' AND status = 'waiting_episode'
+         ORDER BY updated_at DESC
          LIMIT 25",
     )
     .bind(user_id)
@@ -455,7 +575,7 @@ pub async fn refresh_for_user(state: &AppState, user_id: i64, queue_telegram: bo
         let Some(st) = TitleStatus::parse(&st_raw) else {
             continue;
         };
-        if check_one_tv_series(state, user_id, tg_id, tmdb_id, st, queue_telegram)
+        if check_one_tv_series(state, user_id, tg_id, tmdb_id, st, &today, queue_telegram)
             .await
             .unwrap_or(false)
         {
@@ -467,8 +587,6 @@ pub async fn refresh_for_user(state: &AppState, user_id: i64, queue_telegram: bo
     }
 
     // 2. Check waited movies (`waiting_release`).
-    let msk = FixedOffset::east_opt(3 * 3600).expect("UTC+3");
-    let today = Utc::now().with_timezone(&msk).format("%Y-%m-%d").to_string();
     let movie_rows = sqlx::query(
         "SELECT tmdb_id FROM title_state
          WHERE user_id = $1 AND media_kind = 'movie' AND status = 'waiting_release'
@@ -499,7 +617,7 @@ pub async fn check_all_users(state: &AppState) -> anyhow::Result<usize> {
     }
     let user_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT user_id FROM title_state
-         WHERE status IN ('waiting_episode', 'waiting_release', 'watching')
+         WHERE status IN ('waiting_episode', 'waiting_release')
          ORDER BY user_id",
     )
     .fetch_all(&state.pool)
@@ -523,6 +641,7 @@ async fn check_one_tv_series(
     telegram_id: i64,
     tmdb_id: i64,
     current_status: TitleStatus,
+    today_ymd: &str,
     queue_telegram: bool,
 ) -> anyhow::Result<bool> {
     let progress = db::title_progress(&state.pool, user_id, MediaKind::Tv, tmdb_id).await?;
@@ -541,7 +660,7 @@ async fn check_one_tv_series(
     // If user already started watching `next_same_season`, no alert needed.
     if progress
         .iter()
-        .any(|p| (p.season, p.episode) >= next_same_season && (p.finished || p.position_sec >= 60.0))
+        .any(|p| (p.season, p.episode) >= next_same_season && (p.finished || p.position_sec >= WATCH_DISMISS_SEC))
     {
         return Ok(false);
     }
@@ -641,11 +760,23 @@ async fn check_one_tv_series(
         );
     }
 
-    let badge = if matched.episode_end > found_e {
-        format!("Релиз · {}–E{:02}", episode_code(found_s, found_e), matched.episode_end)
+    let official_air_date = if let Some(next) = details
+        .next_episode
+        .as_ref()
+        .filter(|n| n.season == found_s && n.episode == found_e)
+    {
+        next.air_date.clone()
     } else {
-        format!("Релиз · {}", episode_code(found_s, found_e))
+        state
+            .catalog
+            .season(tmdb_id, found_s)
+            .await
+            .ok()
+            .and_then(|s| s.episodes.into_iter().find(|ep| ep.number == found_e))
+            .and_then(|ep| ep.air_date)
     };
+    let is_early = is_official_date_future(official_air_date.as_deref(), today_ymd);
+    let badge = format_alert_badge(is_early, found_s, found_e, matched.episode_end);
     let meta = format_release_meta(&matched.release);
     let hash_opt = kino_core::is_infohash(&matched.release.infohash).then_some(matched.release.infohash.as_str());
     let is_new = upsert_alert(
@@ -656,6 +787,7 @@ async fn check_one_tv_series(
         found_s,
         found_e,
         &badge,
+        is_early,
         meta.as_deref(),
         hash_opt,
     )
@@ -693,7 +825,7 @@ async fn check_one_waited_movie(
     queue_telegram: bool,
 ) -> anyhow::Result<bool> {
     let details = state.catalog.details(MediaKind::Movie, tmdb_id).await?;
-    if details.is_unreleased(today_ymd) {
+    if is_too_far_future_movie(details.release_date.as_deref(), today_ymd) {
         return Ok(false);
     }
     let list = crate::play::fetch_release_list(state, &details, None)
@@ -747,6 +879,8 @@ async fn check_one_waited_movie(
         .await;
     }
 
+    let is_early = is_official_date_future(details.release_date.as_deref(), today_ymd);
+    let badge = format_alert_badge(is_early, 0, 0, 0);
     let meta = format_release_meta(best);
     let hash_opt = kino_core::is_infohash(&best.infohash).then_some(best.infohash.as_str());
     let is_new = upsert_alert(
@@ -756,7 +890,8 @@ async fn check_one_waited_movie(
         tmdb_id,
         0,
         0,
-        "Релиз",
+        &badge,
+        is_early,
         meta.as_deref(),
         hash_opt,
     )
@@ -968,5 +1103,23 @@ mod tests {
         subs_only.language = "Оригинал".into();
         subs_only.voice = "Оригинал".into();
         assert!(!suitable_movie_release(&subs_only));
+    }
+
+    #[test]
+    fn distinguishes_early_torrent_and_official_release_badges() {
+        assert!(is_official_date_future(Some("2026-12-27"), "2026-12-21"));
+        assert!(!is_official_date_future(Some("2026-12-21"), "2026-12-21"));
+        assert!(!is_official_date_future(Some("2026-12-20"), "2026-12-21"));
+        assert!(!is_official_date_future(None, "2026-12-21"));
+
+        assert_eq!(format_alert_badge(true, 2, 9, 9), "На торрентах · S02E09");
+        assert_eq!(format_alert_badge(false, 2, 9, 9), "Релиз · S02E09");
+        assert_eq!(format_alert_badge(true, 2, 9, 10), "На торрентах · S02E09–E10");
+        assert_eq!(format_alert_badge(true, 0, 0, 0), "На торрентах");
+        assert_eq!(format_alert_badge(false, 0, 0, 0), "Релиз");
+
+        assert!(is_too_far_future_movie(Some("2027-06-01"), "2026-12-21"));
+        assert!(!is_too_far_future_movie(Some("2027-01-15"), "2026-12-21"));
+        assert!(!is_too_far_future_movie(None, "2026-12-21"));
     }
 }

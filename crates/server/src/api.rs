@@ -423,7 +423,7 @@ pub async fn persist_progress(state: &AppState, user_id: i64, mut u: ProgressUpd
         p.duration_sec,
         p.finished,
     );
-    if p.finished || p.position_sec >= 60.0 {
+    if p.finished || p.position_sec >= crate::release_alerts::WATCH_DISMISS_SEC {
         let _ =
             crate::release_alerts::dismiss_on_watch(&state.pool, user_id, p.kind, p.tmdb_id, p.season, p.episode).await;
     }

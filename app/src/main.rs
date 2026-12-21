@@ -32,9 +32,9 @@ use kino_core::{
 };
 use kino_ui::{
     icons, play_target, AppUpdateUi, DesktopDragStrip, GridSkeleton, HomeView, Icon, LoginView, MyFilters,
-    MyKindFilter, MySection, MyView, PersonView, PickerPanel, PlayTarget, ProfileView, ReleaseAlertCard, ReleaseFilter,
-    ReleaseOption, ReleasePicker, ReleaseSort, ScrollRow, SearchView, ShelfView, Shell, Tab, Theme, TitleExtrasView,
-    TitleSkeleton, TitleView, UpdateBanner, WatchPartyCard, WindowChrome, WindowControls, FAVICON_URI, STYLE,
+    MyKindFilter, MySection, MyView, PersonView, PickerPanel, PlayTarget, ProfileView, ReleaseFilter, ReleaseOption,
+    ReleasePicker, ReleaseSort, SearchView, ShelfView, Shell, Tab, Theme, TitleExtrasView, TitleSkeleton, TitleView,
+    UpdateBanner, WatchPartyCard, WindowChrome, WindowControls, FAVICON_URI, STYLE,
 };
 
 const FONTS_URL: &str = "https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&display=swap";
@@ -2203,53 +2203,11 @@ fn Home(
                 }
             }
         }
-        if !alerts_list.is_empty() {
-            section { class: "section continue-section",
-                div { class: "sec-head", h2 { "Новые релизы" } }
-                ScrollRow {
-                    row_class: "row".to_owned(),
-                    items_len: alerts_list.len(),
-                    for alert in alerts_list {
-                        ReleaseAlertCard {
-                            key: "{alert.kind.as_str()}-{alert.tmdb_id}-{alert.season}-{alert.episode}",
-                            alert,
-                            on_play: move |a: ReleaseAlert| on_play_alert.call(a),
-                            on_open: Some(on_open_title),
-                            on_dismiss: {
-                                let t = t_dismiss_alert.clone();
-                                move |a: ReleaseAlert| {
-                                    release_alerts_state.with_mut(|items| {
-                                        items.retain(|it| {
-                                            !(it.kind == a.kind
-                                                && it.tmdb_id == a.tmdb_id
-                                                && it.season == a.season
-                                                && it.episode == a.episode)
-                                        });
-                                    });
-                                    let t = t.clone();
-                                    spawn(async move {
-                                        let _ = api::dismiss_release_alert(
-                                            &t,
-                                            &DismissReleaseAlert {
-                                                kind: a.kind,
-                                                tmdb_id: a.tmdb_id,
-                                                season: a.season,
-                                                episode: a.episode,
-                                            },
-                                        )
-                                        .await;
-                                    });
-                                }
-                            },
-                        }
-                    }
-                }
-            }
-        }
         HomeView {
             feed: feed_for_view,
             catalog_loading,
             continue_items: cont_items,
+            release_alerts: alerts_list,
             hide_error: hide_error(),
             active_category: active_category(),
             loading_row_pages: loading_row_pages(),
@@ -2257,6 +2215,33 @@ fn Home(
             more_rows_error: more_rows_error.read().as_ref() == Some(&*active_category.read()),
             on_open,
             on_open_title,
+            on_play_alert: move |a: ReleaseAlert| on_play_alert.call(a),
+            on_dismiss_alert: {
+                let t = t_dismiss_alert.clone();
+                move |a: ReleaseAlert| {
+                    release_alerts_state.with_mut(|items| {
+                        items.retain(|it| {
+                            !(it.kind == a.kind
+                                && it.tmdb_id == a.tmdb_id
+                                && it.season == a.season
+                                && it.episode == a.episode)
+                        });
+                    });
+                    let t = t.clone();
+                    spawn(async move {
+                        let _ = api::dismiss_release_alert(
+                            &t,
+                            &DismissReleaseAlert {
+                                kind: a.kind,
+                                tmdb_id: a.tmdb_id,
+                                season: a.season,
+                                episode: a.episode,
+                            },
+                        )
+                        .await;
+                    });
+                }
+            },
             // Plays at once from where the user stopped, without the title page in between.
             on_play: move |c: kino_core::ContinueItem| on_play.call((c.last.kind, c.last.tmdb_id)),
             on_drop: move |c: kino_core::ContinueItem| {

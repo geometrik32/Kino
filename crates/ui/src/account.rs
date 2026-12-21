@@ -690,6 +690,15 @@ pub fn MyView(
                                                 .collect::<Vec<_>>()
                                                 .join(", ");
                                             let ev_cnt = day_items.len();
+                                            let has_early = day_items
+                                                .iter()
+                                                .any(|e| e.release_badge.is_some() && e.is_early_release);
+                                            let dot_cls = match (ev_cnt > 1, has_early) {
+                                                (true, true) => "cal-day-dot count early",
+                                                (true, false) => "cal-day-dot count",
+                                                (false, true) => "cal-day-dot early",
+                                                (false, false) => "cal-day-dot",
+                                            };
                                             let day_slot = 100 + day;
                                             let day_tip = titles_preview;
                                             rsx! {
@@ -715,9 +724,9 @@ pub fn MyView(
                                                     span { class: "cal-day-num", "{day}" }
                                                     if has_events {
                                                         if ev_cnt > 1 {
-                                                            span { class: "cal-day-dot count", "{ev_cnt}" }
+                                                            span { class: "{dot_cls}", "{ev_cnt}" }
                                                         } else {
-                                                            span { class: "cal-day-dot" }
+                                                            span { class: "{dot_cls}" }
                                                         }
                                                     }
                                                 }
@@ -788,7 +797,16 @@ pub fn MyView(
                                                     div { class: "cal-title", "{title_txt}" }
                                                     div { class: "cal-sub", "{ep_lbl}" }
                                                 }
-                                                span { class: "{status_tag_class(st)}", "{st.label()}" }
+                                                div { class: "cal-tags",
+                                                    if let Some(rel_badge) = &entry.release_badge {
+                                                        span {
+                                                            class: if entry.is_early_release { "tag early" } else { "tag rel" },
+                                                            title: entry.release_meta.clone().unwrap_or_default(),
+                                                            "{rel_badge}"
+                                                        }
+                                                    }
+                                                    span { class: "{status_tag_class(st)}", "{st.label()}" }
+                                                }
                                             }
                                         }
                                     }

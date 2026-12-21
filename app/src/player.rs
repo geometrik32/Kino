@@ -575,6 +575,34 @@ fn buffering_status_text(stalled_event: bool, already_played: bool, preloaded: b
     }
 }
 
+fn seek_status_text(preloaded: bool, transcoded: bool) -> &'static str {
+    if transcoded {
+        "Перематываем и готовим видео (перекодирование)…"
+    } else if preloaded {
+        "Перематываем видео с сервера…"
+    } else {
+        "Перематываем и подгружаем видео с раздачи…"
+    }
+}
+
+fn freeze_wait_status_text(seeking: bool, preloaded: bool, transcoded: bool, stuck_secs: u64) -> String {
+    if seeking {
+        if transcoded {
+            format!("Перематываем и перекодируем видео ({stuck_secs} с)…")
+        } else if preloaded {
+            format!("Перематываем видео с сервера ({stuck_secs} с)…")
+        } else {
+            format!("Перематываем и ждём данные с раздачи ({stuck_secs} с)…")
+        }
+    } else if transcoded {
+        format!("Видео остановилось — ждём перекодирование ({stuck_secs} с)…")
+    } else if preloaded {
+        format!("Видео остановилось — ждём данные с сервера ({stuck_secs} с)…")
+    } else {
+        format!("Видео остановилось — ждём данные с раздачи ({stuck_secs} с)…")
+    }
+}
+
 fn stall_wait_status(p: &kino_core::StreamProgress, secs: u32) -> String {
     if p.seeders == 0 && p.peers == 0 {
         format!("Раздающих пока нет — ждём ответа ({secs} с)…")
@@ -3016,20 +3044,15 @@ pub fn Player(
                             s.position,
                         )
                     };
-                    if has_info
-                        && !has_err
-                        && !connecting()
-                        && !is_paused
-                        && !is_native
-                        && seeking_target.peek().is_none()
-                        && pending_seek.peek().is_none()
-                    {
+                    if has_info && !has_err && !connecting() && !is_paused && pending_seek.peek().is_none() {
                         if let Some(v) = video() {
                             let cur_t = offset() + v.current_time();
                             let now_ms = platform::now_ms();
                             let (prev_t, prev_ms) = last_advance();
                             let dur = ui.peek().duration;
-                            let premature_eof = v.ended() && dur.is_some_and(|d| d > 30.0 && cur_t + 12.0 < d);
+                            let is_seeking = seeking_target.peek().is_some();
+                            let premature_eof =
+                                !is_native && v.ended() && dur.is_some_and(|d| d > 30.0 && cur_t + 12.0 < d);
                             if !premature_eof && (cur_t - prev_t).abs() > 0.15 {
                                 last_advance.set((cur_t, now_ms));
                                 if auto_reloads() > 0 && now_ms - last_reload_ms() > 3_500 {
@@ -3055,23 +3078,40 @@ pub fn Player(
                                 }
                             } else {
                                 let stuck_ms = now_ms - prev_ms;
-                                let silent_freeze = !awaiting_ready()
+                                let stuck_secs = (stuck_ms / 1000).max(1) as u64;
+                                if stuck_ms >= 2_500 && !ui.peek().paused {
+                                    let wait_msg =
+                                        freeze_wait_status_text(is_seeking, preloaded, is_transcoded, stuck_secs);
+                                    ui.with_mut(|s| {
+                                        s.waiting = true;
+                                        s.status = Some(wait_msg);
+                                    });
+                                }
+                                let max_attempts = if is_native { 3 } else { 2 };
+                                let silent_freeze = !is_seeking
+                                    && !awaiting_ready()
                                     && !ui.peek().waiting
                                     && ((is_transcoded && stuck_ms >= 4_500)
                                         || (!is_transcoded && preloaded && stuck_ms >= 6_000));
-                                let waiting_stuck = (awaiting_ready() || ui.peek().waiting)
-                                    && (is_transcoded || preloaded)
-                                    && stuck_ms >= 15_000;
+                                let waiting_stuck = if is_native {
+                                    stuck_ms >= if is_seeking { 18_000 } else { 15_000 }
+                                } else {
+                                    !is_seeking
+                                        && (awaiting_ready() || ui.peek().waiting)
+                                        && (is_transcoded || preloaded)
+                                        && stuck_ms >= 15_000
+                                };
                                 if premature_eof || silent_freeze || waiting_stuck {
-                                    if auto_reloads() < 2 {
+                                    if auto_reloads() < max_attempts {
                                         auto_reloads.set(auto_reloads() + 1);
                                         last_advance.set((cur_t, now_ms));
+                                        arm_seeking_target(None);
                                         open_source(cur_t, true);
                                         continue;
                                     } else {
                                         let msg = frozen_error_message(
                                             premature_eof,
-                                            silent_freeze,
+                                            silent_freeze || (is_native && !is_seeking),
                                             preloaded,
                                             is_transcoded,
                                             auto_reloads(),
@@ -3684,15 +3724,26 @@ pub fn Player(
             }
         } else if let Some(v) = video() {
             if !s.native_video && v.ready_state() < 1 {
+                let msg = seek_status_text(s.preloaded, s.transcoded);
                 pending_seek.set(Some(at));
-                ui.with_mut(|s| s.position = at);
+                ui.with_mut(|s| {
+                    s.position = at;
+                    s.waiting = true;
+                    s.status = Some(msg.into());
+                });
                 sync::set_playback_state(at, ui.peek().duration, played());
             } else if (v.current_time() - at).abs() > 0.25 {
+                let msg = seek_status_text(s.preloaded, s.transcoded);
+                stall_secs.set(0);
                 awaiting_ready.set(true);
                 canplay_seen.set(false);
                 arm_seeking_target(Some(at));
                 v.set_current_time(at);
-                ui.with_mut(|s| s.position = at);
+                ui.with_mut(|s| {
+                    s.position = at;
+                    s.waiting = true;
+                    s.status = Some(msg.into());
+                });
                 sync::set_playback_state(at, ui.peek().duration, played());
             } else {
                 arm_seeking_target(None);
@@ -5764,5 +5815,18 @@ mod tests {
         let freeze_msg = frozen_error_message(false, true, true, false, 2);
         assert!(freeze_msg.contains("2 попыток"));
         assert!(freeze_msg.contains("сервере"));
+
+        assert!(seek_status_text(false, false).contains("разд"));
+        assert!(seek_status_text(true, false).contains("сервера"));
+        assert!(seek_status_text(false, true).contains("перекодирование"));
+
+        let native_seek = freeze_wait_status_text(true, false, false, 5);
+        assert!(native_seek.contains("Перематываем"));
+        assert!(native_seek.contains("5 с"));
+
+        let native_stall = freeze_wait_status_text(false, true, false, 7);
+        assert!(native_stall.contains("остановилось"));
+        assert!(native_stall.contains("сервера"));
+        assert!(native_stall.contains("7 с"));
     }
 }

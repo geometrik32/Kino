@@ -908,13 +908,19 @@ pub fn ReleaseAlertCard(
         Some(t) => backdrop_style(t),
         None => format!("background-image: {}", fallback_bg(alert.tmdb_id)),
     };
+    let badge_prefix = if alert.is_early {
+        "На торрентах"
+    } else {
+        "Релиз"
+    };
     let badge_txt = if !alert.badge.trim().is_empty() {
         alert.badge.clone()
     } else if alert.kind == MediaKind::Tv && alert.season > 0 && alert.episode > 0 {
-        format!("Релиз · {}", episode_code(alert.season, alert.episode))
+        format!("{badge_prefix} · {}", episode_code(alert.season, alert.episode))
     } else {
-        "Релиз".to_owned()
+        badge_prefix.to_owned()
     };
+    let badge_cls = if alert.is_early { "ra-badge early" } else { "ra-badge" };
     let (kind, tmdb_id) = (alert.kind, alert.tmdb_id);
     let href = title_href(kind, tmdb_id);
     let a_play = alert.clone();
@@ -937,7 +943,7 @@ pub fn ReleaseAlertCard(
                     div { class: "cw-bg", style: "{bg}" }
                     div { class: "cw-scrim" }
                     div { class: "wp-top-host",
-                        span { class: "ra-badge",
+                        span { class: "{badge_cls}",
                             span { class: "ra-dot" }
                             span { "{badge_txt}" }
                         }
@@ -1571,6 +1577,7 @@ fn ShelfSkeleton() -> Element {
 pub fn HomeView(
     feed: Option<HomeFeed>,
     continue_items: Vec<ContinueItem>,
+    #[props(default)] release_alerts: Vec<ReleaseAlert>,
     #[props(default)] catalog_loading: bool,
     #[props(default)] hide_error: bool,
     #[props(default = "for_you".to_owned())] active_category: String,
@@ -1580,6 +1587,8 @@ pub fn HomeView(
     on_open: EventHandler<TitleSummary>,
     on_play: EventHandler<ContinueItem>,
     on_drop: EventHandler<ContinueItem>,
+    #[props(default)] on_play_alert: Option<EventHandler<ReleaseAlert>>,
+    #[props(default)] on_dismiss_alert: Option<EventHandler<ReleaseAlert>>,
     #[props(default)] on_open_title: Option<EventHandler<(MediaKind, i64)>>,
     #[props(default)] on_category: Option<EventHandler<String>>,
     #[props(default)] on_load_more_items: Option<EventHandler<String>>,
@@ -1590,7 +1599,13 @@ pub fn HomeView(
     #[props(default)] initial_cats_scroll: f64,
     #[props(default)] on_cats_scroll: Option<EventHandler<f64>>,
 ) -> Element {
-    let cont_len = continue_items.len();
+    let alert_keys: std::collections::HashSet<(MediaKind, i64)> =
+        release_alerts.iter().map(|a| (a.kind, a.tmdb_id)).collect();
+    let merged_continue: Vec<ContinueItem> = continue_items
+        .into_iter()
+        .filter(|c| !alert_keys.contains(&(c.last.kind, c.last.tmdb_id)))
+        .collect();
+    let cont_len = release_alerts.len() + merged_continue.len();
     let mut cats_restored = use_signal(|| false);
     let total_loaded = feed.as_ref().map_or(0, |f| {
         f.rows
@@ -1623,7 +1638,7 @@ pub fn HomeView(
         if feed.as_ref().is_some_and(|f| f.demo) {
             p { class: "demo-note", "Демо-каталог: без ключа TMDB показываются встроенные примеры без постеров." }
         }
-        if !continue_items.is_empty() || hide_error {
+        if cont_len > 0 || hide_error {
             section { class: "section continue-section",
                 div { class: "sec-head",
                     h2 { "Продолжить просмотр" }
@@ -1636,7 +1651,24 @@ pub fn HomeView(
                     items_len: cont_len,
                     initial_scroll_left: cont_scroll,
                     on_scroll_left: on_cont_scroll,
-                    for item in continue_items {
+                    for alert in release_alerts {
+                        ReleaseAlertCard {
+                            key: "ra-{alert.kind.as_str()}-{alert.tmdb_id}-{alert.season}-{alert.episode}",
+                            alert,
+                            on_play: move |a: ReleaseAlert| {
+                                if let Some(cb) = on_play_alert {
+                                    cb.call(a);
+                                }
+                            },
+                            on_open: on_open_title,
+                            on_dismiss: move |a: ReleaseAlert| {
+                                if let Some(cb) = on_dismiss_alert {
+                                    cb.call(a);
+                                }
+                            },
+                        }
+                    }
+                    for item in merged_continue {
                         ContinueCard {
                             key: "{item.last.kind.as_str()}{item.last.tmdb_id}",
                             item,
