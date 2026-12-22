@@ -342,6 +342,8 @@ pub fn Shell(
     #[props(default)] on_install_update: Option<EventHandler<()>>,
     #[props(default)] on_dismiss_update: Option<EventHandler<()>>,
     #[props(default)] window_chrome: Option<WindowChrome>,
+    #[props(default)] on_refresh: Option<EventHandler<()>>,
+    #[props(default)] refreshing: bool,
     on_tab: EventHandler<Tab>,
     on_query: EventHandler<String>,
     children: Element,
@@ -405,6 +407,25 @@ pub fn Shell(
                         }
                     } else {
                         span { class: "kbd", "Ctrl K" }
+                    }
+                }
+                if let Some(on_refresh) = on_refresh {
+                    button {
+                        class: if refreshing { "top-icon-btn desktop-only refresh-btn is-spinning" } else { "top-icon-btn desktop-only refresh-btn" },
+                        r#type: "button",
+                        "aria-label": "Обновить страницу",
+                        onmounted: move |e| tip.mount(5, e.data()),
+                        onmouseenter: move |_| tip.show(5, "Обновить страницу"),
+                        onmouseleave: move |_| tip.hide(5),
+                        onmousedown: move |e| {
+                            tip.hide(5);
+                            e.stop_propagation();
+                        },
+                        onclick: move |e| {
+                            e.stop_propagation();
+                            on_refresh.call(());
+                        },
+                        Icon { svg: icons::REFRESH, class: "ic sm" }
                     }
                 }
             }
@@ -518,6 +539,12 @@ pub fn Shell(
             }
         }
         TooltipLayer { host: tip_host }
+        div {
+            id: "kino-ptr",
+            class: if refreshing { "ptr-pill is-refreshing" } else { "ptr-pill" },
+            "aria-hidden": "true",
+            span { class: "ptr-icon", Icon { svg: icons::REFRESH, class: "ic sm" } }
+        }
     }
 }
 

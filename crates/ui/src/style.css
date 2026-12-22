@@ -276,7 +276,7 @@ html.kino-playing:has(.player:not(.show)) .win-controls { opacity: 0; pointer-ev
 
 .top-center {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
-  display: flex; justify-content: center; min-width: 0; z-index: 1;
+  display: flex; justify-content: center; align-items: center; gap: 8px; min-width: 0; z-index: 1;
 }
 .top-right { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-width: 0; margin-left: auto; }
 .top-icon-btn {
@@ -290,6 +290,48 @@ html.kino-playing:has(.player:not(.show)) .win-controls { opacity: 0; pointer-ev
   border-color: var(--accent); background: var(--accent-bg); color: var(--accent-text);
   box-shadow: 0 0 0 2.5px var(--accent-bg);
 }
+.refresh-btn.is-spinning .ic { animation: spin .7s linear infinite; }
+.ptr-pill {
+  position: fixed;
+  top: 0;
+  left: 50%;
+  z-index: 40;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--glass-strong);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  border: 1px solid var(--glass-border);
+  color: var(--muted);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+  opacity: var(--ptr-opacity, 0);
+  transform: translate3d(-50%, calc(var(--sat) + var(--ptr-y, -52px)), 0) scale(var(--ptr-scale, .86));
+  transition: transform .22s ease, opacity .18s ease, color .15s ease, border-color .15s ease;
+  will-change: transform, opacity;
+}
+.ptr-pill.is-dragging { transition: none; }
+.ptr-pill.is-ready {
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--glass-border));
+}
+.ptr-pill.is-refreshing {
+  opacity: 1;
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--glass-border));
+  transform: translate3d(-50%, calc(var(--sat) + 12px), 0) scale(1);
+}
+.ptr-pill.is-refreshing .ptr-icon { animation: spin .7s linear infinite; }
+.ptr-icon {
+  display: grid;
+  place-items: center;
+  line-height: 0;
+  transform: rotate(var(--ptr-rot, 0deg));
+}
+html.kino-playing .ptr-pill { display: none !important; }
 .search-box {
   display: flex; align-items: center; gap: 9px;
   background: var(--bg2); border: 1px solid var(--line); border-radius: 999px;
@@ -1667,8 +1709,8 @@ button.p-q-dl.busy:hover { background: var(--err-bg); color: var(--err); border-
    Medium / Tablet (<= 1280px) & Mobile (<= 720px)
    ========================================================================= */
 @media (max-width: 1020px) {
-  .top-center { position: static; transform: none; flex: 1; }
-  .search-box { width: min(100%, 340px); }
+  .top-center { position: static; transform: none; flex: 1; min-width: 0; }
+  .search-box { flex: 1; min-width: 0; width: auto; max-width: 340px; }
 }
 
 @media (max-width: 720px) {

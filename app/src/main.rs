@@ -1116,7 +1116,10 @@ fn Main(
         telegram::init_history(has_initial_trail, (init_url != "/").then_some(init_url.as_str()));
     });
     let mut home_category = use_signal(|| init_category);
-    let home_epoch = use_signal(|| 0u64);
+    let mut home_epoch = use_signal(|| 0u64);
+    let mut mine_epoch = use_signal(|| 0u64);
+    let mut stage_epoch = use_signal(|| 0u64);
+    let mut refreshing = use_signal(|| false);
     let mut home_alive = use_signal(|| matches!(initial_view, View::Tab(Tab::Home)));
     let mut mine_alive = use_signal(|| matches!(initial_view, View::Tab(Tab::Mine)));
     let mut my_filters = use_signal(MyFilters::default);
@@ -1262,6 +1265,191 @@ fn Main(
                 .or_else(|| list.iter().find(|p| p.state == PreloadState::Queued))
         })
         .map(|p| (p.progress * 100.0).clamp(0.0, 100.0).round() as u8);
+
+    // Refreshes the currently visible screen from the server without logging out.
+    let trigger_refresh = Callback::new(move |_: ()| {
+        if *refreshing.peek() {
+            return;
+        }
+        let cur = view.peek().clone();
+        if matches!(cur, View::WatchParty(_)) {
+            return;
+        }
+        if !telegram::is_telegram() && api::reload_for_web_update(false) {
+            return;
+        }
+        refreshing.set(true);
+        active_preloads.restart();
+        match cur {
+            View::Tab(Tab::Home) => {
+                clear_home_snapshot();
+                cache.with_mut(|c| c.home = None);
+                let next = *home_epoch.peek() + 1;
+                home_epoch.set(next);
+            }
+            View::Tab(Tab::Mine) => {
+                cache.with_mut(|c| c.mine = None);
+                mine_items.restart();
+                let next = *mine_epoch.peek() + 1;
+                mine_epoch.set(next);
+            }
+            View::Tab(Tab::Search) => {
+                cache.with_mut(|c| c.search = None);
+                let next = *stage_epoch.peek() + 1;
+                stage_epoch.set(next);
+            }
+            View::Tab(Tab::Profile) => {
+                cache.with_mut(|c| c.profile = None);
+                let next = *stage_epoch.peek() + 1;
+                stage_epoch.set(next);
+            }
+            View::Title { kind, id, .. } => {
+                cache.with_mut(|c| {
+                    c.titles.remove(&(kind, id));
+                });
+                let next = *stage_epoch.peek() + 1;
+                stage_epoch.set(next);
+            }
+            View::Person(id) => {
+                cache.with_mut(|c| {
+                    c.persons.remove(&id);
+                });
+                let next = *stage_epoch.peek() + 1;
+                stage_epoch.set(next);
+            }
+            View::Shelf { id, .. } => {
+                cache.with_mut(|c| {
+                    c.shelves.remove(&id);
+                });
+                let next = *stage_epoch.peek() + 1;
+                stage_epoch.set(next);
+            }
+            View::WatchParty(_) => {}
+        }
+        spawn(async move {
+            platform::sleep(650).await;
+            refreshing.set(false);
+        });
+    });
+    // Mobile pull-to-refresh gesture + desktop F5/Ctrl+R refresh shortcut.
+    use_hook(move || {
+        let is_desktop_app = cfg!(all(feature = "desktop", not(feature = "mobile")));
+        let js = format!(
+            "window.__kinoRefreshSend = function(msg) {{ dioxus.send(msg); }};
+             if (!window.__kinoPtrInit) {{
+               window.__kinoPtrInit = true;
+               var startX = 0, startY = 0, tracking = false, pulling = false, ready = false, hapticSent = false;
+               var threshold = 56;
+               var getPill = function() {{ return document.getElementById('kino-ptr'); }};
+               var resetPill = function(pill) {{
+                 if (!pill) return;
+                 pill.classList.remove('is-dragging', 'is-ready');
+                 pill.style.removeProperty('--ptr-y');
+                 pill.style.removeProperty('--ptr-scale');
+                 pill.style.removeProperty('--ptr-rot');
+                 pill.style.removeProperty('--ptr-opacity');
+               }};
+               var hasScrolledParent = function(el) {{
+                 while (el && el !== document.body && el !== document.documentElement) {{
+                   if (el.scrollTop > 0) return true;
+                   el = el.parentElement;
+                 }}
+                 return false;
+               }};
+               var blockedTarget = function(t) {{
+                 if (!t || !t.closest) return false;
+                 return !!t.closest('input, textarea, select, [contenteditable], .sheet, .modal, .popover, .dropdown, .p-menu, .dialog, [role=\"dialog\"], .player, .viewing-dates-list');
+               }};
+               document.addEventListener('touchstart', function(e) {{
+                 tracking = false; pulling = false; ready = false; hapticSent = false;
+                 if (e.touches.length !== 1) return;
+                 if (document.documentElement.classList.contains('kino-playing')) return;
+                 if ((window.scrollY || 0) > 1) return;
+                 if (blockedTarget(e.target) || hasScrolledParent(e.target)) return;
+                 var pill = getPill();
+                 if (pill && pill.classList.contains('is-refreshing')) return;
+                 startX = e.touches[0].clientX;
+                 startY = e.touches[0].clientY;
+                 tracking = true;
+               }}, {{ passive: true }});
+               document.addEventListener('touchmove', function(e) {{
+                 if (!tracking || e.touches.length !== 1) return;
+                 var dx = e.touches[0].clientX - startX;
+                 var dy = e.touches[0].clientY - startY;
+                 var pill = getPill();
+                 if (!pulling) {{
+                   if (Math.abs(dy) < 8 && Math.abs(dx) < 8) return;
+                   if (dy <= 0 || Math.abs(dx) >= dy * 0.85 || (window.scrollY || 0) > 1) {{
+                     tracking = false;
+                     return;
+                   }}
+                   pulling = true;
+                   if (pill) pill.classList.add('is-dragging');
+                 }}
+                 if (dy <= 0) {{
+                   ready = false;
+                   if (pill) {{
+                     pill.classList.remove('is-ready');
+                     pill.style.setProperty('--ptr-opacity', '0');
+                     pill.style.setProperty('--ptr-y', '-52px');
+                   }}
+                   return;
+                 }}
+                 e.preventDefault();
+                 var pull = Math.min(92, Math.pow(dy, 0.82) * 1.45);
+                 var y = pull - 48;
+                 var op = Math.min(1, pull / 42);
+                 var sc = 0.86 + Math.min(0.16, pull / 420);
+                 var rot = Math.round(pull * 4.5);
+                 if (pill) {{
+                   pill.style.setProperty('--ptr-y', y.toFixed(1) + 'px');
+                   pill.style.setProperty('--ptr-opacity', op.toFixed(2));
+                   pill.style.setProperty('--ptr-scale', sc.toFixed(3));
+                   pill.style.setProperty('--ptr-rot', rot + 'deg');
+                 }}
+                 ready = pull >= threshold;
+                 if (pill) pill.classList.toggle('is-ready', ready);
+                 if (ready && !hapticSent) {{
+                   hapticSent = true;
+                   if (window.__kinoRefreshSend) window.__kinoRefreshSend('haptic');
+                 }}
+               }}, {{ passive: false }});
+               var endPull = function(cancel) {{
+                 if (!tracking && !pulling) return;
+                 var shouldRefresh = pulling && ready && !cancel;
+                 tracking = false; pulling = false; ready = false; hapticSent = false;
+                 resetPill(getPill());
+                 if (shouldRefresh && !document.documentElement.classList.contains('kino-playing')) {{
+                   if (window.__kinoRefreshSend) window.__kinoRefreshSend('refresh');
+                 }}
+               }};
+               document.addEventListener('touchend', function() {{ endPull(false); }}, {{ passive: true }});
+               document.addEventListener('touchcancel', function() {{ endPull(true); }}, {{ passive: true }});
+               if ({is_desktop_app}) {{
+                 window.addEventListener('keydown', function(e) {{
+                   if (document.documentElement.classList.contains('kino-playing')) return;
+                   if (e.key === 'F5' || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'r')) {{
+                     e.preventDefault();
+                     if (window.__kinoRefreshSend) window.__kinoRefreshSend('refresh');
+                   }}
+                 }});
+               }}
+             }}"
+        );
+        spawn(async move {
+            let mut bridge = dioxus::document::eval(&js);
+            while let Ok(ev) = bridge.recv::<String>().await {
+                match ev.as_str() {
+                    "haptic" => telegram::haptic(telegram::Haptic::Select),
+                    "refresh" => {
+                        telegram::haptic(telegram::Haptic::Tap);
+                        trigger_refresh.call(());
+                    }
+                    _ => {}
+                }
+            }
+        });
+    });
 
     let initial = name
         .chars()
@@ -1492,6 +1680,8 @@ fn Main(
             on_install_update: Some(on_install_update),
             on_dismiss_update: Some(Callback::new(move |_| update_dismissed.set(true))),
             window_chrome: window_chrome.clone(),
+            on_refresh: Some(trigger_refresh),
+            refreshing: refreshing(),
             on_tab: move |t| {
                 telegram::haptic(telegram::Haptic::Tap);
                 if t != Tab::Search {
@@ -1637,15 +1827,16 @@ fn Main(
                 if is_mine && !*mine_alive.peek() {
                     mine_alive.set(true);
                 }
+                let se = stage_epoch();
                 let stage_key = match &cur_view {
                     View::Tab(Tab::Home) => "tab-home-empty".to_owned(),
-                    View::Tab(Tab::Search) => "tab-search".to_owned(),
+                    View::Tab(Tab::Search) => format!("tab-search-{se}"),
                     View::Tab(Tab::Mine) => "tab-mine".to_owned(),
-                    View::Tab(Tab::Profile) => "tab-profile".to_owned(),
-                    View::Title { kind, id, .. } => format!("title-{}-{id}", kind.as_str()),
+                    View::Tab(Tab::Profile) => format!("tab-profile-{se}"),
+                    View::Title { kind, id, .. } => format!("title-{}-{id}-{se}", kind.as_str()),
                     View::WatchParty(party) => format!("watch-party-{}", party.target.room_id),
-                    View::Person(id) => format!("person-{id}"),
-                    View::Shelf { id, .. } => format!("shelf-{id}"),
+                    View::Person(id) => format!("person-{id}-{se}"),
+                    View::Shelf { id, .. } => format!("shelf-{id}-{se}"),
                 };
                 rsx! {
                     if home_alive() {
@@ -1677,8 +1868,10 @@ fn Main(
                     }
                     if mine_alive() {
                         div {
+                            key: "tab-mine-{mine_epoch()}",
                             style: if is_mine { "display: contents;" } else { "display: none;" },
                             Mine {
+                                key: "mine-{mine_epoch()}",
                                 token: token.clone(),
                                 items_res: mine_items,
                                 section: my_section,
