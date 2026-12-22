@@ -134,10 +134,11 @@ impl TorrServer {
                     .await?
             }
             None => {
-                let link = src
+                let raw_link = src
                     .magnet
                     .clone()
                     .unwrap_or_else(|| format!("magnet:?xt=urn:btih:{}", src.key));
+                let link = enrich_magnet(&raw_link);
                 self.req(self.http.post(format!("{}/torrents", self.base)))
                     .json(&json!({ "action": "add", "link": link, "title": src.title, "save_to_db": false }))
                     .timeout(std::time::Duration::from_secs(30))
@@ -267,6 +268,37 @@ impl TorrServer {
     }
 }
 
+/// Public trackers appended when a magnet link arrives without any `tr=` entries.
+const FALLBACK_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://opentor.net:6969",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.bitsearch.to:1337/announce",
+    "udp://tracker.dler.com:6969/announce",
+    "udp://tracker.qu.ax:6969/announce",
+    "http://tracker.grepler.com:6969/announce",
+    "http://bt.okmp3.ru:2710/announce",
+];
+
+fn enrich_magnet(link: &str) -> String {
+    let lower = link.to_ascii_lowercase();
+    if !lower.starts_with("magnet:?") || lower.contains("&tr=") || lower.contains("?tr=") {
+        return link.to_owned();
+    }
+    let mut out = String::with_capacity(link.len() + 512);
+    out.push_str(link);
+    for tr in FALLBACK_TRACKERS {
+        out.push_str("&tr=");
+        for chunk in url::form_urlencoded::byte_serialize(tr.as_bytes()) {
+            out.push_str(chunk);
+        }
+    }
+    out
+}
+
 fn entries(stats: Vec<FileStat>) -> Vec<FileEntry> {
     stats
         .into_iter()
@@ -318,5 +350,24 @@ mod tests {
         );
         let st: Status = serde_json::from_value(json!({ "hash": "abc", "file_stats": null })).unwrap();
         assert!(st.file_stats.is_empty());
+    }
+
+    #[test]
+    fn enrich_magnet_adds_trackers_only_when_missing() {
+        let bare = "magnet:?xt=urn:btih:DF6E86E8C70D85B8062E85D6E0A6702521B2E69C";
+        let enriched = enrich_magnet(bare);
+        assert!(enriched.starts_with(bare));
+        assert!(enriched.contains("&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"));
+        assert!(enriched.contains("&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce"));
+
+        let with_tracker =
+            "magnet:?xt=urn:btih:2f46d80415bc5ea3906c89c6607bcd7e464689d5&tr=http%3A%2F%2Fbt2.t-ru.org%2Fann";
+        assert_eq!(enrich_magnet(with_tracker), with_tracker);
+
+        let with_query_tracker = "magnet:?tr=udp%3A%2F%2Fexample.com%3A6969&xt=urn:btih:abc";
+        assert_eq!(enrich_magnet(with_query_tracker), with_query_tracker);
+
+        let non_magnet = "https://example.com/file.torrent";
+        assert_eq!(enrich_magnet(non_magnet), non_magnet);
     }
 }
