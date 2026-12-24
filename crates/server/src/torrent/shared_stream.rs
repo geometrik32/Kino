@@ -29,14 +29,20 @@ use super::{
 pub const MAX_SHARED_ROOMS: usize = 4;
 /// Maximum ring-buffer bytes retained in RAM per active Watch Party room (64 MiB).
 pub const ROOM_RING_MAX_BYTES: usize = 64 * 1024 * 1024;
-/// Pause reading `ffmpeg` stdout once the write head is this far ahead of the furthest reader.
-const MAX_AHEAD_OF_READERS_BYTES: usize = 48 * 1024 * 1024;
+/// Pause reading `ffmpeg` stdout once the write head is this far ahead of the slowest active reader,
+/// leaving 20 MiB of headroom before the 64 MiB ring buffer evicts unread fragments.
+const MAX_AHEAD_OF_READERS_BYTES: usize = 44 * 1024 * 1024;
+/// Liveness floor: if the fastest active reader is closer than this to the write head while another
+/// reader is stalled far behind, keep producing so healthy viewers never starve.
+const FAST_READER_MIN_HEADROOM_BYTES: usize = 8 * 1024 * 1024;
 /// Keep a room's shared buffer warm across brief reconnects when active readers drop to 0.
 const IDLE_NO_READERS_TTL: Duration = Duration::from_secs(30);
 /// Maximum time a single reader may stall without reading before its HTTP connection is closed.
 const READER_IDLE_TIMEOUT: Duration = Duration::from_secs(540);
 /// Maximum cached solo keyframe start-PTS lookups kept in memory.
 const MAX_PTS_CACHE_ENTRIES: usize = 256;
+/// How long a client's exact subscribed start offset is remembered for `/meta` alignment.
+const CLIENT_START_TTL: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
 struct BufferedFragment {
@@ -46,12 +52,24 @@ struct BufferedFragment {
     track_dts: Vec<(u32, u64)>,
     start_sec: f64,
     end_sec: f64,
+    end_byte: u64,
+    is_keyframe: bool,
 }
 
 impl BufferedFragment {
     fn byte_len(&self) -> usize {
         self.moof.len() + self.mdat.len()
     }
+
+    fn start_byte(&self) -> u64 {
+        self.end_byte.saturating_sub(self.byte_len() as u64)
+    }
+}
+
+struct ReaderSlot {
+    byte_pos: u64,
+    client_id: Option<String>,
+    cancel: Arc<Notify>,
 }
 
 struct RingState {
@@ -64,8 +82,9 @@ struct RingState {
     eof: bool,
     error: Option<String>,
     last_access: Instant,
-    reader_progress: HashMap<u64, u64>,
+    reader_slots: HashMap<u64, ReaderSlot>,
     next_reader_id: u64,
+    client_starts: HashMap<String, (u64, f64, Instant)>,
 }
 
 impl RingState {
@@ -80,13 +99,14 @@ impl RingState {
             eof: false,
             error: None,
             last_access: Instant::now(),
-            reader_progress: HashMap::new(),
+            reader_slots: HashMap::new(),
             next_reader_id: 1,
+            client_starts: HashMap::new(),
         }
     }
 
     fn covers_timestamp(&self, actual_base_sec: f64, target_sec: f64) -> bool {
-        if self.error.is_some() {
+        if self.error.is_some() || self.eof {
             return false;
         }
         let Some(first) = self.fragments.front() else {
@@ -99,29 +119,53 @@ impl RingState {
         target_sec + 3.0 >= first.start_sec && target_sec <= last_end + 12.0
     }
 
-    fn pick_start_fragment(&self, actual_base_sec: f64, requested_sec: f64) -> Option<(u64, f64, HashMap<u32, i128>)> {
+    fn pick_start_fragment(
+        &self,
+        actual_base_sec: f64,
+        requested_sec: f64,
+        room_pos_sec: Option<f64>,
+    ) -> Option<(u64, f64, HashMap<u32, i128>, u64)> {
         let first = self.fragments.front()?;
-        // If the very first fragment of the stream is still in the 64 MiB ring and close to requested_sec,
-        // stream from seq 0 without patching when requested_sec is near base_start.
-        if first.seq == 0 && requested_sec <= actual_base_sec + 2.5 {
-            return Some((0, actual_base_sec, HashMap::new()));
+        // If a stale reconnect asks for a timestamp already evicted from the ring, aim at the room's
+        // authoritative live position (when inside the ring) rather than resetting the whole room.
+        let effective_target = if requested_sec + 3.0 < first.start_sec {
+            room_pos_sec
+                .filter(|&rp| rp + 3.0 >= first.start_sec)
+                .unwrap_or(first.start_sec)
+        } else {
+            requested_sec
+        };
+
+        // If the very first fragment of the stream is still in the 64 MiB ring and close to effective_target,
+        // stream from seq 0 without patching when effective_target is near base_start.
+        if first.seq == 0 && effective_target <= actual_base_sec + 2.5 {
+            return Some((0, actual_base_sec, HashMap::new(), first.start_byte()));
         }
-        // Otherwise pick the latest fragment at or just before `requested_sec` and rebase its `tfdt` to 0.
+        // Otherwise pick the latest keyframe fragment at or just before `effective_target` and rebase its `tfdt` to 0
+        // so browser decoders can render immediately without waiting for the next GOP.
         let chosen = self
             .fragments
             .iter()
             .rev()
-            .find(|f| f.start_sec <= requested_sec + 0.5)
+            .find(|f| f.is_keyframe && f.start_sec <= effective_target + 0.5)
+            .or_else(|| self.fragments.iter().find(|f| f.is_keyframe))
             .unwrap_or(first);
         let mut deltas = HashMap::with_capacity(chosen.track_dts.len());
         for &(tid, base_dts) in &chosen.track_dts {
             deltas.insert(tid, -i128::from(base_dts));
         }
-        Some((chosen.seq, chosen.start_sec, deltas))
+        Some((chosen.seq, chosen.start_sec, deltas, chosen.start_byte()))
     }
 
-    fn furthest_reader_bytes(&self) -> Option<u64> {
-        self.reader_progress.values().copied().max()
+    fn should_pause_for_readers(&self) -> bool {
+        let Some(slowest) = self.reader_slots.values().map(|r| r.byte_pos).min() else {
+            return self.ring_bytes >= MAX_AHEAD_OF_READERS_BYTES;
+        };
+        let fastest = self.reader_slots.values().map(|r| r.byte_pos).max().unwrap_or(slowest);
+        let ahead_of_slowest = self.total_produced_bytes.saturating_sub(slowest);
+        let ahead_of_fastest = self.total_produced_bytes.saturating_sub(fastest);
+        ahead_of_slowest >= MAX_AHEAD_OF_READERS_BYTES as u64
+            && ahead_of_fastest >= FAST_READER_MIN_HEADROOM_BYTES as u64
     }
 }
 
@@ -174,6 +218,8 @@ pub struct SharedTranscodeParams<'a> {
     pub file_index: i32,
     pub input: &'a str,
     pub start_sec: u64,
+    pub room_pos_sec: Option<f64>,
+    pub client_id: Option<&'a str>,
     pub audio: i32,
     pub copy_video: bool,
     pub downscale_1080p: bool,
@@ -216,7 +262,16 @@ impl SharedStreamHub {
         if !p.room_id.is_empty() {
             if let Some(existing) = self.find_reusable_session(p) {
                 let st = existing.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((_, start_sec, _)) = st.pick_start_fragment(existing.actual_start_sec, p.start_sec as f64) {
+                if let Some(cid) = p.client_id {
+                    if let Some(&(req_s, act_s, at)) = st.client_starts.get(cid) {
+                        if at.elapsed() <= CLIENT_START_TTL && req_s == p.start_sec {
+                            return act_s;
+                        }
+                    }
+                }
+                if let Some((_, start_sec, _, _)) =
+                    st.pick_start_fragment(existing.actual_start_sec, p.start_sec as f64, p.room_pos_sec)
+                {
                     return start_sec;
                 }
                 return existing.actual_start_sec;
@@ -272,12 +327,22 @@ impl SharedStreamHub {
             return None;
         }
         let st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.covers_timestamp(sess.actual_start_sec, p.start_sec as f64)
-            .then(|| Arc::clone(sess))
+        if st.covers_timestamp(sess.actual_start_sec, p.start_sec as f64) {
+            return Some(Arc::clone(sess));
+        }
+        // Protect an active room's live stream from being destroyed by a single viewer's stale
+        // browser reconnect (e.g. retrying an old `start=` URL while the room moved ahead).
+        if sess.active_readers.load(Ordering::Relaxed) > 0
+            && p.room_pos_sec
+                .is_some_and(|rp| st.covers_timestamp(sess.actual_start_sec, rp))
+        {
+            return Some(Arc::clone(sess));
+        }
+        None
     }
 
     /// Attaches a viewer to the room's shared 64 MiB ring buffer, spawning the room's single
-    /// `ffmpeg` transcode session if none covers `p.start_sec`.
+    /// `ffmpeg` transcode session if none covers `p.start_sec` (or the live room position).
     pub async fn subscribe(&self, p: SharedTranscodeParams<'_>) -> Result<SharedStreamSubscription, String> {
         let sess = if let Some(existing) = self.find_reusable_session(&p) {
             tracing::info!(
@@ -286,6 +351,7 @@ impl SharedStreamHub {
                 file_index = p.file_index,
                 audio = p.audio,
                 requested_start = p.start_sec,
+                room_pos = ?p.room_pos_sec,
                 base_actual_start = existing.actual_start_sec,
                 active_readers = existing.active_readers.load(Ordering::Relaxed) + 1,
                 "viewer attached to existing shared room stream buffer"
@@ -300,7 +366,8 @@ impl SharedStreamHub {
             }
         };
 
-        self.spawn_reader(sess, p.start_sec as f64).await
+        self.spawn_reader(sess, p.start_sec, p.room_pos_sec, p.client_id.map(str::to_owned))
+            .await
     }
 
     async fn create_session(&self, p: &SharedTranscodeParams<'_>) -> Result<Arc<SharedSession>, String> {
@@ -416,11 +483,14 @@ impl SharedStreamHub {
     async fn spawn_reader(
         &self,
         sess: Arc<SharedSession>,
-        requested_sec: f64,
+        requested_start_sec: u64,
+        room_pos_sec: Option<f64>,
+        client_id: Option<String>,
     ) -> Result<SharedStreamSubscription, String> {
         // Wait until `init_bytes` + at least the first fragment arrive (up to 55s on cold torrent connect).
         let deadline = Instant::now() + Duration::from_secs(55);
-        let (init_bytes, mut next_seq, actual_start_sec, deltas, reader_id) = loop {
+        let cancel = Arc::new(Notify::new());
+        let (init_bytes, mut next_seq, actual_start_sec, mut deltas, reader_id) = loop {
             let notified = sess.notify.notified();
             {
                 let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -429,13 +499,31 @@ impl SharedStreamHub {
                     return Err(err.clone());
                 }
                 if let Some(init) = st.init_bytes.clone() {
-                    if let Some((start_seq, start_sec, deltas)) =
-                        st.pick_start_fragment(sess.actual_start_sec, requested_sec)
+                    if let Some((start_seq, start_sec, deltas, start_byte)) =
+                        st.pick_start_fragment(sess.actual_start_sec, requested_start_sec as f64, room_pos_sec)
                     {
+                        if let Some(ref cid) = client_id {
+                            // Supersede any stale duplicate HTTP connection from the exact same client tab.
+                            for slot in st.reader_slots.values() {
+                                if slot.client_id.as_deref() == Some(cid.as_str()) {
+                                    slot.cancel.notify_one();
+                                }
+                            }
+                            st.client_starts
+                                .retain(|_, (_, _, at)| at.elapsed() <= CLIENT_START_TTL);
+                            st.client_starts
+                                .insert(cid.clone(), (requested_start_sec, start_sec, Instant::now()));
+                        }
                         let rid = st.next_reader_id;
                         st.next_reader_id = st.next_reader_id.wrapping_add(1);
-                        let prod = st.total_produced_bytes;
-                        st.reader_progress.insert(rid, prod);
+                        st.reader_slots.insert(
+                            rid,
+                            ReaderSlot {
+                                byte_pos: start_byte,
+                                client_id: client_id.clone(),
+                                cancel: Arc::clone(&cancel),
+                            },
+                        );
                         break (init, start_seq, start_sec, deltas, rid);
                     }
                     if st.eof {
@@ -468,7 +556,7 @@ impl SharedStreamHub {
                     self.sess.active_readers.fetch_sub(1, Ordering::Relaxed);
                     let mut st = self.sess.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.last_access = Instant::now();
-                    st.reader_progress.remove(&self.reader_id);
+                    st.reader_slots.remove(&self.reader_id);
                     drop(st);
                     self.sess.notify.notify_waiters();
                 }
@@ -478,10 +566,13 @@ impl SharedStreamHub {
                 reader_id,
             };
 
-            if tokio::time::timeout(READER_IDLE_TIMEOUT, tx.send(Ok(init_bytes)))
-                .await
-                .is_err()
-            {
+            let sent_init = tokio::select! {
+                biased;
+                _ = cancel.notified() => false,
+                _ = tx.closed() => false,
+                res = tokio::time::timeout(READER_IDLE_TIMEOUT, tx.send(Ok(init_bytes))) => matches!(res, Ok(Ok(()))),
+            };
+            if !sent_init {
                 return;
             }
 
@@ -495,7 +586,7 @@ impl SharedStreamHub {
                     st.last_access = Instant::now();
                     if let Some(first) = st.fragments.front() {
                         if next_seq < first.seq {
-                            // Reader paused longer than the entire 64 MiB window while others kept watching;
+                            // Reader stalled longer than the entire 64 MiB window while others kept watching;
                             // close cleanly so the client resyncs at the live room position.
                             tracing::warn!(
                                 room_id = %sess.room_id,
@@ -507,10 +598,7 @@ impl SharedStreamHub {
                         }
                     }
                     let found = st.fragments.iter().find(|f| f.seq == next_seq).cloned();
-                    if found.is_some() {
-                        let cur_prod = st.total_produced_bytes;
-                        st.reader_progress.insert(reader_id, cur_prod);
-                    } else if st.eof || st.error.is_some() {
+                    if found.is_none() && (st.eof || st.error.is_some()) {
                         return;
                     }
                     found
@@ -518,9 +606,11 @@ impl SharedStreamHub {
 
                 if let Some(frag) = next_frag {
                     next_seq = frag.seq + 1;
-                    sess.notify.notify_waiters();
                     let moof_out = if needs_patch {
                         local_seq = local_seq.saturating_add(1);
+                        for &(tid, base_dts) in &frag.track_dts {
+                            deltas.entry(tid).or_insert_with(|| -i128::from(base_dts));
+                        }
                         let mut patched = frag.moof.to_vec();
                         if fmp4::patch_moof(&mut patched, local_seq, &deltas).is_err() {
                             return;
@@ -531,6 +621,7 @@ impl SharedStreamHub {
                     };
                     let send_moof = tokio::select! {
                         biased;
+                        _ = cancel.notified() => Err(()),
                         _ = tx.closed() => Err(()),
                         res = tokio::time::timeout(READER_IDLE_TIMEOUT, tx.send(Ok(moof_out))) => {
                             match res {
@@ -544,6 +635,7 @@ impl SharedStreamHub {
                     }
                     let send_mdat = tokio::select! {
                         biased;
+                        _ = cancel.notified() => Err(()),
                         _ = tx.closed() => Err(()),
                         res = tokio::time::timeout(READER_IDLE_TIMEOUT, tx.send(Ok(frag.mdat))) => {
                             match res {
@@ -555,9 +647,17 @@ impl SharedStreamHub {
                     if send_mdat.is_err() {
                         return;
                     }
+                    {
+                        let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(slot) = st.reader_slots.get_mut(&reader_id) {
+                            slot.byte_pos = frag.end_byte;
+                        }
+                    }
+                    sess.notify.notify_waiters();
                 } else {
                     tokio::select! {
                         biased;
+                        _ = cancel.notified() => return,
                         _ = tx.closed() => return,
                         _ = notified => {}
                     }
@@ -597,9 +697,7 @@ async fn run_producer(
                 }
                 if readers > 0 {
                     idle_since = None;
-                    st.furthest_reader_bytes().is_some_and(|furthest| {
-                        st.total_produced_bytes.saturating_sub(furthest) >= MAX_AHEAD_OF_READERS_BYTES as u64
-                    })
+                    st.should_pause_for_readers()
                 } else {
                     let since = *idle_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= IDLE_NO_READERS_TTL {
@@ -677,32 +775,36 @@ async fn run_producer(
                         continue;
                     };
                     let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let (start_sec, end_sec, track_dts) = match fmp4::parse_moof(&moof_vec) {
+                    let seq = st.next_seq;
+                    let (start_sec, end_sec, track_dts, is_keyframe) = match fmp4::parse_moof(&moof_vec) {
                         Ok(info) => {
                             let dts_list: Vec<(u32, u64)> =
                                 info.tracks.iter().map(|t| (t.track_id, t.base_dts)).collect();
-                            let (s_sec, e_sec) = if let Some((ptid, timescale)) = st.primary_track {
+                            let (s_sec, e_sec, kf) = if let Some((ptid, timescale)) = st.primary_track {
                                 if let Some(tr) = info.tracks.iter().find(|t| t.track_id == ptid && timescale > 0) {
                                     let s = sess.actual_start_sec + (tr.base_dts as f64 / f64::from(timescale));
                                     let dur = tr.total_duration as f64 / f64::from(timescale);
-                                    (s, s + dur.max(0.5))
+                                    (s, s + dur.max(0.5), seq == 0 || tr.is_keyframe)
                                 } else {
-                                    let approx = sess.actual_start_sec + st.next_seq as f64;
-                                    (approx, approx + 1.0)
+                                    let approx = sess.actual_start_sec + seq as f64;
+                                    (approx, approx + 1.0, seq == 0)
                                 }
                             } else {
-                                let approx = sess.actual_start_sec + st.next_seq as f64;
-                                (approx, approx + 1.0)
+                                let approx = sess.actual_start_sec + seq as f64;
+                                (approx, approx + 1.0, seq == 0)
                             };
-                            (s_sec, e_sec, dts_list)
+                            (s_sec, e_sec, dts_list, kf)
                         }
                         Err(_) => {
-                            let approx = sess.actual_start_sec + st.next_seq as f64;
-                            (approx, approx + 1.0, Vec::new())
+                            let approx = sess.actual_start_sec + seq as f64;
+                            (approx, approx + 1.0, Vec::new(), seq == 0)
                         }
                     };
-                    let seq = st.next_seq;
                     st.next_seq = st.next_seq.saturating_add(1);
+                    let added = moof_vec.len() + bx.len();
+                    st.ring_bytes = st.ring_bytes.saturating_add(added);
+                    st.total_produced_bytes = st.total_produced_bytes.saturating_add(added as u64);
+                    let end_byte = st.total_produced_bytes;
                     let frag = BufferedFragment {
                         seq,
                         moof: Bytes::from(moof_vec),
@@ -710,10 +812,9 @@ async fn run_producer(
                         track_dts,
                         start_sec,
                         end_sec,
+                        end_byte,
+                        is_keyframe,
                     };
-                    let added = frag.byte_len();
-                    st.ring_bytes = st.ring_bytes.saturating_add(added);
-                    st.total_produced_bytes = st.total_produced_bytes.saturating_add(added as u64);
                     st.fragments.push_back(frag);
                     while st.ring_bytes > ROOM_RING_MAX_BYTES && st.fragments.len() > 1 {
                         if let Some(evicted) = st.fragments.pop_front() {
@@ -782,6 +883,8 @@ mod tests {
             track_dts: vec![(1, 50_000), (2, 240_000)],
             start_sec: 105.0,
             end_sec: 106.0,
+            end_byte: 8,
+            is_keyframe: true,
         });
         ring.fragments.push_back(BufferedFragment {
             seq: 6,
@@ -790,12 +893,99 @@ mod tests {
             track_dts: vec![(1, 60_000), (2, 288_000)],
             start_sec: 106.0,
             end_sec: 107.0,
+            end_byte: 16,
+            is_keyframe: true,
         });
         assert!(ring.covers_timestamp(100.0, 106.2));
-        let (seq, start_sec, deltas) = ring.pick_start_fragment(100.0, 106.2).expect("picked fragment");
+        let (seq, start_sec, deltas, start_byte) =
+            ring.pick_start_fragment(100.0, 106.2, None).expect("picked fragment");
         assert_eq!(seq, 6);
+        assert_eq!(start_byte, 8);
         assert!((start_sec - 106.0).abs() < 1e-6);
         assert_eq!(deltas.get(&1), Some(&-60_000));
         assert_eq!(deltas.get(&2), Some(&-288_000));
+    }
+
+    #[test]
+    fn picks_only_keyframe_and_falls_back_to_room_pos_on_stale_request() {
+        let mut ring = RingState::new();
+        ring.fragments.push_back(BufferedFragment {
+            seq: 10,
+            moof: Bytes::from_static(b"moof"),
+            mdat: Bytes::from_static(b"mdat"),
+            track_dts: vec![(1, 500_000)],
+            start_sec: 50.0,
+            end_sec: 51.0,
+            end_byte: 1_000,
+            is_keyframe: true,
+        });
+        ring.fragments.push_back(BufferedFragment {
+            seq: 11,
+            moof: Bytes::from_static(b"moof"),
+            mdat: Bytes::from_static(b"mdat"),
+            track_dts: vec![(1, 510_000)],
+            start_sec: 51.0,
+            end_sec: 52.0,
+            end_byte: 2_000,
+            is_keyframe: false,
+        });
+        ring.fragments.push_back(BufferedFragment {
+            seq: 12,
+            moof: Bytes::from_static(b"moof"),
+            mdat: Bytes::from_static(b"mdat"),
+            track_dts: vec![(1, 550_000)],
+            start_sec: 55.0,
+            end_sec: 56.0,
+            end_byte: 3_000,
+            is_keyframe: true,
+        });
+        ring.fragments.push_back(BufferedFragment {
+            seq: 13,
+            moof: Bytes::from_static(b"moof"),
+            mdat: Bytes::from_static(b"mdat"),
+            track_dts: vec![(1, 560_000)],
+            start_sec: 56.0,
+            end_sec: 57.0,
+            end_byte: 4_000,
+            is_keyframe: false,
+        });
+
+        // Asking for 51.5s must attach at keyframe seq 10 (50.0s), skipping non-keyframe seq 11.
+        let (seq, start_sec, _, _) = ring.pick_start_fragment(40.0, 51.5, None).expect("keyframe");
+        assert_eq!(seq, 10);
+        assert!((start_sec - 50.0).abs() < 1e-6);
+
+        // Stale reconnect asking for 4.0s while room is at 56.2s must jump to keyframe seq 12 (55.0s).
+        let (seq, start_sec, _, _) = ring.pick_start_fragment(40.0, 4.0, Some(56.2)).expect("stale fallback");
+        assert_eq!(seq, 12);
+        assert!((start_sec - 55.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn backpressure_tracks_slowest_reader_with_fast_reader_liveness() {
+        let mut ring = RingState::new();
+        ring.total_produced_bytes = 50 * 1024 * 1024;
+        ring.reader_slots.insert(
+            1,
+            ReaderSlot {
+                byte_pos: 2 * 1024 * 1024, // 48 MiB behind write head (>= 44 MiB)
+                client_id: Some("slow".into()),
+                cancel: Arc::new(Notify::new()),
+            },
+        );
+        ring.reader_slots.insert(
+            2,
+            ReaderSlot {
+                byte_pos: 10 * 1024 * 1024, // 40 MiB behind write head (>= 8 MiB headroom)
+                client_id: Some("fast".into()),
+                cancel: Arc::new(Notify::new()),
+            },
+        );
+        // Both readers have plenty of buffer ahead -> producer must pause to protect slow reader.
+        assert!(ring.should_pause_for_readers());
+
+        // Fast reader catches up to 4 MiB below write head (< 8 MiB headroom) -> producer resumes for liveness.
+        ring.reader_slots.get_mut(&2).unwrap().byte_pos = 46 * 1024 * 1024;
+        assert!(!ring.should_pause_for_readers());
     }
 }

@@ -1561,11 +1561,18 @@ struct StreamQuery {
     audio: Option<i32>,
     start: Option<u64>,
     room: Option<String>,
+    cid: Option<String>,
 }
 
 fn sanitize_room_id(raw: Option<&str>) -> Option<&str> {
     let s = raw?.trim();
     (!s.is_empty() && s.len() <= 96 && s.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+        .then_some(s)
+}
+
+fn sanitize_client_id(raw: Option<&str>) -> Option<&str> {
+    let s = raw?.trim();
+    (!s.is_empty() && s.len() <= 128 && s.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
         .then_some(s)
 }
 
@@ -1585,6 +1592,10 @@ async fn stream_meta(
     let audio = q.audio.unwrap_or(0).max(0);
     let start = q.start.unwrap_or(0);
     let room_id = sanitize_room_id(q.room.as_deref()).unwrap_or("");
+    let client_id = sanitize_client_id(q.cid.as_deref());
+    let room_pos_sec = (!room_id.is_empty())
+        .then(|| state.sync.room_position(room_id))
+        .flatten();
     let input = input_of(&state, &c).await?;
     let params = torrent::shared_stream::SharedTranscodeParams {
         room_id,
@@ -1592,6 +1603,8 @@ async fn stream_meta(
         file_index: c.i,
         input: &input,
         start_sec: start,
+        room_pos_sec,
+        client_id,
         audio,
         copy_video: c.v,
         downscale_1080p: c.d,
@@ -1625,6 +1638,8 @@ async fn stream(
         }
         let start = q.start.unwrap_or(0);
         if let Some(room_id) = sanitize_room_id(q.room.as_deref()) {
+            let client_id = sanitize_client_id(q.cid.as_deref());
+            let room_pos_sec = state.sync.room_position(room_id);
             let sub = media
                 .shared_streams
                 .subscribe(torrent::shared_stream::SharedTranscodeParams {
@@ -1633,6 +1648,8 @@ async fn stream(
                     file_index: c.i,
                     input: &input,
                     start_sec: start,
+                    room_pos_sec,
+                    client_id,
                     audio,
                     copy_video: c.v,
                     downscale_1080p: c.d,
@@ -1649,13 +1666,18 @@ async fn stream(
                 file_index = c.i,
                 audio,
                 requested_start = start,
+                room_pos = ?room_pos_sec,
                 actual_start_sec = sub.actual_start_sec,
                 "serving shared room transcoded stream"
             );
             let body =
                 futures_util::stream::unfold(sub.rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
             return Ok((
-                [(header::CONTENT_TYPE, "video/mp4"), (header::CACHE_CONTROL, "no-store")],
+                [
+                    (header::CONTENT_TYPE, "video/mp4"),
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::ACCEPT_RANGES, "none"),
+                ],
                 Body::from_stream(body),
             )
                 .into_response());
@@ -1761,7 +1783,11 @@ async fn stream(
         });
         let body = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
         return Ok((
-            [(header::CONTENT_TYPE, "video/mp4"), (header::CACHE_CONTROL, "no-store")],
+            [
+                (header::CONTENT_TYPE, "video/mp4"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::ACCEPT_RANGES, "none"),
+            ],
             Body::from_stream(body),
         )
             .into_response());

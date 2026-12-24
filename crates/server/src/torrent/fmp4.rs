@@ -36,6 +36,14 @@ pub struct TrackFragInfo {
     pub track_id: u32,
     pub base_dts: u64,
     pub total_duration: u64,
+    pub is_keyframe: bool,
+}
+
+/// Returns true when ISO BMFF `sample_flags` denote a sync sample (keyframe / IDR).
+pub fn sample_flags_is_keyframe(flags: u32) -> bool {
+    let is_non_sync = (flags & 0x0001_0000) != 0;
+    let depends_on = (flags >> 24) & 0x3;
+    !is_non_sync && depends_on != 1
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +202,7 @@ struct ParsedTraf {
     tfdt_v1: bool,
     first_data_offset: Option<i32>,
     first_sample_size: Option<u32>,
+    first_sample_flags: Option<u32>,
 }
 
 fn parse_traf(moof: &[u8], traf_start: usize, traf: &[u8]) -> anyhow::Result<ParsedTraf> {
@@ -205,6 +214,9 @@ fn parse_traf(moof: &[u8], traf_start: usize, traf: &[u8]) -> anyhow::Result<Par
     let mut track_id = None;
     let mut default_dur = 0u32;
     let mut default_sz = 0u32;
+    let mut default_sample_flags = None;
+    let mut trun_first_sample_flags = None;
+    let mut sample0_flags = None;
     let mut base_dts = None;
     let mut tfdt_abs_off = None;
     let mut tfdt_v1 = true;
@@ -239,6 +251,10 @@ fn parse_traf(moof: &[u8], traf_start: usize, traf: &[u8]) -> anyhow::Result<Par
             }
             if flags & 0x10 != 0 {
                 default_sz = read_u32(payload, p).unwrap_or(0);
+                p += 4;
+            }
+            if flags & 0x20 != 0 {
+                default_sample_flags = read_u32(payload, p);
             }
         } else if &ctyp == b"tfdt" {
             let ver = payload.first().copied().unwrap_or(0);
@@ -263,6 +279,9 @@ fn parse_traf(moof: &[u8], traf_start: usize, traf: &[u8]) -> anyhow::Result<Par
                 p += 4;
             }
             if flags & 0x04 != 0 {
+                if trun_first_sample_flags.is_none() {
+                    trun_first_sample_flags = read_u32(payload, p);
+                }
                 p += 4;
             }
             if flags & 0x0f00 == 0 {
@@ -293,6 +312,9 @@ fn parse_traf(moof: &[u8], traf_start: usize, traf: &[u8]) -> anyhow::Result<Par
                         first_sample_size = Some(sz);
                     }
                     if flags & 0x400 != 0 {
+                        if idx == 0 && sample0_flags.is_none() {
+                            sample0_flags = read_u32(payload, p);
+                        }
                         p += 4;
                     }
                     if flags & 0x800 != 0 {
@@ -322,6 +344,7 @@ fn parse_traf(moof: &[u8], traf_start: usize, traf: &[u8]) -> anyhow::Result<Par
         tfdt_v1,
         first_data_offset,
         first_sample_size,
+        first_sample_flags: trun_first_sample_flags.or(sample0_flags).or(default_sample_flags),
     })
 }
 
@@ -372,6 +395,7 @@ pub fn parse_moof(moof: &[u8]) -> anyhow::Result<MoofInfo> {
                 track_id: t.track_id,
                 base_dts: t.base_dts,
                 total_duration: t.total_duration,
+                is_keyframe: t.first_sample_flags.is_none_or(sample_flags_is_keyframe),
             })
             .collect(),
     })
@@ -397,13 +421,13 @@ pub fn first_sample_sha256(moof: &[u8], mdat: &[u8], track_id: u32) -> Option<St
 }
 
 /// Rewrites `mfhd.sequence_number` and every track's `tfdt` by `dts_deltas` in place.
+/// Clamps minor negative shifts (e.g. interleaved audio/B-frame packets slightly before the chosen video keyframe) to `0`.
 pub fn patch_moof(moof: &mut [u8], new_seq: u32, dts_deltas: &HashMap<u32, i128>) -> anyhow::Result<()> {
     let (_, seq_off, trafs) = parse_moof_internal(moof)?;
     moof[seq_off..seq_off + 4].copy_from_slice(&new_seq.to_be_bytes());
     for t in trafs {
         let delta = dts_deltas.get(&t.track_id).copied().unwrap_or(0);
-        let shifted = i128::from(t.base_dts) + delta;
-        ensure!(shifted >= 0, "negative shifted tfdt for track {}", t.track_id);
+        let shifted = (i128::from(t.base_dts) + delta).max(0);
         let new_dts = u64::try_from(shifted)?;
         if t.tfdt_v1 {
             moof[t.tfdt_abs_off..t.tfdt_abs_off + 8].copy_from_slice(&new_dts.to_be_bytes());
@@ -743,5 +767,30 @@ mod tests {
             prep.split_idr_hash.as_deref(),
             Some(hex::encode(Sha256::digest(b"k3")).as_str())
         );
+    }
+
+    #[test]
+    fn parses_keyframe_and_non_keyframe_sample_flags() {
+        let build = |first_flags: u32| {
+            let mfhd = make_full_box(b"mfhd", 0, 0, &1u32.to_be_bytes());
+            let tfhd = make_full_box(b"tfhd", 0, 0x02_0000, &1u32.to_be_bytes());
+            let tfdt = make_full_box(b"tfdt", 1, 0, &10_000u64.to_be_bytes());
+            let mut trun_r = Vec::new();
+            trun_r.extend_from_slice(&1u32.to_be_bytes()); // sample_count
+            trun_r.extend_from_slice(&first_flags.to_be_bytes()); // first_sample_flags (flag 0x04)
+            trun_r.extend_from_slice(&16000u32.to_be_bytes()); // sample_duration (flag 0x100)
+            let trun = make_full_box(b"trun", 0, 0x0104, &trun_r);
+            let mut traf = tfhd;
+            traf.extend_from_slice(&tfdt);
+            traf.extend_from_slice(&trun);
+            let mut body = mfhd;
+            body.extend_from_slice(&make_box(b"traf", &traf));
+            make_box(b"moof", &body)
+        };
+
+        let key_moof = build(0x0200_0000);
+        let non_key_moof = build(0x0101_0000);
+        assert!(parse_moof(&key_moof).unwrap().tracks[0].is_keyframe);
+        assert!(!parse_moof(&non_key_moof).unwrap().tracks[0].is_keyframe);
     }
 }

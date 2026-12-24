@@ -927,6 +927,7 @@ pub fn Player(
     let mut seeking_target = use_signal(|| None::<f64>);
     let mut seek_guard_gen = use_signal(|| 0u32);
     let mut meta_fetch_gen = use_signal(|| 0u32);
+    let mut active_meta_url = use_signal(|| None::<String>);
     let mut pause_catchup_target = use_signal(|| None::<f64>);
     let mut pause_catchup_gen = use_signal(|| 0u32);
     let mut force_transcode = use_signal(|| false);
@@ -1208,19 +1209,23 @@ pub fn Player(
         } else {
             (at, 0.0, at)
         };
+        let sync_cid = ui.peek().sync_client_id.clone();
         pause_catchup_target.set(None);
         let (mut src, off) = if transcode {
             last_reload_ms.set(platform::now_ms());
             pending_seek.set(None);
             arm_seeking_target(None);
-            (i.shared_transcoded_url(audio, url_at, shared_room.as_deref()), off)
+            (
+                i.shared_transcoded_url_with_client(audio, url_at, shared_room.as_deref(), Some(&sync_cid)),
+                off,
+            )
         } else {
             pending_seek.set((!native && at > 0.0).then_some(at));
             arm_seeking_target(None);
             (i.stream.clone(), 0.0)
         };
         if force_reload {
-            if !native && shared_room.is_none() {
+            if !native {
                 src = bust_cache_url(&src, platform::now_ms());
             }
             if transcode {
@@ -1241,10 +1246,8 @@ pub fn Player(
                 }
                 return;
             }
-            if shared_room.is_none() {
-                // Seeking back to the same start second (e.g. 0:00): bust identical URL so `<video>` actually reloads.
-                src = bust_cache_url(&src, platform::now_ms());
-            }
+            // Seeking back to the same start second (e.g. 0:00): bust identical URL so `<video>` actually reloads.
+            src = bust_cache_url(&src, platform::now_ms());
         } else if !native && !transcode && ui.peek().src == src {
             if (ui.peek().position - at).abs() > 1.5 {
                 if let Some(v) = video() {
@@ -1316,8 +1319,9 @@ pub fn Player(
         sync::set_playback_state(effective_at, ui.peek().duration, false);
         let my_meta_gen = *meta_fetch_gen.peek() + 1;
         meta_fetch_gen.set(my_meta_gen);
-        if transcode && url_at >= 1.0 {
-            let meta_url = i.transcoded_meta_url(audio, url_at, shared_room.as_deref());
+        if transcode && (url_at >= 1.0 || shared_room.is_some()) {
+            let meta_url = i.transcoded_meta_url_with_client(audio, url_at, shared_room.as_deref(), Some(&sync_cid));
+            active_meta_url.set(shared_room.is_some().then(|| meta_url.clone()));
             let expected_play_gen = play_gen();
             spawn(async move {
                 if let Ok(meta) = api::stream_start_meta(&meta_url).await {
@@ -1338,6 +1342,8 @@ pub fn Player(
                     }
                 }
             });
+        } else {
+            active_meta_url.set(None);
         }
         stall_secs.set(0);
         played.set(false);
@@ -2445,7 +2451,8 @@ pub fn Player(
                                                         let local_pos = offset() + v.current_time();
                                                         let pause_pos = st.position_sec.max(0.0);
                                                         let gap = pause_pos - local_pos;
-                                                        if !v.paused() && gap > 0.14 && gap <= 12.0 {
+                                                        let max_gap = if ui.peek().transcoded { 6.0 } else { 12.0 };
+                                                        if !v.paused() && gap > 0.20 && gap <= max_gap {
                                                             catching_up_to_pause = true;
                                                             let cg = *pause_catchup_gen.peek() + 1;
                                                             pause_catchup_gen.set(cg);
@@ -2480,8 +2487,16 @@ pub fn Player(
                                                                     pause_video();
                                                                     if let Some(v) = video() {
                                                                         if ui.peek().transcoded {
+                                                                            // Never seek past the browser's locally buffered range on a live
+                                                                            // fMP4 stream — doing so forces a full HTTP restart from byte 0.
                                                                             let lt = pause_pos - offset();
-                                                                            if lt >= 0.0 {
+                                                                            let cur_lt = v.current_time();
+                                                                            let buf_end = cur_lt
+                                                                                + v.buffered_ahead().unwrap_or(0.0);
+                                                                            if lt >= 0.0
+                                                                                && (lt - cur_lt).abs() > 0.25
+                                                                                && lt <= buf_end - 0.05
+                                                                            {
                                                                                 v.set_current_time(lt);
                                                                             }
                                                                         } else {
@@ -3104,9 +3119,14 @@ pub fn Player(
                                 if premature_eof || silent_freeze || waiting_stuck {
                                     if auto_reloads() < max_attempts {
                                         auto_reloads.set(auto_reloads() + 1);
-                                        last_advance.set((cur_t, now_ms));
+                                        let reload_at = sync_state
+                                            .peek()
+                                            .as_ref()
+                                            .filter(|st| st.members.len() > 1)
+                                            .map_or(cur_t, |st| clock.peek().expected_position(st, now_ms));
+                                        last_advance.set((reload_at, now_ms));
                                         arm_seeking_target(None);
-                                        open_source(cur_t, true);
+                                        open_source(reload_at, true);
                                         continue;
                                     } else {
                                         let msg = frozen_error_message(
@@ -3272,10 +3292,31 @@ pub fn Player(
                 v.set_rate(target_rate);
                 last_sync_rate = Some(target_rate);
             }
-            if st.members.len() <= 1 || st.paused || st.waiting || !played() || awaiting_ready() || ui.peek().waiting {
+            if st.members.len() <= 1 || st.waiting || awaiting_ready() || ui.peek().waiting {
                 continue;
             }
-            if now_ms - last_seek_cmd_ms() < 5_000 || now_ms - last_reload_ms() < 10_000 {
+            if pause_catchup_target.peek().is_some()
+                || now_ms - last_seek_cmd_ms() < 5_000
+                || now_ms - last_reload_ms() < 10_000
+            {
+                continue;
+            }
+
+            if st.paused {
+                // Re-align a viewer who got stuck far behind the room's pause point (e.g. after a stream reset).
+                let target_pos = st.position_sec.max(0.0);
+                if (local_pos - target_pos).abs() > 8.0 {
+                    last_seek_cmd_ms.set(now_ms);
+                    if !ui.peek().transcoded {
+                        v.set_current_time(target_pos);
+                        ui.with_mut(|s| s.position = target_pos);
+                    } else {
+                        load_source(target_pos);
+                    }
+                }
+                continue;
+            }
+            if !played() {
                 continue;
             }
 
@@ -3857,6 +3898,33 @@ pub fn Player(
                     if !ui.peek().native_video {
                         apply_web_scale(*saved_scale.peek());
                     }
+                    // For shared room streams, refresh exact start offset right after `<video>` receives
+                    // the stream init box so `offset` matches the exact fragment delivered by the server.
+                    if ui.peek().transcoded {
+                        if let Some(meta_url) = active_meta_url.peek().clone() {
+                            let expected_play_gen = play_gen();
+                            let expected_meta_gen = *meta_fetch_gen.peek();
+                            spawn(async move {
+                                if let Ok(meta) = api::stream_start_meta(&meta_url).await {
+                                    if !closing()
+                                        && play_gen() == expected_play_gen
+                                        && *meta_fetch_gen.peek() == expected_meta_gen
+                                        && ui.peek().transcoded
+                                        && meta.actual_start_sec.is_finite()
+                                        && meta.actual_start_sec >= 0.0
+                                        && (meta.actual_start_sec - offset()).abs() > 0.02
+                                    {
+                                        offset.set(meta.actual_start_sec);
+                                        sync::set_stream_offset(meta.actual_start_sec);
+                                        if let Some(v) = video() {
+                                            let exact_pos = meta.actual_start_sec + v.current_time();
+                                            ui.with_mut(|s| s.position = exact_pos);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
                     if let Some(at) = pending_seek.take() {
                         if (v.current_time() - at).abs() > 0.25 {
                             canplay_seen.set(false);
@@ -4032,8 +4100,14 @@ pub fn Player(
                         && auto_reloads() < 2
                     {
                         auto_reloads.set(auto_reloads() + 1);
-                        last_advance.set((pos, platform::now_ms()));
-                        open_source(pos, true);
+                        let now_ms = platform::now_ms();
+                        let reload_at = sync_state
+                            .peek()
+                            .as_ref()
+                            .filter(|st| st.members.len() > 1)
+                            .map_or(pos, |st| clock.peek().expected_position(st, now_ms));
+                        last_advance.set((reload_at, now_ms));
+                        open_source(reload_at, true);
                         return;
                     }
                     save(true);

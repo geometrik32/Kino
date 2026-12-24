@@ -796,27 +796,50 @@ impl PlayInfo {
 
     /// Re-encoded stream optionally bound to a shared Watch Party room buffer (`room_id`).
     pub fn shared_transcoded_url(&self, audio: Option<i32>, start: f64, room_id: Option<&str>) -> String {
+        self.shared_transcoded_url_with_client(audio, start, room_id, None)
+    }
+
+    /// Re-encoded stream bound to a shared Watch Party room buffer and optional `client_id`
+    /// so the server can deduplicate stale connections from the same browser tab.
+    pub fn shared_transcoded_url_with_client(
+        &self,
+        audio: Option<i32>,
+        start: f64,
+        room_id: Option<&str>,
+        client_id: Option<&str>,
+    ) -> String {
         let start_int = start.max(0.0).floor() as i64;
+        let a = audio.unwrap_or(0);
         match room_id.filter(|r| !r.is_empty()) {
-            Some(room) => format!(
-                "{}?audio={}&start={start_int}&room={room}",
-                self.stream,
-                audio.unwrap_or(0)
-            ),
-            None => format!("{}?audio={}&start={start_int}", self.stream, audio.unwrap_or(0)),
+            Some(room) => match client_id.filter(|c| !c.is_empty()) {
+                Some(cid) => format!("{}?audio={a}&start={start_int}&room={room}&cid={cid}", self.stream),
+                None => format!("{}?audio={a}&start={start_int}&room={room}", self.stream),
+            },
+            None => format!("{}?audio={a}&start={start_int}", self.stream),
         }
     }
 
     /// Endpoint returning the exact source keyframe timestamp (`actual_start_sec`) of a transcoded stream.
     pub fn transcoded_meta_url(&self, audio: Option<i32>, start: f64, room_id: Option<&str>) -> String {
+        self.transcoded_meta_url_with_client(audio, start, room_id, None)
+    }
+
+    /// Endpoint returning the exact source keyframe timestamp (`actual_start_sec`) for a client's stream.
+    pub fn transcoded_meta_url_with_client(
+        &self,
+        audio: Option<i32>,
+        start: f64,
+        room_id: Option<&str>,
+        client_id: Option<&str>,
+    ) -> String {
         let start_int = start.max(0.0).floor() as i64;
+        let a = audio.unwrap_or(0);
         match room_id.filter(|r| !r.is_empty()) {
-            Some(room) => format!(
-                "{}/meta?audio={}&start={start_int}&room={room}",
-                self.stream,
-                audio.unwrap_or(0)
-            ),
-            None => format!("{}/meta?audio={}&start={start_int}", self.stream, audio.unwrap_or(0)),
+            Some(room) => match client_id.filter(|c| !c.is_empty()) {
+                Some(cid) => format!("{}/meta?audio={a}&start={start_int}&room={room}&cid={cid}", self.stream),
+                None => format!("{}/meta?audio={a}&start={start_int}&room={room}", self.stream),
+            },
+            None => format!("{}/meta?audio={a}&start={start_int}", self.stream),
         }
     }
 

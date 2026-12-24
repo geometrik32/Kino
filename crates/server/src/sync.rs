@@ -491,6 +491,22 @@ impl SyncHub {
         std::mem::take(&mut *q)
     }
 
+    /// Returns the authoritative current playback position of an active sync room by its `room_id`.
+    pub fn room_position(&self, room_id: &str) -> Option<f64> {
+        if room_id.is_empty() {
+            return None;
+        }
+        let now_ms = Self::now_ms();
+        let rooms = self.rooms.lock().expect("sync rooms lock");
+        for room_arc in rooms.values() {
+            let room = room_arc.lock().expect("sync room lock");
+            if room.id == room_id && room.members.iter().any(|m| m.is_live(now_ms)) {
+                return Some(room.current_pos(now_ms));
+            }
+        }
+        None
+    }
+
     fn record_closed_room(&self, room_id: String) {
         if room_id.is_empty() {
             return;
@@ -1534,6 +1550,9 @@ impl SyncHub {
             SyncClientMsg::Seek { position_sec } => {
                 let prev_pos = room.current_pos(now_ms);
                 let pos = sanitize_pos(position_sec, room.duration_sec);
+                if room.requires_shared_transcode() && (pos < prev_pos - 1.0 || pos > prev_pos + 12.0) {
+                    self.record_closed_room(room.id.clone());
+                }
                 room.anchor_pos = pos;
                 room.anchor_at_ms = now_ms;
                 room.scheduled_start_ms = None;
