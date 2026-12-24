@@ -91,6 +91,20 @@ mod imp {
             }
             Some(0.0)
         }
+        pub fn buffered_contains(&self, t: f64) -> bool {
+            if !t.is_finite() {
+                return false;
+            }
+            let ranges = self.0.buffered();
+            for i in 0..ranges.length() {
+                let Ok(start) = ranges.start(i) else { continue };
+                let Ok(end) = ranges.end(i) else { continue };
+                if t >= start && t <= end - 0.05 {
+                    return true;
+                }
+            }
+            false
+        }
         pub fn set_current_time(&self, t: f64) {
             self.0.set_current_time(t);
         }
@@ -194,6 +208,9 @@ mod imp {
     /// Starts mirroring (nothing to do in a browser).
     pub fn use_bridge() {}
 
+    /// Resets mirrored WebView snapshot (no-op in browser where DOM is read directly).
+    pub fn reset_web_snapshot(_initial_time: f64) {}
+
     /// Native player polling loop (not used in browser).
     pub fn use_native_events(_on_video: dioxus::prelude::Callback<&'static str>) {}
 }
@@ -223,7 +240,10 @@ mod imp {
         time: f64,
         duration: f64,
         paused: bool,
+        ended: bool,
         ready_state: u16,
+        buffered_start: f64,
+        buffered_end: f64,
         buffered_ahead: f64,
         error_code: u16,
     }
@@ -232,7 +252,10 @@ mod imp {
         time: 0.0,
         duration: f64::NAN,
         paused: true,
+        ended: false,
         ready_state: 0,
+        buffered_start: f64::NAN,
+        buffered_end: f64::NAN,
         buffered_ahead: f64::NAN,
         error_code: 0,
     });
@@ -611,7 +634,10 @@ mod imp {
             time: start,
             duration: f64::NAN,
             paused: !autoplay,
+            ended: false,
             ready_state: 0,
+            buffered_start: f64::NAN,
+            buffered_end: f64::NAN,
             buffered_ahead: f64::NAN,
             error_code: 0,
         };
@@ -646,7 +672,10 @@ mod imp {
             time: start,
             duration: f64::NAN,
             paused: !autoplay,
+            ended: false,
             ready_state: 0,
+            buffered_start: f64::NAN,
+            buffered_end: f64::NAN,
             buffered_ahead: f64::NAN,
             error_code: 0,
         };
@@ -949,7 +978,7 @@ mod imp {
             snapshot().paused
         }
         pub fn ended(&self) -> bool {
-            false
+            snapshot().ended
         }
         pub fn ready_state(&self) -> u16 {
             snapshot().ready_state
@@ -964,6 +993,20 @@ mod imp {
             }
             let buf = snapshot().buffered_ahead;
             buf.is_finite().then_some(buf.max(0.0))
+        }
+        pub fn buffered_contains(&self, t: f64) -> bool {
+            if !t.is_finite() {
+                return false;
+            }
+            #[cfg(any(target_os = "android", all(feature = "desktop", not(target_os = "android"))))]
+            if is_native_active() {
+                return false;
+            }
+            let s = snapshot();
+            s.buffered_start.is_finite()
+                && s.buffered_end.is_finite()
+                && t >= s.buffered_start
+                && t <= s.buffered_end - 0.05
         }
         pub fn set_current_time(&self, t: f64) {
             if !t.is_finite() {
@@ -1139,44 +1182,81 @@ mod imp {
     impl Drop for VideoBridgeGuard {
         fn drop(&mut self) {
             run(
-                "if (window.__kinoVideoBridgeTimer) { clearInterval(window.__kinoVideoBridgeTimer); window.__kinoVideoBridgeTimer = null; }"
+                "if (window.__kinoVideoBridgeStop) { try { window.__kinoVideoBridgeStop(); } catch (e) {} } \
+                 if (window.__kinoVideoBridgeTimer) { clearInterval(window.__kinoVideoBridgeTimer); window.__kinoVideoBridgeTimer = null; }"
                     .into(),
             );
         }
     }
 
-    /// Reads the position and state of the `<video>` four times a second.
+    /// Synchronously clears mirrored WebView playback state before loading a new `<video>` source
+    /// so stale `currentTime` from native mpv or a previous stream can never double-add with `offset`.
+    pub fn reset_web_snapshot(initial_time: f64) {
+        *SNAPSHOT.lock().expect("video snapshot") = Snapshot {
+            time: if initial_time.is_finite() {
+                initial_time.max(0.0)
+            } else {
+                0.0
+            },
+            duration: f64::NAN,
+            paused: true,
+            ended: false,
+            ready_state: 0,
+            buffered_start: f64::NAN,
+            buffered_end: f64::NAN,
+            buffered_ahead: f64::NAN,
+            error_code: 0,
+        };
+    }
+
+    /// Reads the position and state of the `<video>` four times a second and on key media events.
     pub fn use_bridge() {
         use_hook(|| {
             spawn(async move {
                 let mut bridge = eval(&format!(
-                    "if (window.__kinoVideoBridgeTimer) {{ clearInterval(window.__kinoVideoBridgeTimer); }} \
-                     window.__kinoVideoBridgeTimer = setInterval(function () {{ \
+                    "if (window.__kinoVideoBridgeStop) {{ try {{ window.__kinoVideoBridgeStop(); }} catch (e) {{}} }} \
+                     if (window.__kinoVideoBridgeTimer) {{ clearInterval(window.__kinoVideoBridgeTimer); }} \
+                     var sync = function () {{ \
                        var v = document.getElementById('{VIDEO_ID}'); \
                        if (v && typeof v.play === 'function') {{ \
-                         var buf = -1; \
+                         var bStart = -1, bEnd = -1, buf = -1; \
                          if (v.buffered && v.buffered.length) {{ \
                            var t = v.currentTime || 0; \
                            for (var i = 0; i < v.buffered.length; i++) {{ \
-                             if (v.buffered.start(i) <= t + 0.5 && v.buffered.end(i) >= t) {{ \
-                               buf = v.buffered.end(i) - t; \
+                             var s = v.buffered.start(i), e = v.buffered.end(i); \
+                             if (s <= t + 0.5 && e >= t) {{ \
+                               bStart = s; bEnd = e; buf = e - t; \
                                break; \
                              }} \
                            }} \
                          }} \
-                         dioxus.send([v.currentTime, isFinite(v.duration) ? v.duration : -1, v.paused, v.readyState, buf, v.error ? v.error.code : 0]); \
+                         dioxus.send([v.currentTime, isFinite(v.duration) ? v.duration : -1, !!v.paused, !!v.ended, v.readyState, bStart, bEnd, buf, v.error ? v.error.code : 0]); \
                        }} \
-                     }}, 250);"
+                     }}; \
+                     var onEv = function (e) {{ if (e && e.target && e.target.id === '{VIDEO_ID}') sync(); }}; \
+                     var evs = ['loadedmetadata', 'canplay', 'playing', 'pause', 'ended', 'seeked']; \
+                     for (var k = 0; k < evs.length; k++) document.addEventListener(evs[k], onEv, true); \
+                     window.__kinoVideoBridgeSync = sync; \
+                     window.__kinoVideoBridgeTimer = setInterval(sync, 250); \
+                     window.__kinoVideoBridgeStop = function () {{ \
+                       for (var k = 0; k < evs.length; k++) document.removeEventListener(evs[k], onEv, true); \
+                       if (window.__kinoVideoBridgeTimer) {{ clearInterval(window.__kinoVideoBridgeTimer); window.__kinoVideoBridgeTimer = null; }} \
+                       delete window.__kinoVideoBridgeSync; \
+                       delete window.__kinoVideoBridgeStop; \
+                     }};"
                 ));
-                while let Ok((time, duration, paused, ready_state, buffered_ahead, error_code)) =
-                    bridge.recv::<(f64, f64, bool, u16, f64, u16)>().await
+                while let Ok((time, duration, paused, ended, ready_state, b_start, b_end, buffered_ahead, error_code)) =
+                    bridge.recv::<(f64, f64, bool, bool, u16, f64, f64, f64, u16)>().await
                 {
                     if !is_native_active() {
                         *SNAPSHOT.lock().expect("video snapshot") = Snapshot {
                             time,
                             duration: if duration < 0.0 { f64::NAN } else { duration },
                             paused,
+                            ended,
                             ready_state,
+                            buffered_start: if b_start < 0.0 { f64::NAN } else { b_start },
+                            buffered_end: if b_end < 0.0 { f64::NAN } else { b_end },
                             buffered_ahead: if buffered_ahead < 0.0 { f64::NAN } else { buffered_ahead },
                             error_code,
                         };
@@ -1360,9 +1440,384 @@ mod imp {
     }
 }
 
+/// Self-contained browser MSE + Safari native HLS Watch Party segment controller.
+/// Drives `<video id="kino-video">` by fetching short independent keyframe-aligned `.m4s`
+/// segments with `timestampOffset = actual_start_sec`, so `video.currentTime` equals the exact
+/// movie timestamp and pauses/network blips never break playback or affect other room viewers.
+const HLS_CONTROLLER_JS: &str = r#"
+(function() {
+  if (window.__kinoHls) return;
+  var state = { gen: 0, timer: null, abort: null, ms: null, objUrl: null, video: null, busy: false };
+
+  function sleep(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
+
+  function detach() {
+    state.gen++;
+    if (state.timer) { clearInterval(state.timer); state.timer = null; }
+    if (state.abort) { try { state.abort.abort(); } catch (e) {} state.abort = null; }
+    var v = state.video || document.getElementById('kino-video');
+    if (v && state.objUrl && v.src === state.objUrl) {
+      try { v.pause(); } catch (e) {}
+      try { v.removeAttribute('src'); v.load(); } catch (e) {}
+    }
+    if (state.objUrl) { try { URL.revokeObjectURL(state.objUrl); } catch (e) {} state.objUrl = null; }
+    state.ms = null;
+    state.video = null;
+    state.busy = false;
+  }
+
+  function bufferedAhead(v) {
+    if (!v || !v.buffered || !v.buffered.length) return 0;
+    var t = v.currentTime || 0;
+    for (var i = 0; i < v.buffered.length; i++) {
+      var s = v.buffered.start(i), e = v.buffered.end(i);
+      if (s <= t + 0.5 && e >= t) return Math.max(0, e - t);
+    }
+    return 0;
+  }
+
+  function nudgeAcrossGap(v) {
+    if (!v || v.paused || v.readyState >= 3 || !v.buffered || !v.buffered.length) return;
+    var t = v.currentTime || 0;
+    for (var i = 0; i < v.buffered.length; i++) {
+      var s = v.buffered.start(i), e = v.buffered.end(i);
+      if (s <= t + 0.05 && e >= t + 0.1) return;
+      if (s > t && s - t < 1.5 && e > s + 0.1) {
+        try { v.currentTime = s + 0.02; } catch (err) {}
+        return;
+      }
+    }
+  }
+
+  async function fetchRetry(url, signal, asJson, attempts) {
+    var lastErr = null;
+    for (var i = 0; i < attempts; i++) {
+      if (signal.aborted) throw new Error('aborted');
+      try {
+        var resp = await fetch(url, { signal: signal, cache: 'no-store' });
+        if (!resp.ok) {
+          var err = new Error('HTTP ' + resp.status);
+          err.status = resp.status;
+          throw err;
+        }
+        return asJson ? await resp.json() : await resp.arrayBuffer();
+      } catch (e) {
+        if (signal.aborted) throw e;
+        lastErr = e;
+        if (e && e.status === 404) throw e;
+        if (i + 1 < attempts) await sleep(350 * (i + 1));
+      }
+    }
+    throw lastErr || new Error('fetch failed');
+  }
+
+  function waitUpdateEnd(sb) {
+    return new Promise(function(resolve, reject) {
+      if (!sb.updating) { resolve(); return; }
+      var onEnd = function() { cleanup(); resolve(); };
+      var onErr = function(e) { cleanup(); reject(e); };
+      var cleanup = function() {
+        sb.removeEventListener('updateend', onEnd);
+        sb.removeEventListener('error', onErr);
+      };
+      sb.addEventListener('updateend', onEnd);
+      sb.addEventListener('error', onErr);
+    });
+  }
+
+  async function appendSafe(sb, v, buf, signal) {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (signal.aborted) return;
+      if (sb.updating) await waitUpdateEnd(sb);
+      try {
+        sb.appendBuffer(buf);
+        await waitUpdateEnd(sb);
+        return;
+      } catch (e) {
+        if (e && e.name === 'QuotaExceededError' && attempt === 0 && v.buffered && v.buffered.length) {
+          var cutTo = Math.max(v.buffered.start(0) + 1, (v.currentTime || 0) - 12);
+          if (cutTo > v.buffered.start(0) && !sb.updating) {
+            sb.remove(v.buffered.start(0), cutTo);
+            await waitUpdateEnd(sb);
+            continue;
+          }
+        }
+        throw e;
+      }
+    }
+  }
+
+  function pickMime(MS, raw) {
+    var list = [raw, 'video/mp4; codecs="avc1.640028, mp4a.40.2"', 'video/mp4; codecs="avc1.4d4028, mp4a.40.2"', 'video/mp4; codecs="avc1.42e01e, mp4a.40.2"'];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && MS.isTypeSupported(list[i])) return list[i];
+    }
+    return null;
+  }
+
+  async function attach(videoId, manifestUrl, playlistUrl, desiredStart, autoplay) {
+    detach();
+    var myGen = state.gen;
+    var abort = new AbortController();
+    state.abort = abort;
+
+    var v = null;
+    for (var w = 0; w < 40; w++) {
+      if (state.gen !== myGen) return;
+      var el = document.getElementById(videoId);
+      if (el && typeof el.play === 'function') { v = el; break; }
+      await sleep(25);
+    }
+    if (!v || state.gen !== myGen) return;
+    state.video = v;
+
+    var resolvedManifestUrl = new URL(manifestUrl, window.location.href).href;
+    var resolvedPlaylistUrl = new URL(playlistUrl, window.location.href).href;
+
+    var MS = window.MediaSource || window.ManagedMediaSource;
+    if (!MS) {
+      if (v.canPlayType && v.canPlayType('application/vnd.apple.mpegurl')) {
+        v.src = resolvedPlaylistUrl;
+        v.load();
+        if (autoplay) v.play().catch(function() {});
+      }
+      return;
+    }
+
+    var manifest;
+    try {
+      manifest = await fetchRetry(resolvedManifestUrl, abort.signal, true, 4);
+    } catch (e) {
+      if (state.gen === myGen) v.dispatchEvent(new Event('error'));
+      return;
+    }
+    if (state.gen !== myGen) return;
+
+    var mime = pickMime(MS, manifest.mime);
+    if (!mime) {
+      if (v.canPlayType && v.canPlayType('application/vnd.apple.mpegurl')) {
+        v.src = resolvedPlaylistUrl;
+        v.load();
+      } else {
+        v.dispatchEvent(new Event('error'));
+      }
+      return;
+    }
+
+    if (window.ManagedMediaSource && MS === window.ManagedMediaSource) {
+      try { v.disableRemotePlayback = true; } catch (e) {}
+    }
+
+    var ms = new MS();
+    var objUrl = URL.createObjectURL(ms);
+    state.ms = ms;
+    state.objUrl = objUrl;
+    v.src = objUrl;
+
+    ms.addEventListener('sourceopen', async function() {
+      if (state.gen !== myGen || ms.readyState !== 'open') return;
+      var sb;
+      try {
+        sb = ms.addSourceBuffer(mime);
+        sb.mode = 'segments';
+        sb.timestampOffset = manifest.actual_start_sec || 0;
+      } catch (e) {
+        if (state.gen === myGen) v.dispatchEvent(new Event('error'));
+        return;
+      }
+
+      var currentSid = manifest.sid;
+      var latest = manifest;
+      var lastSeq = -1;
+      var lastEndSec = manifest.actual_start_sec || 0;
+      var seekedInitial = false;
+      var initUrl = new URL(manifest.init_url, resolvedManifestUrl).href;
+
+      try {
+        var initBuf = await fetchRetry(initUrl, abort.signal, false, 4);
+        if (state.gen !== myGen) return;
+        await appendSafe(sb, v, initBuf, abort.signal);
+      } catch (e) {
+        if (state.gen === myGen) v.dispatchEvent(new Event('error'));
+        return;
+      }
+
+      async function pump() {
+        if (state.gen !== myGen || state.busy || ms.readyState !== 'open') return;
+        state.busy = true;
+        try {
+          // Trim old buffer behind currentTime so RAM stays bounded across long movies.
+          if (v.buffered && v.buffered.length && !sb.updating) {
+            var bStart = v.buffered.start(0);
+            var curT = v.currentTime || 0;
+            if (curT - bStart > 45) {
+              sb.remove(bStart, curT - 30);
+              await waitUpdateEnd(sb);
+            }
+          }
+
+          var segs = latest.segments || [];
+          var queue = [];
+          if (lastSeq < 0) {
+            if (segs.length) {
+              var pivot = seekedInitial ? Math.max(v.currentTime || 0, lastEndSec - 0.5) : desiredStart;
+              var chosenIdx = 0;
+              for (var i = segs.length - 1; i >= 0; i--) {
+                if (segs[i].start_sec <= pivot + 0.5) { chosenIdx = i; break; }
+              }
+              for (var j = chosenIdx; j < segs.length; j++) queue.push(segs[j]);
+            }
+          } else {
+            for (var k = 0; k < segs.length; k++) {
+              if (segs[k].seq > lastSeq) queue.push(segs[k]);
+            }
+          }
+
+          for (var q = 0; q < queue.length; q++) {
+            if (state.gen !== myGen || ms.readyState !== 'open') return;
+            if (seekedInitial && bufferedAhead(v) >= 18) break;
+            var seg = queue[q];
+            var segUrl = new URL(seg.url, resolvedManifestUrl).href;
+            var segBuf;
+            try {
+              segBuf = await fetchRetry(segUrl, abort.signal, false, 4);
+            } catch (err) {
+              if (err && err.status === 404) {
+                lastSeq = seg.seq;
+                continue;
+              }
+              break;
+            }
+            if (state.gen !== myGen || ms.readyState !== 'open') return;
+            await appendSafe(sb, v, segBuf, abort.signal);
+            lastSeq = seg.seq;
+            var segEnd = (seg.start_sec || 0) + (seg.duration_sec || 0);
+            if (segEnd > lastEndSec) lastEndSec = segEnd;
+            if (!seekedInitial && v.buffered && v.buffered.length) {
+              var r0 = v.buffered.start(0);
+              var r1 = v.buffered.end(v.buffered.length - 1);
+              var target = Math.max(r0, Math.min(desiredStart, Math.max(r0, r1 - 0.15)));
+              try { v.currentTime = target; } catch (err) {}
+              if (window.__kinoVideoBridgeSync) window.__kinoVideoBridgeSync();
+              seekedInitial = true;
+              if (autoplay && v.paused) {
+                v.play().catch(function() {});
+              }
+            }
+          }
+
+          nudgeAcrossGap(v);
+
+          if (latest.eof && segs.length && lastSeq >= segs[segs.length - 1].seq && ms.readyState === 'open' && !sb.updating) {
+            try { ms.endOfStream(); } catch (err) {}
+          }
+        } catch (e) {
+          // Transient append errors are recovered on the next poll tick.
+        } finally {
+          state.busy = false;
+        }
+      }
+
+      await pump();
+
+      var sep = resolvedManifestUrl.indexOf('?') >= 0 ? '&' : '?';
+      var pollUrl = resolvedManifestUrl + sep + 'sid=' + encodeURIComponent(currentSid);
+      state.timer = setInterval(async function() {
+        if (state.gen !== myGen) return;
+        nudgeAcrossGap(v);
+        // While paused with a healthy local buffer, stay completely idle (0 server traffic).
+        if (v.paused && bufferedAhead(v) >= 16) return;
+        if (latest.eof) {
+          await pump();
+          return;
+        }
+        try {
+          var nextM = await fetchRetry(pollUrl, abort.signal, true, 2);
+          if (state.gen !== myGen) return;
+          if (nextM.sid !== currentSid) {
+            var nextSegs = nextM.segments || [];
+            var curT = v.currentTime || 0;
+            var coversCur = nextSegs.length > 0
+              && nextSegs[0].start_sec <= lastEndSec + 10
+              && (nextSegs[nextSegs.length - 1].start_sec + nextSegs[nextSegs.length - 1].duration_sec) >= curT - 2;
+            if (coversCur && ms.readyState === 'open') {
+              try {
+                var newInitUrl = new URL(nextM.init_url, resolvedManifestUrl).href;
+                var newInitBuf = await fetchRetry(newInitUrl, abort.signal, false, 3);
+                if (state.gen !== myGen || ms.readyState !== 'open') return;
+                if (sb.updating) await waitUpdateEnd(sb);
+                await appendSafe(sb, v, newInitBuf, abort.signal);
+                sb.timestampOffset = nextM.actual_start_sec || 0;
+                currentSid = nextM.sid;
+                pollUrl = resolvedManifestUrl + sep + 'sid=' + encodeURIComponent(currentSid);
+                latest = nextM;
+                lastSeq = -1;
+                await pump();
+                return;
+              } catch (err) {}
+            }
+            // Room moved to a different position (e.g. seek); stop polling the old sid cleanly.
+            if (state.timer) { clearInterval(state.timer); state.timer = null; }
+            return;
+          }
+          latest = nextM;
+          await pump();
+        } catch (e) {}
+      }, 1500);
+    }, { once: true });
+  }
+
+  function seekIfBuffered(videoId, targetSec) {
+    var v = document.getElementById(videoId);
+    if (!v || !v.buffered || !v.buffered.length || !isFinite(targetSec)) return false;
+    for (var i = 0; i < v.buffered.length; i++) {
+      var s = v.buffered.start(i), e = v.buffered.end(i);
+      if (targetSec >= s && targetSec <= e - 0.05) {
+        if (Math.abs((v.currentTime || 0) - targetSec) > 0.12) {
+          try { v.currentTime = targetSec; } catch (err) {}
+          if (window.__kinoVideoBridgeSync) window.__kinoVideoBridgeSync();
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  window.__kinoHls = { attach: attach, detach: detach, seekIfBuffered: seekIfBuffered };
+})();
+"#;
+
+/// Attaches the built-in segmented fMP4 HLS/MSE player to `<video id="kino-video">`.
+pub fn attach_hls(manifest_url: &str, playlist_url: &str, start_sec: f64, autoplay: bool) {
+    let m_json = serde_json::to_string(manifest_url).unwrap_or_else(|_| "\"\"".into());
+    let p_json = serde_json::to_string(playlist_url).unwrap_or_else(|_| "\"\"".into());
+    let start = if start_sec.is_finite() { start_sec.max(0.0) } else { 0.0 };
+    let script = format!(
+        "{HLS_CONTROLLER_JS}\nif (window.__kinoHls) window.__kinoHls.attach('{VIDEO_ID}', {m_json}, {p_json}, {start}, {autoplay});"
+    );
+    let _ = dioxus::document::eval(&script);
+}
+
+/// Detaches any active HLS/MSE controller cleanly and aborts in-flight segment fetches.
+pub fn detach_hls() {
+    let _ = dioxus::document::eval("if (window.__kinoHls) window.__kinoHls.detach();");
+}
+
+/// Seeks `<video id="kino-video">` to `target_sec` ONLY if it lies strictly inside an already-buffered
+/// MSE range (never triggering a stream abort or reload).
+pub fn seek_hls_buffered(target_sec: f64) {
+    if !target_sec.is_finite() {
+        return;
+    }
+    let t = target_sec.max(0.0);
+    let _ = dioxus::document::eval(&format!(
+        "if (window.__kinoHls) window.__kinoHls.seekIfBuffered('{VIDEO_ID}', {t});"
+    ));
+}
+
 pub use imp::{
     frame_stream_port, native_close, native_open, native_scale_mode, native_set_audio, native_set_scale,
-    native_set_subtitle, supports_native, use_bridge, use_native_events, video,
+    native_set_subtitle, reset_web_snapshot, supports_native, use_bridge, use_native_events, video,
 };
 #[cfg(all(feature = "desktop", not(feature = "mobile")))]
 pub use imp::{set_desktop_main_hwnd, sync_desktop_host};

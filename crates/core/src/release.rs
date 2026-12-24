@@ -843,6 +843,50 @@ impl PlayInfo {
         }
     }
 
+    /// Segmented fMP4 HLS JSON manifest URL for shared Watch Party playback (MSE browsers & desktop WebView).
+    pub fn shared_hls_manifest_url(
+        &self,
+        audio: Option<i32>,
+        start: f64,
+        room_id: &str,
+        client_id: Option<&str>,
+    ) -> String {
+        let start_int = start.max(0.0).floor() as i64;
+        let a = audio.unwrap_or(0);
+        match client_id.filter(|c| !c.is_empty()) {
+            Some(cid) => format!(
+                "{}/hls/manifest.json?audio={a}&start={start_int}&room={room_id}&cid={cid}",
+                self.stream
+            ),
+            None => format!(
+                "{}/hls/manifest.json?audio={a}&start={start_int}&room={room_id}",
+                self.stream
+            ),
+        }
+    }
+
+    /// Standard HLS v7 fMP4 playlist URL (`.m3u8`) for Safari / iOS native fallback.
+    pub fn shared_hls_playlist_url(
+        &self,
+        audio: Option<i32>,
+        start: f64,
+        room_id: &str,
+        client_id: Option<&str>,
+    ) -> String {
+        let start_int = start.max(0.0).floor() as i64;
+        let a = audio.unwrap_or(0);
+        match client_id.filter(|c| !c.is_empty()) {
+            Some(cid) => format!(
+                "{}/hls/playlist.m3u8?audio={a}&start={start_int}&room={room_id}&cid={cid}",
+                self.stream
+            ),
+            None => format!(
+                "{}/hls/playlist.m3u8?audio={a}&start={start_int}&room={room_id}",
+                self.stream
+            ),
+        }
+    }
+
     /// WebVTT URL of a subtitle track; `start` must match the video's (0 when direct).
     pub fn subtitle_url(&self, index: i32, start: f64) -> String {
         let start = start.max(0.0).floor() as i64;

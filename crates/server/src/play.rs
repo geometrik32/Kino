@@ -255,6 +255,10 @@ pub fn routes() -> Router<AppState> {
             Router::new()
                 .route("/stream/{token}", get(stream))
                 .route("/stream/{token}/meta", get(stream_meta))
+                .route("/stream/{token}/hls/manifest.json", get(hls_manifest))
+                .route("/stream/{token}/hls/playlist.m3u8", get(hls_playlist))
+                .route("/stream/{token}/hls/init.mp4", get(hls_init))
+                .route("/stream/{token}/hls/seg/{seg}", get(hls_segment))
                 .route("/stream/{token}/sub/{file}", get(subtitle))
                 .layer(
                     tower_http::cors::CorsLayer::new()
@@ -1562,6 +1566,215 @@ struct StreamQuery {
     start: Option<u64>,
     room: Option<String>,
     cid: Option<String>,
+    sid: Option<String>,
+}
+
+fn sanitize_sid(raw: Option<&str>) -> Option<&str> {
+    let s = raw?.trim();
+    (!s.is_empty() && s.len() <= 32 && s.chars().all(|ch| ch.is_ascii_alphanumeric())).then_some(s)
+}
+
+#[derive(serde::Serialize)]
+struct HlsManifestSegmentJson {
+    seq: u64,
+    start_sec: f64,
+    end_sec: f64,
+    duration_sec: f64,
+    url: String,
+}
+
+#[derive(serde::Serialize)]
+struct HlsManifestResponse {
+    sid: String,
+    mime: String,
+    actual_start_sec: f64,
+    room_pos_sec: Option<f64>,
+    eof: bool,
+    init_url: String,
+    segments: Vec<HlsManifestSegmentJson>,
+}
+
+/// JSON manifest of keyframe-aligned fMP4 segments for the built-in browser MSE Watch Party player.
+async fn hls_manifest(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Query(q): Query<StreamQuery>,
+) -> Result<Response, AppError> {
+    let c = claims(&state, &token)?;
+    let audio = q.audio.unwrap_or(0).max(0);
+    let start = q.start.unwrap_or(0);
+    let room_id = sanitize_room_id(q.room.as_deref())
+        .ok_or_else(|| AppError::bad_request("room parameter is required for shared HLS"))?;
+    let client_id = sanitize_client_id(q.cid.as_deref());
+    let requested_sid = sanitize_sid(q.sid.as_deref());
+    let room_pos_sec = state.sync.room_position(room_id);
+    let input = input_of(&state, &c).await?;
+    let snap = state
+        .media
+        .shared_streams
+        .hls_manifest(
+            torrent::shared_stream::SharedTranscodeParams {
+                room_id,
+                infohash: &c.h,
+                file_index: c.i,
+                input: &input,
+                start_sec: start,
+                room_pos_sec,
+                client_id,
+                audio,
+                copy_video: c.v,
+                downscale_1080p: c.d,
+                hw: state.media.hw,
+                ffmpeg_bin: &state.media.ffmpeg,
+                transcodes_sem: state.media.transcodes.clone(),
+            },
+            requested_sid,
+        )
+        .await
+        .map_err(|msg| unavailable(&msg))?;
+
+    let base = format!("/api/stream/{token}/hls");
+    let body = HlsManifestResponse {
+        init_url: format!("{base}/init.mp4?sid={}", snap.sid),
+        segments: snap
+            .segments
+            .into_iter()
+            .map(|s| HlsManifestSegmentJson {
+                url: format!("{base}/seg/{}.m4s?sid={}", s.seq, snap.sid),
+                seq: s.seq,
+                start_sec: s.start_sec,
+                end_sec: s.end_sec,
+                duration_sec: s.duration_sec,
+            })
+            .collect(),
+        sid: snap.sid,
+        mime: snap.mime,
+        actual_start_sec: snap.actual_start_sec,
+        room_pos_sec: snap.room_pos_sec,
+        eof: snap.eof,
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
+}
+
+/// Standard HLS v7 fMP4 media playlist (`#EXT-X-MAP` + `.m4s` segments) for Safari / iOS native playback.
+async fn hls_playlist(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Query(q): Query<StreamQuery>,
+) -> Result<Response, AppError> {
+    let c = claims(&state, &token)?;
+    let audio = q.audio.unwrap_or(0).max(0);
+    let start = q.start.unwrap_or(0);
+    let room_id = sanitize_room_id(q.room.as_deref())
+        .ok_or_else(|| AppError::bad_request("room parameter is required for shared HLS"))?;
+    let client_id = sanitize_client_id(q.cid.as_deref());
+    let requested_sid = sanitize_sid(q.sid.as_deref());
+    let room_pos_sec = state.sync.room_position(room_id);
+    let input = input_of(&state, &c).await?;
+    let snap = state
+        .media
+        .shared_streams
+        .hls_manifest(
+            torrent::shared_stream::SharedTranscodeParams {
+                room_id,
+                infohash: &c.h,
+                file_index: c.i,
+                input: &input,
+                start_sec: start,
+                room_pos_sec,
+                client_id,
+                audio,
+                copy_video: c.v,
+                downscale_1080p: c.d,
+                hw: state.media.hw,
+                ffmpeg_bin: &state.media.ffmpeg,
+                transcodes_sem: state.media.transcodes.clone(),
+            },
+            requested_sid,
+        )
+        .await
+        .map_err(|msg| unavailable(&msg))?;
+
+    let target_dur = snap
+        .segments
+        .iter()
+        .map(|s| s.duration_sec.ceil() as u64)
+        .max()
+        .unwrap_or(6)
+        .max(2);
+    let media_seq = snap.segments.first().map_or(0, |s| s.seq);
+    let mut m3u8 = String::with_capacity(512);
+    m3u8.push_str("#EXTM3U\n#EXT-X-VERSION:7\n");
+    m3u8.push_str(&format!("#EXT-X-TARGETDURATION:{target_dur}\n"));
+    m3u8.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{media_seq}\n"));
+    m3u8.push_str(&format!("#EXT-X-MAP:URI=\"init.mp4?sid={}\"\n", snap.sid));
+    for seg in &snap.segments {
+        m3u8.push_str(&format!(
+            "#EXTINF:{:.3},\nseg/{}.m4s?sid={}\n",
+            seg.duration_sec, seg.seq, snap.sid
+        ));
+    }
+    if snap.eof {
+        m3u8.push_str("#EXT-X-ENDLIST\n");
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        m3u8,
+    )
+        .into_response())
+}
+
+/// Serves the immutable `ftyp+moov` initialization segment for an active HLS session.
+async fn hls_init(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Query(q): Query<StreamQuery>,
+) -> Result<Response, AppError> {
+    let _c = claims(&state, &token)?;
+    let sid = sanitize_sid(q.sid.as_deref()).ok_or_else(|| AppError::bad_request("missing sid"))?;
+    let bytes = state
+        .media
+        .shared_streams
+        .hls_init(sid)
+        .ok_or_else(AppError::not_found)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "video/mp4"),
+            (header::CACHE_CONTROL, "private, max-age=300"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// Serves a single keyframe-aligned `.m4s` segment by sequence number for an active HLS session.
+async fn hls_segment(
+    State(state): State<AppState>,
+    Path((token, seg_name)): Path<(String, String)>,
+    Query(q): Query<StreamQuery>,
+) -> Result<Response, AppError> {
+    let _c = claims(&state, &token)?;
+    let sid = sanitize_sid(q.sid.as_deref()).ok_or_else(|| AppError::bad_request("missing sid"))?;
+    let seq: u64 = seg_name
+        .strip_suffix(".m4s")
+        .unwrap_or(&seg_name)
+        .parse()
+        .map_err(|_| AppError::bad_request("invalid segment sequence"))?;
+    match state.media.shared_streams.hls_segment(sid, seq).await {
+        Ok(bytes) => Ok((
+            [
+                (header::CONTENT_TYPE, "video/mp4"),
+                (header::CACHE_CONTROL, "private, max-age=60"),
+            ],
+            bytes,
+        )
+            .into_response()),
+        Err(torrent::shared_stream::HlsSegError::NotFound) => Err(AppError::not_found()),
+        Err(torrent::shared_stream::HlsSegError::Unavailable) => Err(unavailable("Поток временно недоступен")),
+    }
 }
 
 fn sanitize_room_id(raw: Option<&str>) -> Option<&str> {

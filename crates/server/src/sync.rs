@@ -1487,8 +1487,24 @@ impl SyncHub {
                 None
             }
             SyncClientMsg::Play { position_sec } => {
-                room.anchor_pos = if room.paused || room.members.len() <= 1 {
-                    sanitize_pos(position_sec, room.duration_sec)
+                let sanitized = sanitize_pos(position_sec, room.duration_sec);
+                room.anchor_pos = if room.members.len() <= 1 {
+                    sanitized
+                } else if room.paused {
+                    // Guard against a glitchy or stale client teleporting the whole room on unpause.
+                    if (sanitized - room.anchor_pos).abs() <= 15.0 {
+                        sanitized
+                    } else {
+                        tracing::warn!(
+                            room_id = %room.id,
+                            user_id,
+                            client_id = %client_id,
+                            reported_pos = sanitized,
+                            kept_anchor = room.anchor_pos,
+                            "ignoring large position jump on sync play command"
+                        );
+                        room.anchor_pos
+                    }
                 } else {
                     room.current_pos(now_ms)
                 };
@@ -3941,5 +3957,80 @@ mod tests {
         }
         assert!(got_closed);
         assert!(hub.watch_parties().is_empty());
+    }
+
+    #[test]
+    fn multi_member_unpause_ignores_bogus_position_jump() {
+        let hub = SyncHub::new();
+        let t = SyncHub::now_ms();
+        let mut req = join_req("host", "Windows");
+        req.reconnect_pos = Some(200.0);
+        let _ = hub.join_in_memory(1, &req, &[], None, t);
+        let (tx_h, _rx_h) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let c_h = SyncTicketClaims {
+            uid: 1,
+            party_host: None,
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "host".into(),
+            exp: i64::MAX,
+        };
+        let (key, conn_h, _) = hub.attach_ws(&c_h, tx_h, t).unwrap();
+        let _ = hub.handle_ws_msg(
+            key,
+            "host",
+            conn_h,
+            SyncClientMsg::Ready {
+                position_sec: 200.0,
+                duration_sec: Some(3600.0),
+                file_index: Some(0),
+            },
+            None,
+            t,
+        );
+        let party = hub.watch_parties().pop().unwrap();
+        let joined = hub
+            .join_party(
+                2,
+                &kino_core::WatchPartyJoin {
+                    target: party.target,
+                    client_id: "guest".into(),
+                    device: "Chrome".into(),
+                    native: false,
+                },
+                t + 500,
+            )
+            .unwrap();
+        let shared_room_id = joined.shared_room_id.expect("shared room id");
+        let (tx_g, _rx_g) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let c_g = SyncTicketClaims {
+            uid: 2,
+            party_host: Some(1),
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "guest".into(),
+            exp: i64::MAX,
+        };
+        let (_, conn_g, _) = hub.attach_ws(&c_g, tx_g, t + 500).unwrap();
+        let _ = hub.handle_ws_msg(
+            key,
+            "host",
+            conn_h,
+            SyncClientMsg::Pause { position_sec: 207.0 },
+            None,
+            t + 1_000,
+        );
+        // Guest unpauses with a corrupted double-offset timestamp (417s vs room's 207s):
+        // server must keep room anchor at 207.0s instead of teleporting everyone forward.
+        let _ = hub.handle_ws_msg(
+            key,
+            "guest",
+            conn_g,
+            SyncClientMsg::Play { position_sec: 417.0 },
+            None,
+            t + 2_000,
+        );
+        let pos = hub.room_position(&shared_room_id).unwrap();
+        assert!((pos - 207.0).abs() < 1.0, "expected ~207s, got {pos}");
     }
 }

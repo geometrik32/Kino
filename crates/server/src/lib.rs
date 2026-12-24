@@ -67,6 +67,11 @@ async fn response_headers(req: Request, next: Next, web_asset: Option<HeaderValu
     headers.entry(header::CONTENT_SECURITY_POLICY).or_insert_with(|| {
         HeaderValue::from_static("frame-ancestors 'self' https://web.telegram.org https://*.telegram.org")
     });
+    if path.starts_with("/api/stream/") {
+        headers
+            .entry(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .or_insert_with(|| HeaderValue::from_static("*"));
+    }
 
     if ok {
         if path.starts_with("/api/") {
@@ -97,6 +102,11 @@ async fn response_headers(req: Request, next: Next, web_asset: Option<HeaderValu
 
 /// The whole HTTP app: `/api/*` plus, when configured, the web app at `/`.
 pub fn app(state: AppState) -> Router {
+    let sync_for_stream = state.sync.clone();
+    state
+        .media
+        .shared_streams
+        .set_room_pos_provider(std::sync::Arc::new(move |rid| sync_for_stream.room_position(rid)));
     let mut router = Router::new().nest("/api", api::router());
     let mut web_asset: Option<HeaderValue> = None;
     if let Some(dir) = &state.config.static_dir {

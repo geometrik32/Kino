@@ -747,7 +747,11 @@ pub fn PlayerView(
             } else {
                 video {
                     id: VIDEO_ID,
-                    src: if s.src.is_empty() { None } else { Some(s.src.clone()) },
+                    src: if s.src.is_empty() || s.src.contains("/hls/manifest.json") {
+                        None
+                    } else {
+                        Some(s.src.clone())
+                    },
                     poster: s.poster.clone(),
                     autoplay: s.autoplay,
                     muted: effective_muted,

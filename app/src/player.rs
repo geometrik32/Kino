@@ -768,8 +768,9 @@ fn detach_native_canvas() {
     );
 }
 
-/// Aborts the `<video>` element's open network fetch and stops any active native player immediately.
+/// Aborts the `<video>` element's open network fetch and stops any active native/HLS player immediately.
 fn stop_video_element() {
+    platform::video::detach_hls();
     platform::video::native_close();
     detach_native_canvas();
     let _ = dioxus::document::eval(
@@ -868,6 +869,7 @@ struct NativePlayerGuard;
 
 impl Drop for NativePlayerGuard {
     fn drop(&mut self) {
+        platform::video::detach_hls();
         platform::video::native_close();
         detach_native_canvas();
         let _ = dioxus::document::eval("document.documentElement.classList.remove('native-video');");
@@ -928,6 +930,7 @@ pub fn Player(
     let mut seek_guard_gen = use_signal(|| 0u32);
     let mut meta_fetch_gen = use_signal(|| 0u32);
     let mut active_meta_url = use_signal(|| None::<String>);
+    let mut hls_active = use_signal(|| false);
     let mut pause_catchup_target = use_signal(|| None::<f64>);
     let mut pause_catchup_gen = use_signal(|| 0u32);
     let mut force_transcode = use_signal(|| false);
@@ -1203,15 +1206,27 @@ pub fn Player(
             .filter(|_| room_force_tc);
         let native = platform::video::supports_native() && !force_transcode() && !room_force_tc;
         let transcode = !native && (force_transcode() || room_force_tc || !i.plays_directly(audio));
+        let use_hls = transcode && shared_room.is_some();
         let members_len = scoped_sync.as_ref().map_or(0, |st| st.members.len());
-        let (url_at, off, effective_at) = if transcode {
+        let (url_at, off, effective_at) = if use_hls {
+            let clamped = at.max(0.0);
+            (clamped, 0.0, clamped)
+        } else if transcode {
             transcode_stream_target(&i, at, force_reload, members_len, audio)
         } else {
             (at, 0.0, at)
         };
         let sync_cid = ui.peek().sync_client_id.clone();
         pause_catchup_target.set(None);
-        let (mut src, off) = if transcode {
+        let mut hls_playlist_url = None::<String>;
+        let (mut src, off) = if use_hls {
+            last_reload_ms.set(platform::now_ms());
+            pending_seek.set(None);
+            arm_seeking_target(None);
+            let room_id = shared_room.as_deref().unwrap_or("");
+            hls_playlist_url = Some(i.shared_hls_playlist_url(audio, url_at, room_id, Some(&sync_cid)));
+            (i.shared_hls_manifest_url(audio, url_at, room_id, Some(&sync_cid)), 0.0)
+        } else if transcode {
             last_reload_ms.set(platform::now_ms());
             pending_seek.set(None);
             arm_seeking_target(None);
@@ -1226,12 +1241,16 @@ pub fn Player(
         };
         if force_reload {
             if !native {
-                src = bust_cache_url(&src, platform::now_ms());
+                let nonce = platform::now_ms();
+                src = bust_cache_url(&src, nonce);
+                if let Some(pl) = hls_playlist_url.as_mut() {
+                    *pl = bust_cache_url(pl, nonce);
+                }
             }
             if transcode {
                 last_reload_ms.set(platform::now_ms());
             }
-        } else if transcode && ui.peek().src == src {
+        } else if transcode && ui.peek().src == src && (!use_hls || hls_active()) {
             if (ui.peek().position - effective_at).abs() <= 1.5 {
                 offset.set(off);
                 sync::set_stream_offset(off);
@@ -1247,7 +1266,11 @@ pub fn Player(
                 return;
             }
             // Seeking back to the same start second (e.g. 0:00): bust identical URL so `<video>` actually reloads.
-            src = bust_cache_url(&src, platform::now_ms());
+            let nonce = platform::now_ms();
+            src = bust_cache_url(&src, nonce);
+            if let Some(pl) = hls_playlist_url.as_mut() {
+                *pl = bust_cache_url(pl, nonce);
+            }
         } else if !native && !transcode && ui.peek().src == src {
             if (ui.peek().position - at).abs() > 1.5 {
                 if let Some(v) = video() {
@@ -1319,9 +1342,9 @@ pub fn Player(
         sync::set_playback_state(effective_at, ui.peek().duration, false);
         let my_meta_gen = *meta_fetch_gen.peek() + 1;
         meta_fetch_gen.set(my_meta_gen);
-        if transcode && (url_at >= 1.0 || shared_room.is_some()) {
+        if transcode && !use_hls && url_at >= 1.0 {
             let meta_url = i.transcoded_meta_url_with_client(audio, url_at, shared_room.as_deref(), Some(&sync_cid));
-            active_meta_url.set(shared_room.is_some().then(|| meta_url.clone()));
+            active_meta_url.set(None);
             let expected_play_gen = play_gen();
             spawn(async move {
                 if let Ok(meta) = api::stream_start_meta(&meta_url).await {
@@ -1329,6 +1352,7 @@ pub fn Player(
                         && play_gen() == expected_play_gen
                         && *meta_fetch_gen.peek() == my_meta_gen
                         && ui.peek().transcoded
+                        && !hls_active()
                         && meta.actual_start_sec.is_finite()
                         && meta.actual_start_sec >= 0.0
                         && (meta.actual_start_sec - offset()).abs() > 0.02
@@ -1352,6 +1376,8 @@ pub fn Player(
         } else {
             None
         };
+        platform::video::detach_hls();
+        hls_active.set(use_hls);
         if native {
             let mode = saved_scale.peek().map_or(0, scale_code);
             let native_title = if kind == MediaKind::Tv {
@@ -1382,8 +1408,12 @@ pub fn Player(
         } else {
             platform::video::native_close();
             detach_native_canvas();
+            // Clear mirrored WebView state synchronously before attaching `<video>` so stale
+            // timestamps from native libmpv or a previous stream can never double-add with `offset`.
+            platform::video::reset_web_snapshot(if transcode && !use_hls { 0.0 } else { effective_at });
             let _ = dioxus::document::eval("document.documentElement.classList.remove('native-video');");
         }
+        let hls_attach = use_hls.then(|| (src.clone(), hls_playlist_url.unwrap_or_else(|| src.clone())));
         ui.with_mut(|s| {
             s.autoplay = !hold;
             s.src = src;
@@ -1399,6 +1429,9 @@ pub fn Player(
                 None
             };
         });
+        if let Some((manifest_url, playlist_url)) = hls_attach {
+            platform::video::attach_hls(&manifest_url, &playlist_url, effective_at, !hold);
+        }
     };
     let mut load_source = move |at: f64| open_source(at, false);
 
@@ -2487,18 +2520,15 @@ pub fn Player(
                                                                     pause_video();
                                                                     if let Some(v) = video() {
                                                                         if ui.peek().transcoded {
-                                                                            // Never seek past the browser's locally buffered range on a live
-                                                                            // fMP4 stream — doing so forces a full HTTP restart from byte 0.
-                                                                            let lt = pause_pos - offset();
-                                                                            let cur_lt = v.current_time();
-                                                                            let buf_end = cur_lt
-                                                                                + v.buffered_ahead().unwrap_or(0.0);
-                                                                            if lt >= 0.0
-                                                                                && (lt - cur_lt).abs() > 0.25
-                                                                                && lt <= buf_end - 0.05
+                                                                            if hls_active()
+                                                                                && v.buffered_contains(pause_pos)
                                                                             {
-                                                                                v.set_current_time(lt);
+                                                                                platform::video::seek_hls_buffered(
+                                                                                    pause_pos,
+                                                                                );
                                                                             }
+                                                                            // Never call `v.set_current_time` on raw continuous fMP4 streams
+                                                                            // (`!hls_active`) — Chromium resets `currentTime` to 0 and aborts HTTP.
                                                                         } else {
                                                                             v.set_current_time(pause_pos);
                                                                         }
@@ -2672,16 +2702,11 @@ pub fn Player(
                                                     if is_align {
                                                         let exact_event = is_pause || is_seek;
                                                         if ui.peek().transcoded {
-                                                            let local_target = target_pos - offset();
-                                                            let in_buf = exact_event
-                                                                && diff > 0.04
-                                                                && video().is_some_and(|v| {
-                                                                    local_target >= 0.0
-                                                                        && local_target
-                                                                            <= v.current_time()
-                                                                                + v.buffered_ahead().unwrap_or(0.0)
-                                                                                + 0.05
-                                                                });
+                                                            let in_hls_buf = hls_active()
+                                                                && diff > 0.15
+                                                                && (exact_event || diff > 2.5)
+                                                                && video()
+                                                                    .is_some_and(|v| v.buffered_contains(target_pos));
                                                             // On shared stream, only reload FFmpeg/ring-buffer on explicit seeks or large >10s divergence.
                                                             let min_diff = if is_seek {
                                                                 1.0
@@ -2690,11 +2715,17 @@ pub fn Player(
                                                             } else {
                                                                 10.0
                                                             };
-                                                            if in_buf {
-                                                                if let Some(v) = video() {
-                                                                    last_seek_cmd_ms.set(platform::now_ms());
-                                                                    v.set_current_time(local_target);
-                                                                    ui.with_mut(|s| s.position = target_pos);
+                                                            if in_hls_buf {
+                                                                last_seek_cmd_ms.set(platform::now_ms());
+                                                                platform::video::seek_hls_buffered(target_pos);
+                                                                ui.with_mut(|s| s.position = target_pos);
+                                                                if is_seek && !awaiting_ready() {
+                                                                    let fi = info.peek().as_ref().map(|i| i.file_index);
+                                                                    sync::send(&SyncClientMsg::Ready {
+                                                                        position_sec: target_pos,
+                                                                        duration_sec: ui.peek().duration,
+                                                                        file_index: fi,
+                                                                    });
                                                                 }
                                                             } else if diff > min_diff {
                                                                 last_seek_cmd_ms.set(platform::now_ms());
@@ -3103,10 +3134,11 @@ pub fn Player(
                                     });
                                 }
                                 let max_attempts = if is_native { 3 } else { 2 };
+                                let tc_freeze_ms = if hls_active() { 8_000 } else { 4_500 };
                                 let silent_freeze = !is_seeking
                                     && !awaiting_ready()
                                     && !ui.peek().waiting
-                                    && ((is_transcoded && stuck_ms >= 4_500)
+                                    && ((is_transcoded && stuck_ms >= tc_freeze_ms)
                                         || (!is_transcoded && preloaded && stuck_ms >= 6_000));
                                 let waiting_stuck = if is_native {
                                     stuck_ms >= if is_seeking { 18_000 } else { 15_000 }
@@ -3310,6 +3342,9 @@ pub fn Player(
                     if !ui.peek().transcoded {
                         v.set_current_time(target_pos);
                         ui.with_mut(|s| s.position = target_pos);
+                    } else if hls_active() && v.buffered_contains(target_pos) {
+                        platform::video::seek_hls_buffered(target_pos);
+                        ui.with_mut(|s| s.position = target_pos);
                     } else {
                         load_source(target_pos);
                     }
@@ -3328,6 +3363,9 @@ pub fn Player(
                 last_seek_cmd_ms.set(now_ms);
                 if !ui.peek().transcoded {
                     v.set_current_time(expected);
+                    ui.with_mut(|s| s.position = expected);
+                } else if hls_active() && v.buffered_contains(expected) {
+                    platform::video::seek_hls_buffered(expected);
                     ui.with_mut(|s| s.position = expected);
                 } else {
                     load_source(expected);
@@ -3696,18 +3734,26 @@ pub fn Player(
                         .as_ref()
                         .filter(|st| st.members.len() > 1 && !st.paused && !st.waiting)
                         .map(|st| clock.peek().expected_position(st, now_ms));
+                    let hls_can_align_locally = hls_active()
+                        && sync_expected.is_some_and(|exp| (cur_pos - exp).abs() > 2.0 && v.buffered_contains(exp));
                     let need_transcode_reload = ui.peek().transcoded
                         && (v.ended()
                             || paused_ms >= TRANSCODE_PAUSE_RELOAD_MS
-                            || sync_expected.is_some_and(|exp| (cur_pos - exp).abs() > 2.0));
+                            || (!hls_can_align_locally
+                                && sync_expected.is_some_and(|exp| (cur_pos - exp).abs() > 2.0)));
                     if need_transcode_reload {
                         ui.with_mut(|s| s.paused = false);
                         open_source(sync_expected.unwrap_or(cur_pos), true);
                     } else {
                         if let Some(expected) = sync_expected {
-                            if (cur_pos - expected).abs() > 1.5 && !ui.peek().transcoded {
-                                v.set_current_time(expected);
-                                ui.with_mut(|s| s.position = expected);
+                            if (cur_pos - expected).abs() > 1.5 {
+                                if !ui.peek().transcoded {
+                                    v.set_current_time(expected);
+                                    ui.with_mut(|s| s.position = expected);
+                                } else if hls_can_align_locally {
+                                    platform::video::seek_hls_buffered(expected);
+                                    ui.with_mut(|s| s.position = expected);
+                                }
                             }
                         }
                         ui.with_mut(|s| s.paused = false);
@@ -3750,14 +3796,8 @@ pub fn Player(
         last_seek_cmd_ms.set(platform::now_ms());
         sync::send(&SyncClientMsg::Seek { position_sec: at });
         if s.transcoded {
-            let local_target = at - offset();
-            let in_buf = video().is_some_and(|v| {
-                local_target >= 0.0 && local_target <= v.current_time() + v.buffered_ahead().unwrap_or(0.0) + 0.05
-            });
-            if in_buf {
-                if let Some(v) = video() {
-                    v.set_current_time(local_target);
-                }
+            if hls_active() && video().is_some_and(|v| v.buffered_contains(at)) {
+                platform::video::seek_hls_buffered(at);
                 ui.with_mut(|st| st.position = at);
                 sync::set_playback_state(at, ui.peek().duration, played());
             } else {
@@ -4050,7 +4090,11 @@ pub fn Player(
                     }
                 }
                 "pause" => {
-                    if closing() || awaiting_ready() || seeking_target.peek().is_some() || pending_seek.peek().is_some()
+                    if closing()
+                        || v.ended()
+                        || awaiting_ready()
+                        || seeking_target.peek().is_some()
+                        || pending_seek.peek().is_some()
                     {
                         return;
                     }
@@ -4326,14 +4370,8 @@ pub fn Player(
         last_seek_cmd_ms.set(now_ms);
         sync::send(&SyncClientMsg::Seek { position_sec: at });
         if s.transcoded {
-            let local_target = at - offset();
-            let in_buf = video().is_some_and(|v| {
-                local_target >= 0.0 && local_target <= v.current_time() + v.buffered_ahead().unwrap_or(0.0) + 0.05
-            });
-            if in_buf {
-                if let Some(v) = video() {
-                    v.set_current_time(local_target);
-                }
+            if hls_active() && video().is_some_and(|v| v.buffered_contains(at)) {
+                platform::video::seek_hls_buffered(at);
                 ui.with_mut(|st| st.position = at);
                 sync::set_playback_state(at, ui.peek().duration, played());
             } else {
@@ -4719,14 +4757,22 @@ pub fn Player(
                                             .as_ref()
                                             .filter(|st| st.members.len() > 1 && !st.paused && !st.waiting)
                                             .map(|st| clock.peek().expected_position(st, now_ms));
+                                        let hls_vis_buffered = hls_active()
+                                            && !v.ended()
+                                            && sync_expected.is_some_and(|exp| v.buffered_contains(exp));
                                         if ui.peek().transcoded
-                                            && (v.ended() || sync_expected.is_some_and(|exp| (cur_t - exp).abs() > 3.0))
+                                            && (v.ended()
+                                                || (!hls_vis_buffered
+                                                    && sync_expected.is_some_and(|exp| (cur_t - exp).abs() > 8.0)))
                                         {
                                             open_source(sync_expected.unwrap_or(cur_t), true);
                                         } else {
                                             if let Some(exp) = sync_expected {
                                                 if !ui.peek().transcoded && (cur_t - exp).abs() > 2.0 {
                                                     v.set_current_time(exp);
+                                                    ui.with_mut(|s| s.position = exp);
+                                                } else if hls_vis_buffered && (cur_t - exp).abs() > 2.5 {
+                                                    platform::video::seek_hls_buffered(exp);
                                                     ui.with_mut(|s| s.position = exp);
                                                 }
                                             }

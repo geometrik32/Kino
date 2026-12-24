@@ -194,6 +194,50 @@ pub fn extract_tracks(moov: &[u8]) -> Vec<TrackCodecInfo> {
     out
 }
 
+/// Builds a browser MediaSource Extensions MIME/codec string (e.g. `video/mp4; codecs="avc1.640028, mp4a.40.2"`)
+/// from the track sample descriptions inside a `moov` box.
+pub fn extract_mse_mime(moov: &[u8]) -> String {
+    let tracks = extract_tracks(moov);
+    let mut video_codec: Option<String> = None;
+    let mut audio_codec: Option<String> = None;
+    for t in &tracks {
+        let p = box_payload(&t.stsd);
+        // FullBox header (4) + entry_count (4) = 8 bytes before the first sample entry box.
+        let Some(entries) = p.get(8..) else { continue };
+        let Some((typ, entry)) = iter_children(entries).next() else {
+            continue;
+        };
+        match &typ {
+            b"avc1" | b"avc3" => {
+                // VisualSampleEntry fixed fields after box header: 78 bytes before child boxes (avcC, etc.).
+                let ep = box_payload(entry);
+                let parsed = ep.get(78..).and_then(|children| {
+                    iter_children(children).find_map(|(ct, cbx)| {
+                        if &ct == b"avcC" {
+                            let cp = box_payload(cbx);
+                            if cp.len() >= 4 {
+                                return Some(format!("avc1.{:02x}{:02x}{:02x}", cp[1], cp[2], cp[3]));
+                            }
+                        }
+                        None
+                    })
+                });
+                video_codec.get_or_insert_with(|| parsed.unwrap_or_else(|| "avc1.640028".to_owned()));
+            }
+            b"mp4a" => {
+                audio_codec.get_or_insert_with(|| "mp4a.40.2".to_owned());
+            }
+            _ => {}
+        }
+    }
+    match (video_codec, audio_codec) {
+        (Some(v), Some(a)) => format!(r#"video/mp4; codecs="{v}, {a}""#),
+        (Some(v), None) => format!(r#"video/mp4; codecs="{v}""#),
+        (None, Some(a)) => format!(r#"video/mp4; codecs="avc1.640028, {a}""#),
+        (None, None) => r#"video/mp4; codecs="avc1.640028, mp4a.40.2""#.to_owned(),
+    }
+}
+
 struct ParsedTraf {
     track_id: u32,
     base_dts: u64,
@@ -792,5 +836,40 @@ mod tests {
         let non_key_moof = build(0x0101_0000);
         assert!(parse_moof(&key_moof).unwrap().tracks[0].is_keyframe);
         assert!(!parse_moof(&non_key_moof).unwrap().tracks[0].is_keyframe);
+    }
+
+    #[test]
+    fn extracts_mse_codec_mime_from_moov() {
+        let avcc = make_box(b"avcC", &[1, 0x64, 0x00, 0x28, 0xff]);
+        let mut avc1_payload = vec![0u8; 78];
+        avc1_payload.extend_from_slice(&avcc);
+        let avc1 = make_box(b"avc1", &avc1_payload);
+        let mut stsd1_p = 1u32.to_be_bytes().to_vec();
+        stsd1_p.extend_from_slice(&avc1);
+        let stsd1 = make_full_box(b"stsd", 0, 0, &stsd1_p);
+
+        let mp4a = make_box(b"mp4a", &[0u8; 28]);
+        let mut stsd2_p = 1u32.to_be_bytes().to_vec();
+        stsd2_p.extend_from_slice(&mp4a);
+        let stsd2 = make_full_box(b"stsd", 0, 0, &stsd2_p);
+
+        let make_trak = |id: u32, ts: u32, stsd: Vec<u8>| {
+            let mut tkhd = vec![0u8; 20];
+            tkhd[8..12].copy_from_slice(&id.to_be_bytes());
+            let mut mdhd = vec![0u8; 16];
+            mdhd[8..12].copy_from_slice(&ts.to_be_bytes());
+            let stbl = make_box(b"stbl", &stsd);
+            let minf = make_box(b"minf", &stbl);
+            let mut mdia = make_full_box(b"mdhd", 0, 0, &mdhd);
+            mdia.extend_from_slice(&minf);
+            let mut tb = make_full_box(b"tkhd", 0, 1, &tkhd);
+            tb.extend_from_slice(&make_box(b"mdia", &mdia));
+            make_box(b"trak", &tb)
+        };
+        let mut moov_body = make_trak(1, 16000, stsd1);
+        moov_body.extend_from_slice(&make_trak(2, 48000, stsd2));
+        let moov = make_box(b"moov", &moov_body);
+
+        assert_eq!(extract_mse_mime(&moov), r#"video/mp4; codecs="avc1.640028, mp4a.40.2""#);
     }
 }
