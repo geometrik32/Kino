@@ -2561,14 +2561,23 @@ fn PartyPlayer(
         Some(Err(err)) => rsx! {
             section { class: "section",
                 p { role: "status",
-                    if matches!(err.code.as_str(), "watch_party_closed" | "watch_party_full") {
+                    if matches!(
+                        err.code.as_str(),
+                        "watch_party_closed"
+                            | "watch_party_full"
+                            | "watch_party_4k_native_only"
+                            | "browser_4k_native_only"
+                    ) {
                         "{err.message}"
                     } else {
                         "Не удалось подключиться к совместному просмотру."
                     }
                 }
                 button { class: "chip", onclick: move |_| on_close.call(false), "На главную" }
-                if err.code != "watch_party_closed" {
+                if !matches!(
+                    err.code.as_str(),
+                    "watch_party_closed" | "watch_party_4k_native_only" | "browser_4k_native_only"
+                ) {
                     button { class: "chip", onclick: move |_| joined.restart(), "Повторить" }
                 }
             }

@@ -37,6 +37,11 @@ impl Probe {
         self.width.unwrap_or(0) > 1920 || self.height.unwrap_or(0) > 1080
     }
 
+    /// True when the video resolution is 4K / UHD (including cropped scope 4K frames).
+    pub fn is_4k(&self) -> bool {
+        self.width.unwrap_or(0) >= 3200 || self.height.unwrap_or(0) >= 1600
+    }
+
     /// Whether a browser plays the file without our help, with the default audio.
     pub fn browser_ok(&self) -> bool {
         let container = self.container.starts_with("mov,mp4");
@@ -562,5 +567,19 @@ mod tests {
         }"#;
         let p = parse_probe(json).unwrap();
         assert_eq!(p.duration, Some(42.0 * 60.0 + 15.5));
+    }
+
+    #[test]
+    fn probe_detects_4k_including_scope_frames() {
+        let p = |w, h| Probe {
+            width: Some(w),
+            height: Some(h),
+            ..Probe::default()
+        };
+        assert!(p(3840, 2160).is_4k());
+        assert!(p(3840, 1600).is_4k());
+        assert!(p(4096, 1716).is_4k());
+        assert!(!p(2560, 1440).is_4k());
+        assert!(!p(1920, 1080).is_4k());
     }
 }

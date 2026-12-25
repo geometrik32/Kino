@@ -2252,7 +2252,28 @@ pub fn Player(
                 } else {
                     api::sync_join(&t, &join_req).await
                 };
-                if let Ok(resp) = joined {
+                let joined = match joined {
+                    Ok(resp) => Some(resp),
+                    Err(e) if matches!(e.code.as_str(), "watch_party_4k_native_only" | "browser_4k_native_only") => {
+                        if play_gen() != my_gen || closing() {
+                            return;
+                        }
+                        connecting.set(false);
+                        desired_paused.set(true);
+                        ui.with_mut(|s| {
+                            s.src.clear();
+                            s.native_video = false;
+                            s.waiting = false;
+                            s.paused = true;
+                            s.status = None;
+                            s.progress = None;
+                            s.error = Some(e.message);
+                        });
+                        return;
+                    }
+                    Err(_) => None,
+                };
+                if let Some(resp) = joined {
                     if play_gen() != my_gen || closing() {
                         return;
                     }
@@ -2901,7 +2922,11 @@ pub fn Player(
                                                     }
                                                 }
                                             }
-                                            SyncServerMsg::Error { .. } => {}
+                                            SyncServerMsg::Error { message } => {
+                                                ui.with_mut(|s| {
+                                                    s.download_note = Some(message);
+                                                });
+                                            }
                                         }
                                     }
                                     sync::WsBridgeEvent::Error | sync::WsBridgeEvent::Closed => {
@@ -3016,7 +3041,13 @@ pub fn Player(
                                         reconnected = true;
                                         break;
                                     }
-                                    Err(e) if party.is_some() && e.code == "watch_party_closed" => {
+                                    Err(e)
+                                        if (party.is_some() && e.code == "watch_party_closed")
+                                            || matches!(
+                                                e.code.as_str(),
+                                                "watch_party_4k_native_only" | "browser_4k_native_only"
+                                            ) =>
+                                    {
                                         pause_video();
                                         stop_video_element();
                                         play_gen.set(play_gen() + 1);
@@ -3151,11 +3182,13 @@ pub fn Player(
                                 if premature_eof || silent_freeze || waiting_stuck {
                                     if auto_reloads() < max_attempts {
                                         auto_reloads.set(auto_reloads() + 1);
-                                        let reload_at = sync_state
-                                            .peek()
-                                            .as_ref()
-                                            .filter(|st| st.members.len() > 1)
-                                            .map_or(cur_t, |st| clock.peek().expected_position(st, now_ms));
+                                        // Always reconnect at the actual stopped playback position rather than
+                                        // jumping forward to a running room clock that drifted ahead during the stall.
+                                        let reload_at = if cur_t.is_finite() && cur_t >= 0.0 {
+                                            cur_t
+                                        } else {
+                                            ui.peek().position.max(0.0)
+                                        };
                                         last_advance.set((reload_at, now_ms));
                                         arm_seeking_target(None);
                                         open_source(reload_at, true);
@@ -5378,6 +5411,30 @@ pub fn Player(
                     (cur_s, 0)
                 };
                 let qk = normalize_quality_key(&rel.quality).to_owned();
+                if qk == "2160p" {
+                    let room_has_browser = sync_state
+                        .peek()
+                        .as_ref()
+                        .is_some_and(|st| st.members.iter().any(|m| !m.native));
+                    if !platform::video::supports_native() {
+                        ui.with_mut(|s| {
+                            s.download_note = Some(
+                                "4K-видео недоступно в браузере. Откройте его в нативном приложении или выберите 1080p."
+                                    .to_owned(),
+                            );
+                        });
+                        return;
+                    }
+                    if room_has_browser {
+                        ui.with_mut(|s| {
+                            s.download_note = Some(
+                                "4K-видео недоступно в браузере. Чтобы смотреть 4K, все участники должны подключиться через нативное приложение."
+                                    .to_owned(),
+                            );
+                        });
+                        return;
+                    }
+                }
                 let new_choice = ReleaseChoiceUpdate {
                     kind,
                     tmdb_id: id,

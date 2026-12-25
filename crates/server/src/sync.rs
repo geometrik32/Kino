@@ -57,6 +57,25 @@ const MAX_MEMBERS_PER_ROOM: usize = 16;
 const WS_OUTBOUND_CAPACITY: usize = 64;
 const WS_MAX_MESSAGE_BYTES: usize = 16 * 1024;
 
+pub(crate) const BROWSER_4K_ERROR_CODE: &str = "watch_party_4k_native_only";
+pub(crate) const BROWSER_4K_MESSAGE: &str =
+    "В этой комнате идёт 4K-видео. Для просмотра подключитесь через нативное приложение.";
+pub(crate) const BROWSER_SOLO_4K_ERROR_CODE: &str = "browser_4k_native_only";
+pub(crate) const BROWSER_SOLO_4K_MESSAGE: &str =
+    "4K-видео недоступно в браузере. Откройте его в нативном приложении или выберите 1080p.";
+const ROOM_HAS_BROWSER_4K_MESSAGE: &str =
+    "4K-видео недоступно в браузере. Чтобы смотреть 4K, все участники должны подключиться через нативное приложение.";
+
+pub(crate) fn is_4k_release(release: &ReleaseChoiceUpdate) -> bool {
+    if let Some(q) = release.quality_key.as_deref().or(release.quality.as_deref()) {
+        return kino_core::normalize_quality_key(q) == "2160p";
+    }
+    release
+        .title
+        .as_deref()
+        .is_some_and(|t| kino_core::normalize_quality_key(&crate::torrent::title::parse_title(t).quality) == "2160p")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncTicketClaims {
     pub uid: i64,
@@ -250,6 +269,14 @@ impl Room {
 
     fn requires_shared_transcode(&self) -> bool {
         self.members.len() > 1 && self.members.iter().any(|m| !m.native || m.transcoded)
+    }
+
+    fn has_active_transcode_member(&self) -> bool {
+        self.members.iter().any(|m| !m.native || m.transcoded)
+    }
+
+    fn has_browser_member(&self) -> bool {
+        self.members.iter().any(|m| !m.native)
     }
 
     fn weakest_member_index(&self) -> Option<usize> {
@@ -603,6 +630,21 @@ impl SyncHub {
         if !has_live_member && !dormant_alive {
             return Err(closed("no_live_members"));
         }
+        if !req.native && is_4k_release(&room.release) {
+            tracing::info!(
+                user_id,
+                host_id = req.target.host_id,
+                room_id = %room.id,
+                client_id = %req.client_id,
+                device = %req.device,
+                "watch party join rejected: 4K requires native app"
+            );
+            return Err(AppError::new(
+                axum::http::StatusCode::CONFLICT,
+                BROWSER_4K_ERROR_CODE,
+                BROWSER_4K_MESSAGE,
+            ));
+        }
         let was_shared_transcode = room.requires_shared_transcode();
         room.dormant_since_ms = None;
         if let Some(member) = room.members.iter_mut().find(|m| m.client_id == req.client_id) {
@@ -913,6 +955,7 @@ impl SyncHub {
             })
     }
 
+    #[cfg(test)]
     pub fn join_in_memory(
         &self,
         user_id: i64,
@@ -921,6 +964,18 @@ impl SyncHub {
         saved_audio_track: Option<String>,
         now_ms: i64,
     ) -> (SyncState, bool) {
+        self.try_join_in_memory(user_id, req, saved_progress, saved_audio_track, now_ms)
+            .expect("join_in_memory failed in test")
+    }
+
+    pub fn try_join_in_memory(
+        &self,
+        user_id: i64,
+        req: &SyncJoinRequest,
+        saved_progress: &[Progress],
+        saved_audio_track: Option<String>,
+        now_ms: i64,
+    ) -> Result<(SyncState, bool), AppError> {
         let key = RoomKey {
             user_id,
             kind: req.kind,
@@ -950,6 +1005,13 @@ impl SyncHub {
             if let Some(existing) = rooms.get(&key).cloned() {
                 (existing, false)
             } else {
+                if !req.native && is_4k_release(&req.release) {
+                    return Err(AppError::new(
+                        axum::http::StatusCode::CONFLICT,
+                        BROWSER_SOLO_4K_ERROR_CODE,
+                        BROWSER_SOLO_4K_MESSAGE,
+                    ));
+                }
                 // Cap active rooms per user so a single account cannot bloat hub memory.
                 let user_rooms = rooms.keys().filter(|k| k.user_id == user_id).count();
                 if user_rooms >= MAX_ROOMS_PER_USER {
@@ -1020,10 +1082,17 @@ impl SyncHub {
         let mut room = room_arc.lock().unwrap_or_else(|e| e.into_inner());
         if created_new {
             let state = room.snapshot(now_ms, Some(req.client_id.clone()), SyncEventKind::Snapshot);
-            return (state, false);
+            return Ok((state, false));
         }
 
         if room.members.is_empty() {
+            if !req.native && is_4k_release(&req.release) {
+                return Err(AppError::new(
+                    axum::http::StatusCode::CONFLICT,
+                    BROWSER_SOLO_4K_ERROR_CODE,
+                    BROWSER_SOLO_4K_MESSAGE,
+                ));
+            }
             room.revision += 1;
             let keep_dormant_id = room.dormant_since_ms.is_some()
                 && req.reconnect_pos.is_some()
@@ -1074,7 +1143,23 @@ impl SyncHub {
                 tx: None,
             });
             let state = room.snapshot(now_ms, Some(req.client_id.clone()), SyncEventKind::Snapshot);
-            return (state, false);
+            return Ok((state, false));
+        }
+
+        let switching_to_4k = (req.explicit_release || req.explicit_episode) && is_4k_release(&req.release);
+        if switching_to_4k && (!req.native || room.has_browser_member()) {
+            return Err(AppError::new(
+                axum::http::StatusCode::CONFLICT,
+                BROWSER_4K_ERROR_CODE,
+                ROOM_HAS_BROWSER_4K_MESSAGE,
+            ));
+        }
+        if !req.native && is_4k_release(&room.release) && !(req.explicit_release && !is_4k_release(&req.release)) {
+            return Err(AppError::new(
+                axum::http::StatusCode::CONFLICT,
+                BROWSER_4K_ERROR_CODE,
+                BROWSER_4K_MESSAGE,
+            ));
         }
 
         if req.explicit_episode && (room.season != season || room.episode != episode) {
@@ -1184,7 +1269,7 @@ impl SyncHub {
         room.revision += 1;
         let state = room.snapshot(now_ms, Some(req.client_id.clone()), SyncEventKind::Members);
         room.broadcast(&state);
-        (state, true)
+        Ok((state, true))
     }
 
     pub fn attach_ws(
@@ -1361,6 +1446,9 @@ impl SyncHub {
             } => {
                 let changed = room.members[member_idx].backgrounded != backgrounded;
                 room.members[member_idx].backgrounded = backgrounded;
+                if backgrounded {
+                    room.members[member_idx].waiting_since_ms = None;
+                }
                 let dev = room.members[member_idx].device.clone();
                 let was_waiting = room.waiting;
                 room.recompute_waiting(now_ms);
@@ -1618,11 +1706,6 @@ impl SyncHub {
                 if room.season == season && room.episode == episode {
                     return None;
                 }
-                // Flush the previous episode if it was near the end? The client
-                // already sends `save(true)` on ended / close, and we start the new episode cleanly.
-                self.record_closed_room(room.id.clone());
-                room.season = season;
-                room.episode = episode;
                 if let Some(mut rel) = release {
                     if !infohash_ok(&rel.infohash) {
                         return None;
@@ -1631,8 +1714,25 @@ impl SyncHub {
                     rel.title = rel.title.map(|s| s.chars().take(300).collect());
                     rel.quality = rel.quality.map(|s| s.chars().take(64).collect());
                     rel.voice = rel.voice.map(|s| s.chars().take(128).collect());
+                    if is_4k_release(&rel) && room.has_browser_member() {
+                        if let Some(tx) = &room.members[member_idx].tx {
+                            let _ = tx.try_send(SyncServerMsg::Error {
+                                message: ROOM_HAS_BROWSER_4K_MESSAGE.to_owned(),
+                            });
+                        }
+                        return None;
+                    }
+                    // Flush the previous episode if it was near the end? The client
+                    // already sends `save(true)` on ended / close, and we start the new episode cleanly.
+                    self.record_closed_room(room.id.clone());
+                    room.season = season;
+                    room.episode = episode;
                     room.release = rel;
                     room.file_index = None;
+                } else {
+                    self.record_closed_room(room.id.clone());
+                    room.season = season;
+                    room.episode = episode;
                 }
                 room.anchor_pos = episode_resume_pos.filter(|p| p.is_finite() && *p >= 0.0).unwrap_or(0.0);
                 room.anchor_at_ms = now_ms;
@@ -1659,6 +1759,14 @@ impl SyncHub {
                 release.title = release.title.map(|s| s.chars().take(300).collect());
                 release.quality = release.quality.map(|s| s.chars().take(64).collect());
                 release.voice = release.voice.map(|s| s.chars().take(128).collect());
+                if is_4k_release(&release) && room.has_browser_member() {
+                    if let Some(tx) = &room.members[member_idx].tx {
+                        let _ = tx.try_send(SyncServerMsg::Error {
+                            message: ROOM_HAS_BROWSER_4K_MESSAGE.to_owned(),
+                        });
+                    }
+                    return None;
+                }
                 self.record_closed_room(room.id.clone());
                 room.anchor_pos = room.current_pos(now_ms);
                 room.anchor_at_ms = now_ms;
@@ -1903,7 +2011,7 @@ impl SyncHub {
                     false
                 }
             } else {
-                if !room.requires_shared_transcode() {
+                if !room.has_active_transcode_member() {
                     closed_room_id = Some(room.id.clone());
                 }
                 room.ensure_sound_owner();
@@ -2039,6 +2147,10 @@ impl SyncHub {
             if room.members.len() > 1 && any_ready {
                 let room_id_log = room.id.clone();
                 for m in &mut room.members {
+                    if m.backgrounded {
+                        m.waiting_since_ms = None;
+                        continue;
+                    }
                     if m.waiting_since_ms
                         .is_some_and(|since| now_ms - since >= BARRIER_TIMEOUT_MS)
                     {
@@ -2059,7 +2171,7 @@ impl SyncHub {
             }
 
             if room.members.len() != before || barrier_released {
-                if !room.requires_shared_transcode() {
+                if !room.has_active_transcode_member() {
                     self.record_closed_room(room.id.clone());
                 }
                 room.ensure_sound_owner();
@@ -2159,13 +2271,13 @@ pub async fn join(
     let saved_progress = db::title_progress(&state.pool, user.0, req.kind, req.tmdb_id).await?;
     let title_state = userdata::get_state(&state.pool, user.0, req.kind, req.tmdb_id).await?;
     let now = Utc::now();
-    let (sync_state, joined_existing) = state.sync.join_in_memory(
+    let (sync_state, joined_existing) = state.sync.try_join_in_memory(
         user.0,
         &req,
         &saved_progress,
         title_state.audio_track,
         now.timestamp_millis(),
-    );
+    )?;
     let db_pos = saved_progress
         .iter()
         .find(|p| {
@@ -4032,5 +4144,282 @@ mod tests {
         );
         let pos = hub.room_position(&shared_room_id).unwrap();
         assert!((pos - 207.0).abs() < 1.0, "expected ~207s, got {pos}");
+    }
+
+    fn rel_4k(ch: char) -> ReleaseChoiceUpdate {
+        ReleaseChoiceUpdate {
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            season: 0,
+            episode: 0,
+            infohash: ch.to_string().repeat(40),
+            title: Some("Movie 2160p HDR".into()),
+            quality: Some("2160p".into()),
+            quality_key: Some("2160p".into()),
+            voice: Some("Дубляж".into()),
+        }
+    }
+
+    #[test]
+    fn browser_blocked_from_4k_solo_and_party() {
+        let hub = SyncHub::new();
+        let t = SyncHub::now_ms();
+
+        // Browser cannot open a solo 4K room.
+        let mut browser_req = join_req("b1", "Браузер");
+        browser_req.native = false;
+        browser_req.release = rel_4k('a');
+        let err = hub
+            .try_join_in_memory(1, &browser_req, &[], None, t)
+            .expect_err("browser 4K solo must fail");
+        assert_eq!(err.code, BROWSER_SOLO_4K_ERROR_CODE);
+
+        // Native app opens the 4K room fine.
+        let mut native_req = join_req("n1", "Приложение");
+        native_req.native = true;
+        native_req.release = rel_4k('a');
+        hub.try_join_in_memory(1, &native_req, &[], None, t)
+            .expect("native 4K solo must succeed");
+        let (tx_h, _rx_h) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let c_h = SyncTicketClaims {
+            uid: 1,
+            party_host: None,
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "n1".into(),
+            exp: i64::MAX,
+        };
+        let (key, conn_h, _) = hub.attach_ws(&c_h, tx_h, t).unwrap();
+        let _ = hub.handle_ws_msg(
+            key,
+            "n1",
+            conn_h,
+            SyncClientMsg::Ready {
+                position_sec: 10.0,
+                duration_sec: Some(3600.0),
+                file_index: Some(0),
+            },
+            None,
+            t,
+        );
+        let party = hub.watch_parties().pop().unwrap();
+
+        // Guest in browser cannot join the 4K room.
+        let err = hub
+            .join_party(
+                2,
+                &kino_core::WatchPartyJoin {
+                    target: party.target.clone(),
+                    client_id: "party-b".into(),
+                    device: "Браузер".into(),
+                    native: false,
+                },
+                t + 500,
+            )
+            .expect_err("browser guest must be blocked from 4K party");
+        assert_eq!(err.code, BROWSER_4K_ERROR_CODE);
+
+        // Guest in native app CAN join the 4K room.
+        hub.join_party(
+            2,
+            &kino_core::WatchPartyJoin {
+                target: party.target,
+                client_id: "party-n".into(),
+                device: "Приложение".into(),
+                native: true,
+            },
+            t + 600,
+        )
+        .expect("native guest must be allowed into 4K party");
+    }
+
+    #[test]
+    fn room_with_browser_blocks_switching_to_4k() {
+        let hub = SyncHub::new();
+        let t = SyncHub::now_ms();
+        let mut host_req = join_req("n1", "Приложение");
+        host_req.native = true;
+        hub.try_join_in_memory(1, &host_req, &[], None, t).unwrap();
+        let (tx_h, mut rx_h) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let c_h = SyncTicketClaims {
+            uid: 1,
+            party_host: None,
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "n1".into(),
+            exp: i64::MAX,
+        };
+        let (key, conn_h, _) = hub.attach_ws(&c_h, tx_h, t).unwrap();
+        let _ = hub.handle_ws_msg(
+            key,
+            "n1",
+            conn_h,
+            SyncClientMsg::Ready {
+                position_sec: 10.0,
+                duration_sec: Some(3600.0),
+                file_index: Some(0),
+            },
+            None,
+            t,
+        );
+        let party = hub.watch_parties().pop().unwrap();
+        hub.join_party(
+            2,
+            &kino_core::WatchPartyJoin {
+                target: party.target,
+                client_id: "party-b".into(),
+                device: "Браузер".into(),
+                native: false,
+            },
+            t + 500,
+        )
+        .unwrap();
+
+        // Drain existing messages.
+        while rx_h.try_recv().is_ok() {}
+
+        let _ = hub.handle_ws_msg(
+            key,
+            "n1",
+            conn_h,
+            SyncClientMsg::Release { release: rel_4k('b') },
+            None,
+            t + 1_000,
+        );
+        let msg = rx_h.try_recv().expect("expected error message");
+        assert!(matches!(msg, SyncServerMsg::Error { .. }));
+        assert!(hub.room_position(&hub.watch_parties()[0].target.room_id).is_some());
+        // Room release must remain non-4K.
+        let rooms = hub.rooms.lock().unwrap();
+        let room = rooms.get(&key).unwrap().lock().unwrap();
+        assert!(!is_4k_release(&room.release));
+    }
+
+    #[test]
+    fn shared_stream_kept_alive_when_browser_viewer_remains() {
+        let hub = SyncHub::new();
+        let t = SyncHub::now_ms();
+        let mut host_req = join_req("n1", "Приложение");
+        host_req.native = true;
+        hub.try_join_in_memory(1, &host_req, &[], None, t).unwrap();
+        let (tx_h, _rx_h) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let c_h = SyncTicketClaims {
+            uid: 1,
+            party_host: None,
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "n1".into(),
+            exp: i64::MAX,
+        };
+        let (key, conn_h, _) = hub.attach_ws(&c_h, tx_h, t).unwrap();
+        let _ = hub.handle_ws_msg(
+            key,
+            "n1",
+            conn_h,
+            SyncClientMsg::Ready {
+                position_sec: 50.0,
+                duration_sec: Some(3600.0),
+                file_index: Some(0),
+            },
+            None,
+            t,
+        );
+        let party = hub.watch_parties().pop().unwrap();
+        let joined = hub
+            .join_party(
+                2,
+                &kino_core::WatchPartyJoin {
+                    target: party.target,
+                    client_id: "party-b".into(),
+                    device: "Браузер".into(),
+                    native: false,
+                },
+                t + 500,
+            )
+            .unwrap();
+        let shared_room_id = joined.shared_room_id.expect("shared room id");
+        let _ = hub.drain_closed_rooms();
+
+        // Native host leaves while browser guest stays -> shared stream must NOT be closed.
+        let _ = hub.remove_member(key, "n1", Some(conn_h), t + 1_000);
+        let closed = hub.drain_closed_rooms();
+        assert!(!closed.contains(&shared_room_id));
+    }
+
+    #[test]
+    fn backgrounded_buffering_member_clears_waiting_since() {
+        let hub = SyncHub::new();
+        let t = SyncHub::now_ms();
+        let mut host_req = join_req("n1", "Приложение");
+        host_req.native = true;
+        hub.try_join_in_memory(1, &host_req, &[], None, t).unwrap();
+        let (tx_h, _rx_h) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let c_h = SyncTicketClaims {
+            uid: 1,
+            party_host: None,
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "n1".into(),
+            exp: i64::MAX,
+        };
+        let (key, conn_h, _) = hub.attach_ws(&c_h, tx_h, t).unwrap();
+        let _ = hub.handle_ws_msg(
+            key,
+            "n1",
+            conn_h,
+            SyncClientMsg::Ready {
+                position_sec: 50.0,
+                duration_sec: Some(3600.0),
+                file_index: Some(0),
+            },
+            None,
+            t,
+        );
+        let party = hub.watch_parties().pop().unwrap();
+        hub.join_party(
+            2,
+            &kino_core::WatchPartyJoin {
+                target: party.target,
+                client_id: "party-b".into(),
+                device: "Браузер".into(),
+                native: false,
+            },
+            t + 500,
+        )
+        .unwrap();
+        let (tx_b, _rx_b) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let c_b = SyncTicketClaims {
+            uid: 2,
+            party_host: Some(1),
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "party-b".into(),
+            exp: i64::MAX,
+        };
+        let (_, conn_b, _) = hub.attach_ws(&c_b, tx_b, t + 500).unwrap();
+        let _ = hub.handle_ws_msg(
+            key,
+            "party-b",
+            conn_b,
+            SyncClientMsg::Buffering { position_sec: 50.0 },
+            None,
+            t + 600,
+        );
+        let _ = hub.handle_ws_msg(
+            key,
+            "party-b",
+            conn_b,
+            SyncClientMsg::Background {
+                backgrounded: true,
+                position_sec: 50.0,
+            },
+            None,
+            t + 700,
+        );
+        let rooms = hub.rooms.lock().unwrap();
+        let room = rooms.get(&key).unwrap().lock().unwrap();
+        let guest = room.members.iter().find(|m| m.client_id == "party-b").unwrap();
+        assert!(guest.backgrounded);
+        assert!(guest.waiting_since_ms.is_none());
     }
 }

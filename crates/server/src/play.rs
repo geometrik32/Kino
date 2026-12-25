@@ -1178,6 +1178,19 @@ async fn play(
             }
         }
     };
+    let file_is_4k = if probe.width.is_some() || probe.height.is_some() {
+        probe.is_4k()
+    } else {
+        normalize_quality_key(&torrent::title::parse_title(&file.path).quality) == "2160p"
+    };
+    if !req.native && file_is_4k {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            crate::sync::BROWSER_SOLO_4K_ERROR_CODE,
+            crate::sync::BROWSER_SOLO_4K_MESSAGE,
+        ));
+    }
+
     // Without ffprobe nothing is known; let the browser try mp4/webm files directly.
     // Native clients (Android/Desktop) decode MKV/HEVC/AC3/DTS directly on the client.
     let direct = is_direct(&probe, &file.path, req.native);

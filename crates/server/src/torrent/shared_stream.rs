@@ -292,9 +292,34 @@ struct SharedSession {
     notify: Notify,
     active_readers: AtomicUsize,
     detached: AtomicBool,
+    stop: AtomicBool,
+    stopped_flag: AtomicBool,
+    stopped: Notify,
 }
 
 impl SharedSession {
+    fn request_stop(&self, clear_buffers: bool) {
+        self.detached.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
+        if clear_buffers {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.eof = true;
+            st.fragments.clear();
+            st.ring_bytes = 0;
+            st.segments.clear();
+            st.seg_ring_bytes = 0;
+        }
+        self.notify.notify_waiters();
+    }
+
+    async fn wait_stopped(&self, max_wait: Duration) {
+        let notified = self.stopped.notified();
+        if self.stopped_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = tokio::time::timeout(max_wait, notified).await;
+    }
+
     fn matches_source(&self, infohash: &str, file_index: i32, audio: i32, copy_video: bool, downscale: bool) -> bool {
         self.infohash.eq_ignore_ascii_case(infohash)
             && self.file_index == file_index
@@ -409,16 +434,7 @@ impl SharedStreamHub {
             });
         }
         for sess in to_close {
-            sess.detached.store(true, Ordering::Relaxed);
-            {
-                let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.eof = true;
-                st.fragments.clear();
-                st.ring_bytes = 0;
-                st.segments.clear();
-                st.seg_ring_bytes = 0;
-            }
-            sess.notify.notify_waiters();
+            sess.request_stop(true);
             tracing::info!(
                 room_id = %sess.room_id,
                 sid = %sess.sid,
@@ -684,6 +700,21 @@ impl SharedStreamHub {
     async fn create_session(&self, p: &SharedTranscodeParams<'_>) -> Result<Arc<SharedSession>, String> {
         self.prune_capacity_for_new_room(p.room_id)?;
 
+        // Stop any previous active session for this room before spawning a new `ffmpeg` so
+        // two heavy transcode processes (and their GPU frame buffers) never overlap in RAM.
+        let prev_to_stop = {
+            let mut map = self.inner.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(p.room_id)
+        };
+        if let Some(prev) = prev_to_stop {
+            {
+                let mut by_sid = self.inner.by_sid.lock().unwrap_or_else(|e| e.into_inner());
+                by_sid.remove(&prev.sid);
+            }
+            prev.request_stop(true);
+            prev.wait_stopped(Duration::from_millis(1500)).await;
+        }
+
         // When starting a new session for an active room whose live clock is already ahead of a stale
         // `start_sec`, start from the room's authoritative live position instead of jumping backwards.
         let effective_start_sec = match p.room_pos_sec.or_else(|| self.room_pos(p.room_id)) {
@@ -753,17 +784,21 @@ impl SharedStreamHub {
             notify: Notify::new(),
             active_readers: AtomicUsize::new(0),
             detached: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            stopped_flag: AtomicBool::new(false),
+            stopped: Notify::new(),
         });
 
-        // Swap the active room session WITHOUT forcibly murdering an older session that may still
-        // have viewers finishing their current segment/buffer (eliminates cross-viewer 503 ping-pong).
         let previous = {
             let mut map = self.inner.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(p.room_id.to_owned(), Arc::clone(&sess))
         };
         if let Some(prev) = previous {
-            prev.detached.store(true, Ordering::Relaxed);
-            prev.notify.notify_waiters();
+            {
+                let mut by_sid = self.inner.by_sid.lock().unwrap_or_else(|e| e.into_inner());
+                by_sid.remove(&prev.sid);
+            }
+            prev.request_stop(true);
         }
         {
             let mut by_sid = self.inner.by_sid.lock().unwrap_or_else(|e| e.into_inner());
@@ -810,8 +845,7 @@ impl SharedStreamHub {
             .map(|(k, _)| k.clone());
         if let Some(victim) = idle_victim {
             if let Some(removed) = map.remove(&victim) {
-                removed.detached.store(true, Ordering::Relaxed);
-                removed.notify.notify_waiters();
+                removed.request_stop(true);
                 tracing::info!(room_id = %victim, "evicted idle shared stream buffer to stay within 4-room RAM limit");
             }
             return Ok(());
@@ -1023,6 +1057,9 @@ async fn run_producer(
         // around the room's authoritative live timestamp instead of racing ahead over gigabit LAN.
         loop {
             let notified = sess.notify.notified();
+            if sess.stop.load(Ordering::Relaxed) {
+                break 'produce;
+            }
             let readers = sess.active_readers.load(Ordering::Relaxed);
             let detached = sess.detached.load(Ordering::Relaxed);
             let live_room_pos = hub.room_pos(&sess.room_id);
@@ -1069,42 +1106,69 @@ async fn run_producer(
             let _ = tokio::time::timeout(Duration::from_millis(500), notified).await;
         }
 
-        let next_chunk = match tokio::time::timeout(Duration::from_secs(55), reader.next()).await {
-            Ok(Some(Ok(chunk))) => chunk,
-            Ok(Some(Err(e))) => {
-                let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.init_bytes.is_none() {
-                    st.error = Some(format!("Ошибка чтения видеопотока: {e}"));
-                }
-                st.eof = true;
-                drop(st);
-                sess.notify.notify_waiters();
-                break;
+        let next_chunk = {
+            let stop_notified = sess.notify.notified();
+            if sess.stop.load(Ordering::Relaxed) {
+                break 'produce;
             }
-            Ok(None) => {
-                let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(builder) = active_seg.take() {
-                    let sseq = st.next_seg_seq;
-                    st.next_seg_seq = st.next_seg_seq.saturating_add(1);
-                    st.push_segment(builder.finish(sseq));
+            tokio::select! {
+                biased;
+                _ = async {
+                    stop_notified.await;
+                    while !sess.stop.load(Ordering::Relaxed) {
+                        sess.notify.notified().await;
+                    }
+                } => break 'produce,
+                res = tokio::time::timeout(Duration::from_secs(55), reader.next()) => match res {
+                    Ok(Some(Ok(chunk))) => chunk,
+                    Ok(Some(Err(e))) => {
+                        tracing::warn!(
+                            room_id = %sess.room_id,
+                            sid = %sess.sid,
+                            error = %e,
+                            "shared ffmpeg stdout read error"
+                        );
+                        let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.init_bytes.is_none() {
+                            st.error = Some(format!("Ошибка чтения видеопотока: {e}"));
+                        }
+                        st.eof = true;
+                        drop(st);
+                        sess.notify.notify_waiters();
+                        break;
+                    }
+                    Ok(None) => {
+                        let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(builder) = active_seg.take() {
+                            let sseq = st.next_seg_seq;
+                            st.next_seg_seq = st.next_seg_seq.saturating_add(1);
+                            st.push_segment(builder.finish(sseq));
+                        }
+                        if st.init_bytes.is_none() {
+                            st.error = Some("Не удалось запустить видео".to_owned());
+                        }
+                        st.eof = true;
+                        drop(st);
+                        sess.notify.notify_waiters();
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            room_id = %sess.room_id,
+                            sid = %sess.sid,
+                            produced_end_sec = sess.state.lock().unwrap_or_else(|e| e.into_inner()).produced_end_sec,
+                            "shared ffmpeg timed out waiting for output (55s)"
+                        );
+                        let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.init_bytes.is_none() {
+                            st.error = Some("Поток не отвечает. Попробуйте другую раздачу или «Скачать заранее».".to_owned());
+                        }
+                        st.eof = true;
+                        drop(st);
+                        sess.notify.notify_waiters();
+                        break;
+                    }
                 }
-                if st.init_bytes.is_none() {
-                    st.error = Some("Не удалось запустить видео".to_owned());
-                }
-                st.eof = true;
-                drop(st);
-                sess.notify.notify_waiters();
-                break;
-            }
-            Err(_) => {
-                let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.init_bytes.is_none() {
-                    st.error = Some("Поток не отвечает. Попробуйте другую раздачу или «Скачать заранее».".to_owned());
-                }
-                st.eof = true;
-                drop(st);
-                sess.notify.notify_waiters();
-                break;
             }
         };
 
@@ -1237,23 +1301,51 @@ async fn run_producer(
         }
     }
 
+    let stopped_intentionally = sess.stop.load(Ordering::Relaxed);
     let _ = child.start_kill();
-    if let Some(h) = stderr_handle {
-        if let Ok(Ok(err)) = tokio::time::timeout(Duration::from_secs(1), h).await {
-            if !err.is_empty() {
-                tracing::debug!(room_id = %sess.room_id, sid = %sess.sid, stderr = %err, "shared ffmpeg exited");
-            }
-        }
+    let exit_status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let stderr = if let Some(h) = stderr_handle {
+        tokio::time::timeout(Duration::from_secs(1), h)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if !stopped_intentionally && (exit_status.is_none_or(|s| !s.success()) || !stderr.is_empty()) {
+        tracing::warn!(
+            room_id = %sess.room_id,
+            sid = %sess.sid,
+            status = ?exit_status,
+            stderr = %stderr,
+            "shared ffmpeg exited unexpectedly"
+        );
+    } else if !stderr.is_empty() {
+        tracing::debug!(
+            room_id = %sess.room_id,
+            sid = %sess.sid,
+            status = ?exit_status,
+            stderr = %stderr,
+            "shared ffmpeg exited"
+        );
     }
     {
         let mut st = sess.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(builder) = active_seg.take() {
-            let sseq = st.next_seg_seq;
-            st.next_seg_seq = st.next_seg_seq.saturating_add(1);
-            st.push_segment(builder.finish(sseq));
+        if !stopped_intentionally {
+            if let Some(builder) = active_seg.take() {
+                let sseq = st.next_seg_seq;
+                st.next_seg_seq = st.next_seg_seq.saturating_add(1);
+                st.push_segment(builder.finish(sseq));
+            }
         }
         st.eof = true;
     }
+    sess.stopped_flag.store(true, Ordering::Release);
+    sess.stopped.notify_waiters();
     sess.notify.notify_waiters();
     {
         let mut map = hub.inner.sessions.lock().unwrap_or_else(|e| e.into_inner());
