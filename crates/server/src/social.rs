@@ -524,21 +524,27 @@ pub async fn user_public_library(
         waiting_count: r.try_get("waiting_count")?,
     };
 
+    let msk = chrono::FixedOffset::east_opt(3 * 3600).expect("UTC+3");
+    let today = chrono::Utc::now().with_timezone(&msk).format("%Y-%m-%d").to_string();
     let mut items: Vec<TitleState> = userdata::list_states(pool, target_user_id, None).await?;
     let keys: Vec<(usize, MediaKind, i64)> = items
         .iter()
         .enumerate()
         .map(|(i, it)| (i, it.kind, it.tmdb_id))
         .collect();
-    let summaries = stream::iter(keys.into_iter().map(|(i, kind, id)| async move {
-        let title = catalog.details(kind, id).await.ok().map(|d| d.summary);
-        (i, title)
+    let details_list = stream::iter(keys.into_iter().map(|(i, kind, id)| async move {
+        let details = catalog.details(kind, id).await.ok();
+        (i, details)
     }))
     .buffer_unordered(8)
     .collect::<Vec<_>>()
     .await;
-    for (i, title) in summaries {
-        items[i].title = title;
+    for (i, details) in details_list {
+        if let Some(d) = details {
+            items[i].unreleased = d.is_unreleased(&today);
+            items[i].release_date = d.release_date;
+            items[i].title = Some(d.summary);
+        }
     }
     let mut sum_refs: Vec<TitleSummary> = items.iter().filter_map(|it| it.title.clone()).collect();
     enrich_summaries(pool, secret, sync, viewer_id, &mut sum_refs).await;

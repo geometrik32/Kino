@@ -782,6 +782,12 @@ pub fn PlayerView(
             }
             div { class: "p-vignette" }
 
+            if let Some((forward, secs)) = s.flash {
+                div { class: if forward { "p-flash right" } else { "p-flash left" },
+                    if forward { "{secs} с ›››" } else { "‹‹‹ {secs} с" }
+                }
+            }
+
             if locked() {
                 div {
                     class: "p-lock-screen",
@@ -875,12 +881,6 @@ pub fn PlayerView(
                                 trigger_zone_double_tap(true);
                             }
                         },
-                    }
-                }
-
-                if let Some((forward, secs)) = s.flash {
-                    div { class: if forward { "p-flash right" } else { "p-flash left" },
-                        if forward { "{secs} с ›››" } else { "‹‹‹ {secs} с" }
                     }
                 }
 

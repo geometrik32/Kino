@@ -52,6 +52,8 @@ fn state_from_row(row: &PgRow) -> Result<TitleState, sqlx::Error> {
         title: None,
         peers: Vec::new(),
         preloaded_ready_at: None,
+        release_date: None,
+        unreleased: false,
     })
 }
 
@@ -133,6 +135,8 @@ pub async fn get_state(pool: &PgPool, user_id: i64, kind: MediaKind, tmdb_id: i6
             title: None,
             peers: Vec::new(),
             preloaded_ready_at: None,
+            release_date: None,
+            unreleased: false,
         },
     };
     if kind == MediaKind::Tv {

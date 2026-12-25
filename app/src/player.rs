@@ -730,31 +730,74 @@ fn attach_native_canvas() {
     let js = format!(
         "(function(){{\
            document.documentElement.classList.add('native-canvas');\
+           var gen=(window.__kinoWsGen||0)+1;\
+           window.__kinoWsGen=gen;\
+           if(window.__kinoWsTimer){{clearTimeout(window.__kinoWsTimer);window.__kinoWsTimer=null;}}\
            if(window.__kinoWs){{try{{window.__kinoWs.close();}}catch(_){{}}window.__kinoWs=null;}}\
            var tries=0;\
-           function mount(){{\
-             if(!document.documentElement.classList.contains('native-canvas'))return;\
+           var retryMs=100;\
+           function active(){{\
+             return window.__kinoWsGen===gen&&document.documentElement.classList.contains('native-canvas');\
+           }}\
+           function scheduleReconnect(){{\
+             if(!active()||window.__kinoWsTimer)return;\
+             var delay=retryMs;\
+             retryMs=Math.min(retryMs*2,1000);\
+             window.__kinoWsTimer=setTimeout(function(){{\
+               window.__kinoWsTimer=null;\
+               connect();\
+             }},delay);\
+           }}\
+           function ensureCanvas(){{\
              var slot=document.getElementById('kino-video');\
-             if(!slot||slot.tagName!=='DIV'){{\
-               if(++tries<60)setTimeout(mount,25);\
+             if(!slot||slot.tagName!=='DIV')return null;\
+             var c=document.getElementById('kino-native-canvas');\
+             if(!c){{\
+               c=document.createElement('canvas');\
+               c.id='kino-native-canvas';\
+               c.style.cssText='width:100%;height:100%;display:block;background:#000;';\
+             }}\
+             if(!slot.contains(c))slot.appendChild(c);\
+             return c;\
+           }}\
+           function connect(){{\
+             if(!active())return;\
+             var c=ensureCanvas();\
+             if(!c){{\
+               if(++tries<60)window.__kinoWsTimer=setTimeout(function(){{window.__kinoWsTimer=null;connect();}},25);\
                return;\
              }}\
-             var c=document.getElementById('kino-native-canvas');\
-             if(!c){{c=document.createElement('canvas');c.id='kino-native-canvas';\
-             c.style.cssText='width:100%;height:100%;display:block;background:#000;';slot.appendChild(c);}}\
+             tries=0;\
+             if(window.__kinoWs){{try{{window.__kinoWs.close();}}catch(_){{}}window.__kinoWs=null;}}\
              var ctx=c.getContext('2d',{{alpha:false}});\
-             var ws=new WebSocket('ws://127.0.0.1:{port}');\
+             var ws;\
+             try{{ws=new WebSocket('ws://127.0.0.1:{port}');}}catch(_){{scheduleReconnect();return;}}\
              ws.binaryType='arraybuffer';\
+             ws.onopen=function(){{\
+               if(!active()){{try{{ws.close();}}catch(_){{}}return;}}\
+               retryMs=100;\
+             }};\
              ws.onmessage=function(e){{\
+               if(!active())return;\
                var buf=e.data;if(!buf||buf.byteLength<8)return;\
                var v=new DataView(buf);var w=v.getUint32(0,true);var h=v.getUint32(4,true);\
-               if(buf.byteLength<8+w*h*4)return;\
+               if(w<=0||h<=0||buf.byteLength<8+w*h*4)return;\
+               var cur=ensureCanvas();if(!cur)return;\
+               if(cur!==c){{c=cur;ctx=c.getContext('2d',{{alpha:false}});}}\
+               if(!ctx)return;\
                if(c.width!==w||c.height!==h){{c.width=w;c.height=h;}}\
-               ctx.putImageData(new ImageData(new Uint8ClampedArray(buf,8,w*h*4),w,h),0,0);\
+               try{{ctx.putImageData(new ImageData(new Uint8ClampedArray(buf,8,w*h*4),w,h),0,0);}}catch(_){{}}\
+             }};\
+             ws.onclose=function(){{\
+               if(window.__kinoWs===ws)window.__kinoWs=null;\
+               scheduleReconnect();\
+             }};\
+             ws.onerror=function(){{\
+               try{{ws.close();}}catch(_){{}}\
              }};\
              window.__kinoWs=ws;\
            }}\
-           mount();\
+           connect();\
          }})();"
     );
     let _ = dioxus::document::eval(&js);
@@ -763,6 +806,8 @@ fn attach_native_canvas() {
 fn detach_native_canvas() {
     let _ = dioxus::document::eval(
         "document.documentElement.classList.remove('native-canvas');\
+         window.__kinoWsGen=(window.__kinoWsGen||0)+1;\
+         if(window.__kinoWsTimer){clearTimeout(window.__kinoWsTimer);window.__kinoWsTimer=null;}\
          if(window.__kinoWs){try{window.__kinoWs.close();}catch(_){}window.__kinoWs=null;}\
          var c=document.getElementById('kino-native-canvas');if(c)c.remove();",
     );
@@ -809,6 +854,11 @@ impl Drop for KeyGuard {
             "if (window.__kinoPlayerKeysStop) { try { window.__kinoPlayerKeysStop(); } catch (e) {} }",
         );
     }
+}
+
+/// Only Space and Left/Right arrow keys stay active while the player screen is locked.
+fn key_cmd_allowed_while_locked(cmd: &str) -> bool {
+    matches!(cmd, "space" | "arrow_left" | "arrow_right")
 }
 
 /// Removes the player's video scaling observer when the player unmounts.
@@ -4899,9 +4949,12 @@ pub fn Player(
                        var isText = (tag === 'INPUT' && e.target.type !== 'range') || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable);
                        if (isText || e.ctrlKey || e.metaKey || e.altKey) return;
                        var code = e.code;
-                       if (code === 'Space' || code === 'KeyK') { e.preventDefault(); dioxus.send('toggle'); }
-                       else if (code === 'ArrowLeft' || code === 'KeyJ') { e.preventDefault(); dioxus.send('back'); }
-                       else if (code === 'ArrowRight' || code === 'KeyL') { e.preventDefault(); dioxus.send('fwd'); }
+                       if (code === 'Space') { e.preventDefault(); dioxus.send('space'); }
+                       else if (code === 'KeyK') { e.preventDefault(); dioxus.send('toggle'); }
+                       else if (code === 'ArrowLeft') { e.preventDefault(); dioxus.send('arrow_left'); }
+                       else if (code === 'KeyJ') { e.preventDefault(); dioxus.send('back'); }
+                       else if (code === 'ArrowRight') { e.preventDefault(); dioxus.send('arrow_right'); }
+                       else if (code === 'KeyL') { e.preventDefault(); dioxus.send('fwd'); }
                        else if (code === 'Comma') { e.preventDefault(); dioxus.send('frame_back'); }
                        else if (code === 'Period') { e.preventDefault(); dioxus.send('frame_fwd'); }
                        else if (code === 'ArrowUp') { e.preventDefault(); dioxus.send('vol_up'); }
@@ -4922,21 +4975,28 @@ pub fn Player(
                      window.__kinoPlayerKeysStop = function() { window.removeEventListener('keydown', handler); };",
                 );
                 while let Ok(cmd) = bridge.recv::<String>().await {
-                    if *locked.peek() {
+                    let is_locked = *locked.peek();
+                    if is_locked && !key_cmd_allowed_while_locked(cmd.as_str()) {
                         continue;
                     }
                     match cmd.as_str() {
-                        "toggle" => {
+                        "space" | "toggle" => {
                             toggle_play();
-                            show_controls();
+                            if !is_locked {
+                                show_controls();
+                            }
                         }
-                        "back" => {
+                        "arrow_left" | "back" => {
                             flash_jump(false);
-                            show_controls();
+                            if !is_locked {
+                                show_controls();
+                            }
                         }
-                        "fwd" => {
+                        "arrow_right" | "fwd" => {
                             flash_jump(true);
-                            show_controls();
+                            if !is_locked {
+                                show_controls();
+                            }
                         }
                         "frame_back" => step_frame(false),
                         "frame_fwd" => step_frame(true),
@@ -6005,5 +6065,32 @@ mod tests {
         assert!(native_stall.contains("остановилось"));
         assert!(native_stall.contains("сервера"));
         assert!(native_stall.contains("7 с"));
+    }
+
+    #[test]
+    fn screen_lock_allows_only_space_and_arrows() {
+        for allowed in ["space", "arrow_left", "arrow_right"] {
+            assert!(
+                key_cmd_allowed_while_locked(allowed),
+                "{allowed} should work while locked"
+            );
+        }
+        for blocked in [
+            "toggle",
+            "back",
+            "fwd",
+            "frame_back",
+            "frame_fwd",
+            "vol_up",
+            "vol_dn",
+            "mute",
+            "full",
+            "esc",
+        ] {
+            assert!(
+                !key_cmd_allowed_while_locked(blocked),
+                "{blocked} should remain blocked while locked"
+            );
+        }
     }
 }

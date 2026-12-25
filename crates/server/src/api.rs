@@ -1063,19 +1063,24 @@ async fn my_titles(
     }) {
         crate::release_alerts::trigger_background_user_refresh(&state, user.0, false);
     }
+    let msk = FixedOffset::east_opt(3 * 3600).expect("UTC+3");
+    let today = Utc::now().with_timezone(&msk).format("%Y-%m-%d").to_string();
     let keys: Vec<(usize, MediaKind, i64)> = list
         .iter()
         .enumerate()
         .map(|(i, it)| (i, it.kind, it.tmdb_id))
         .collect();
-    let summaries = stream::iter(keys.into_iter().map(|(i, kind, id)| {
+    let details_list = stream::iter(keys.into_iter().map(|(i, kind, id)| {
         let state = &state;
-        async move { (i, summary_of(state, kind, id).await) }
+        async move { (i, state.catalog.details(kind, id).await.ok()) }
     }))
     .buffer_unordered(8)
     .collect::<Vec<_>>()
     .await;
-    let mut raw_summaries: Vec<TitleSummary> = summaries.iter().filter_map(|(_, t)| t.clone()).collect();
+    let mut raw_summaries: Vec<TitleSummary> = details_list
+        .iter()
+        .filter_map(|(_, d)| d.as_ref().map(|d| d.summary.clone()))
+        .collect();
     social::enrich_summaries(
         &state.pool,
         &state.config.session_secret,
@@ -1085,8 +1090,13 @@ async fn my_titles(
     )
     .await;
     let map: HashMap<_, _> = raw_summaries.into_iter().map(|s| ((s.kind, s.tmdb_id), s)).collect();
-    for (i, title) in summaries {
-        list[i].title = title.map(|t| map.get(&(t.kind, t.tmdb_id)).cloned().unwrap_or(t));
+    for (i, details) in details_list {
+        if let Some(d) = details {
+            list[i].unreleased = d.is_unreleased(&today);
+            list[i].release_date = d.release_date;
+            let t = d.summary;
+            list[i].title = Some(map.get(&(t.kind, t.tmdb_id)).cloned().unwrap_or(t));
+        }
     }
     Ok(Json(list))
 }

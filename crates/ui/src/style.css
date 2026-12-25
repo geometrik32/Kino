@@ -1458,7 +1458,7 @@ html.native-video .win-controls * { visibility: visible; }
 .p-lock-screen { position: absolute; inset: 0; z-index: 10; display: flex; align-items: flex-start; justify-content: center; padding-top: calc(24px + var(--sat)); }
 .p-unlock-btn { height: 42px; padding: 0 18px; }
 
-.p-flash { position: absolute; top: 50%; z-index: 3; padding: 12px 18px; border-radius: 999px; background: rgba(14,22,33,.76); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); border: 1px solid rgba(255,255,255,.14); font-weight: 800; font-size: 17px; pointer-events: none; animation: p-flash .7s ease-out forwards; }
+.p-flash { position: absolute; top: 50%; z-index: 11; padding: 12px 18px; border-radius: 999px; background: rgba(14,22,33,.76); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); border: 1px solid rgba(255,255,255,.14); font-weight: 800; font-size: 17px; pointer-events: none; animation: p-flash .7s ease-out forwards; }
 .p-flash.left { left: 12%; transform: translateY(-50%); }
 .p-flash.right { right: 12%; transform: translateY(-50%); }
 @keyframes p-flash { 0% { opacity: 0; } 15% { opacity: 1; } 100% { opacity: .85; } }
@@ -2060,6 +2060,8 @@ button.p-q-dl.busy:hover { background: var(--err-bg); color: var(--err); border-
 .p-dot.want { background: #7FA8E8; }
 .p-dot.waitep { background: #B58CE8; }
 .p-dot.waitrel { background: #E8956A; }
+.p-dot.unreleased { background: #8BA9CE; }
+.p-dot.norelease { background: #E8956A; }
 .p-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; padding: 0 6px; }
 .p-chip {
   display: inline-flex; align-items: center; gap: 4px;
@@ -2083,6 +2085,18 @@ button.p-q-dl.busy:hover { background: var(--err-bg); color: var(--err); border-
 .p-chip.waitep .p-chip-dot { background: #B58CE8; }
 .p-chip.waitrel { background: color-mix(in srgb, #E8956A 16%, transparent); color: #E8956A; border: 1px solid color-mix(in srgb, #E8956A 34%, transparent); }
 .p-chip.waitrel .p-chip-dot { background: #E8956A; }
+.p-chip.unreleased { background: color-mix(in srgb, #8BA9CE 15%, transparent); color: #A6C0DF; border: 1px solid color-mix(in srgb, #8BA9CE 34%, transparent); }
+.p-chip.unreleased .p-chip-dot { background: #8BA9CE; }
+.p-chip.norelease { background: color-mix(in srgb, #E8956A 17%, transparent); color: #F2AC84; border: 1px solid color-mix(in srgb, #E8956A 36%, transparent); }
+.p-chip.norelease .p-chip-dot { background: #E8956A; }
+html[data-theme="light"] .p-chip.unreleased,
+html.tg.tg-light:not([data-theme]) .p-chip.unreleased { background: rgba(62, 92, 126, .12); color: #365272; border-color: rgba(62, 92, 126, .28); }
+html[data-theme="light"] .p-chip.unreleased .p-chip-dot,
+html.tg.tg-light:not([data-theme]) .p-chip.unreleased .p-chip-dot { background: #365272; }
+html[data-theme="light"] .p-chip.norelease,
+html.tg.tg-light:not([data-theme]) .p-chip.norelease { background: rgba(168, 78, 29, .12); color: #924014; border-color: rgba(168, 78, 29, .30); }
+html[data-theme="light"] .p-chip.norelease .p-chip-dot,
+html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #924014; }
 .kino-tooltip {
   position: fixed; z-index: 140;
   width: max-content; max-width: min(320px, calc(100vw - 24px));

@@ -297,10 +297,10 @@ mod imp {
     #[cfg(all(target_os = "windows", feature = "desktop", not(feature = "mobile")))]
     mod frame_server {
         use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
+        use std::net::{Shutdown, TcpListener, TcpStream};
         use std::sync::{
             atomic::{AtomicI32, AtomicIsize, Ordering},
-            Arc, Mutex, OnceLock,
+            Arc, Condvar, Mutex, OnceLock,
         };
         use std::time::Duration;
 
@@ -354,45 +354,182 @@ mod imp {
             srv.target_size.1.store(h, Ordering::Relaxed);
         }
 
+        struct Frame {
+            w: i32,
+            h: i32,
+            rgba: Vec<u8>,
+        }
+
+        struct FrameState {
+            client: Option<TcpStream>,
+            client_gen: u64,
+            pending: Option<Frame>,
+            last: Option<Frame>,
+            resend_last: bool,
+            spare: Vec<u8>,
+        }
+
+        struct FrameInner {
+            state: Mutex<FrameState>,
+            cv: Condvar,
+        }
+
         pub struct FrameServer {
             pub port: u16,
             pub target_size: Arc<(AtomicI32, AtomicI32)>,
-            client: Mutex<Option<TcpStream>>,
+            inner: Arc<FrameInner>,
+        }
+
+        fn write_ws_frame(stream: &mut TcpStream, w: i32, h: i32, rgba: &[u8]) -> std::io::Result<()> {
+            let payload_len = 8 + rgba.len();
+            let mut hdr = [0u8; 10];
+            let hdr_len = if payload_len <= 125 {
+                hdr[0] = 0x82;
+                hdr[1] = payload_len as u8;
+                2
+            } else if payload_len <= 65535 {
+                hdr[0] = 0x82;
+                hdr[1] = 126;
+                hdr[2] = (payload_len >> 8) as u8;
+                hdr[3] = payload_len as u8;
+                4
+            } else {
+                hdr[0] = 0x82;
+                hdr[1] = 127;
+                hdr[2..10].copy_from_slice(&(payload_len as u64).to_be_bytes());
+                10
+            };
+            let mut dims = [0u8; 8];
+            dims[0..4].copy_from_slice(&(w as u32).to_le_bytes());
+            dims[4..8].copy_from_slice(&(h as u32).to_le_bytes());
+            stream.write_all(&hdr[..hdr_len])?;
+            stream.write_all(&dims)?;
+            stream.write_all(rgba)
         }
 
         impl FrameServer {
+            fn start_with_listener(listener: TcpListener) -> Self {
+                let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+                let inner = Arc::new(FrameInner {
+                    state: Mutex::new(FrameState {
+                        client: None,
+                        client_gen: 0,
+                        pending: None,
+                        last: None,
+                        resend_last: false,
+                        spare: Vec::new(),
+                    }),
+                    cv: Condvar::new(),
+                });
+                let srv = FrameServer {
+                    port,
+                    target_size: Arc::new((AtomicI32::new(1280), AtomicI32::new(720))),
+                    inner: inner.clone(),
+                };
+                let accept_inner = inner.clone();
+                std::thread::Builder::new()
+                    .name("kino-frame-ws".into())
+                    .spawn(move || {
+                        for conn in listener.incoming() {
+                            let Ok(mut stream) = conn else { continue };
+                            if handle_ws_handshake(&mut stream) {
+                                let old = {
+                                    let mut st = accept_inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    let old = st.client.replace(stream);
+                                    st.client_gen = st.client_gen.wrapping_add(1);
+                                    st.resend_last = st.last.is_some();
+                                    accept_inner.cv.notify_one();
+                                    old
+                                };
+                                if let Some(prev) = old {
+                                    let _ = prev.shutdown(Shutdown::Both);
+                                }
+                            }
+                        }
+                    })
+                    .ok();
+                std::thread::Builder::new()
+                    .name("kino-frame-writer".into())
+                    .spawn(move || loop {
+                        let (mut stream, client_gen, frame, from_last) = {
+                            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if st.client.is_some() {
+                                    let next = if let Some(pending) = st.pending.take() {
+                                        st.resend_last = false;
+                                        Some((pending, false))
+                                    } else if st.resend_last {
+                                        st.resend_last = false;
+                                        st.last.take().map(|last| (last, true))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((frame, from_last)) = next {
+                                        let cloned = st.client.as_ref().and_then(|s| s.try_clone().ok());
+                                        match cloned {
+                                            Some(cloned) => break (cloned, st.client_gen, frame, from_last),
+                                            None => {
+                                                st.client = None;
+                                                st.resend_last = true;
+                                                st.last = Some(frame);
+                                            }
+                                        }
+                                    }
+                                }
+                                st = inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+
+                        let write_ok = write_ws_frame(&mut stream, frame.w, frame.h, &frame.rgba).is_ok();
+
+                        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !from_last {
+                            if let Some(prev) = st.last.replace(frame) {
+                                st.spare = prev.rgba;
+                            }
+                        } else if st.last.is_none() {
+                            st.last = Some(frame);
+                        } else {
+                            st.spare = frame.rgba;
+                        }
+                        if !write_ok && st.client_gen == client_gen {
+                            if let Some(dead) = st.client.take() {
+                                let _ = dead.shutdown(Shutdown::Both);
+                            }
+                            st.resend_last = st.last.is_some();
+                        }
+                    })
+                    .ok();
+                srv
+            }
+
+            /// Queues the latest rendered frame without blocking the mpv render thread.
+            /// If the writer is busy, the previously queued unsent frame is replaced.
             pub fn send_frame(&self, w: i32, h: i32, rgba: &[u8]) {
-                let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(stream) = guard.as_mut() else {
-                    return;
-                };
-                let payload_len = 8 + rgba.len();
-                let mut hdr = [0u8; 10];
-                let hdr_len = if payload_len <= 125 {
-                    hdr[0] = 0x82;
-                    hdr[1] = payload_len as u8;
-                    2
-                } else if payload_len <= 65535 {
-                    hdr[0] = 0x82;
-                    hdr[1] = 126;
-                    hdr[2] = (payload_len >> 8) as u8;
-                    hdr[3] = payload_len as u8;
-                    4
-                } else {
-                    hdr[0] = 0x82;
-                    hdr[1] = 127;
-                    hdr[2..10].copy_from_slice(&(payload_len as u64).to_be_bytes());
-                    10
-                };
-                let mut dims = [0u8; 8];
-                dims[0..4].copy_from_slice(&(w as u32).to_le_bytes());
-                dims[4..8].copy_from_slice(&(h as u32).to_le_bytes());
-                if stream.write_all(&hdr[..hdr_len]).is_err()
-                    || stream.write_all(&dims).is_err()
-                    || stream.write_all(rgba).is_err()
-                {
-                    *guard = None;
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut buf = st.pending.take().map(|f| f.rgba).unwrap_or_else(|| {
+                    let mut spare = std::mem::take(&mut st.spare);
+                    if spare.capacity() < rgba.len() {
+                        spare = Vec::with_capacity(rgba.len());
+                    }
+                    spare
+                });
+                buf.clear();
+                buf.extend_from_slice(rgba);
+                st.pending = Some(Frame { w, h, rgba: buf });
+                self.inner.cv.notify_one();
+            }
+
+            /// Drops any cached frame when playback closes or switches to a new file.
+            pub fn reset_frames(&self) {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pending) = st.pending.take() {
+                    st.spare = pending.rgba;
                 }
+                if let Some(last) = st.last.take() {
+                    st.spare = last.rgba;
+                }
+                st.resend_last = false;
             }
         }
 
@@ -501,7 +638,7 @@ mod imp {
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
             );
             let _ = stream.set_nodelay(true);
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
             stream.write_all(resp.as_bytes()).is_ok()
         }
 
@@ -509,25 +646,86 @@ mod imp {
             static SERVER: OnceLock<FrameServer> = OnceLock::new();
             SERVER.get_or_init(|| {
                 let listener = TcpListener::bind("127.0.0.1:0").expect("bind frame server");
-                let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-                let srv = FrameServer {
-                    port,
-                    target_size: Arc::new((AtomicI32::new(1280), AtomicI32::new(720))),
-                    client: Mutex::new(None),
-                };
-                std::thread::Builder::new()
-                    .name("kino-frame-ws".into())
-                    .spawn(move || {
-                        for conn in listener.incoming() {
-                            let Ok(mut stream) = conn else { continue };
-                            if handle_ws_handshake(&mut stream) {
-                                *server().client.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
-                            }
-                        }
-                    })
-                    .ok();
-                srv
+                FrameServer::start_with_listener(listener)
             })
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            fn connect_ws(port: u16) -> TcpStream {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect ws");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("set read timeout");
+                stream
+                    .write_all(
+                        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                    )
+                    .expect("send handshake");
+                let mut resp = [0u8; 256];
+                let mut total = 0;
+                while !resp[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut resp[total..]).expect("read handshake");
+                    assert!(n > 0);
+                    total += n;
+                }
+                assert!(String::from_utf8_lossy(&resp[..total]).starts_with("HTTP/1.1 101"));
+                stream
+            }
+
+            fn read_ws_frame(stream: &mut TcpStream) -> (u32, u32, Vec<u8>) {
+                let mut hdr = [0u8; 2];
+                stream.read_exact(&mut hdr).expect("read header");
+                assert_eq!(hdr[0], 0x82);
+                let len = match hdr[1] {
+                    126 => {
+                        let mut b = [0u8; 2];
+                        stream.read_exact(&mut b).expect("read len16");
+                        u16::from_be_bytes(b) as usize
+                    }
+                    127 => {
+                        let mut b = [0u8; 8];
+                        stream.read_exact(&mut b).expect("read len64");
+                        u64::from_be_bytes(b) as usize
+                    }
+                    n => n as usize,
+                };
+                let mut payload = vec![0u8; len];
+                stream.read_exact(&mut payload).expect("read payload");
+                let w = u32::from_le_bytes(payload[0..4].try_into().expect("width"));
+                let h = u32::from_le_bytes(payload[4..8].try_into().expect("height"));
+                (w, h, payload[8..].to_vec())
+            }
+
+            #[test]
+            fn coalesces_frames_and_resends_last_on_reconnect() {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+                let srv = FrameServer::start_with_listener(listener);
+
+                // Before any client connects, only the newest frame is retained.
+                srv.send_frame(2, 1, &[1, 1, 1, 255, 1, 1, 1, 255]);
+                srv.send_frame(2, 1, &[2, 2, 2, 255, 2, 2, 2, 255]);
+                let mut c1 = connect_ws(srv.port);
+                let (w, h, px) = read_ws_frame(&mut c1);
+                assert_eq!((w, h, px.as_slice()), (2, 1, &[2, 2, 2, 255, 2, 2, 2, 255][..]));
+                drop(c1);
+
+                // Reconnecting while paused immediately receives the last delivered frame.
+                let mut c2 = connect_ws(srv.port);
+                let (w, h, px) = read_ws_frame(&mut c2);
+                assert_eq!((w, h, px.as_slice()), (2, 1, &[2, 2, 2, 255, 2, 2, 2, 255][..]));
+                drop(c2);
+
+                // Clearing frames prevents stale frames from leaking into the next session.
+                srv.reset_frames();
+                let mut c3 = connect_ws(srv.port);
+                c3.set_read_timeout(Some(Duration::from_millis(120)))
+                    .expect("set timeout");
+                let mut probe = [0u8; 1];
+                assert!(c3.read(&mut probe).is_err());
+            }
         }
     }
 
@@ -716,6 +914,8 @@ mod imp {
         };
 
         NATIVE_ACTIVE.store(true, Ordering::Relaxed);
+        #[cfg(all(target_os = "windows", not(feature = "mobile")))]
+        frame_server::server().reset_frames();
 
         if let Some(sess) = existing {
             if let Err(err) = sess.load(opts) {
@@ -944,6 +1144,8 @@ mod imp {
         #[cfg(all(feature = "desktop", not(target_os = "android")))]
         {
             let _ = was_active;
+            #[cfg(all(target_os = "windows", not(feature = "mobile")))]
+            frame_server::server().reset_frames();
             let sess = {
                 let mut m = DESKTOP_MPV.lock().expect("desktop mpv");
                 m.seq = NATIVE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;

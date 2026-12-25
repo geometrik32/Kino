@@ -591,11 +591,21 @@ fn peer_card_chip(peers: &[PeerBadge]) -> Option<(&'static str, String)> {
     Some((label, tip))
 }
 
+/// Specific reason a title has status «Жду», shown as a distinct chip and dot on poster cards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitTag {
+    /// Official premiere has not arrived yet (or project is still in production / planned).
+    Unreleased { label: String, tip: String },
+    /// Premiere has already passed, but no good Russian 1080p+ release is available yet.
+    NoRelease,
+}
+
 #[component]
 pub fn PosterCard(
     item: TitleSummary,
     #[props(default)] status_badge: Option<TitleStatus>,
     #[props(default)] hide_status_badge: bool,
+    #[props(default)] wait_tag: Option<WaitTag>,
     #[props(default)] rating_tooltip: Option<String>,
     on_open: EventHandler<TitleSummary>,
 ) -> Element {
@@ -612,7 +622,7 @@ pub fn PosterCard(
     let is_dropped = eff_status == Some(TitleStatus::Dropped);
     let is_want = eff_status == Some(TitleStatus::Want);
     let is_wait_ep = eff_status == Some(TitleStatus::WaitingEpisode);
-    let is_wait_rel = eff_status == Some(TitleStatus::WaitingRelease);
+    let is_wait_rel = eff_status == Some(TitleStatus::WaitingRelease) && wait_tag.is_none();
     let already_watched = eff_status == Some(TitleStatus::Watched) || has_my_rating;
     let peer_chip = if already_watched {
         None
@@ -626,6 +636,7 @@ pub fn PosterCard(
         || is_want
         || is_wait_ep
         || is_wait_rel
+        || wait_tag.is_some()
         || peer_chip.is_some();
     let watched_tip = if item.kind == MediaKind::Tv {
         "Вы уже посмотрели этот сериал"
@@ -710,6 +721,29 @@ pub fn PosterCard(
                                 onmounted: move |e| tip.mount(13, e.data()),
                                 onmouseenter: move |_| tip.show(13, "Жду выхода"),
                                 onmouseleave: move |_| tip.hide(13),
+                            }
+                        }
+                        if let Some(ref wt) = wait_tag {
+                            match wt {
+                                WaitTag::Unreleased { tip: wt_tip, .. } => {
+                                    let wt_tip = wt_tip.clone();
+                                    rsx! {
+                                        span {
+                                            class: "p-dot unreleased",
+                                            onmounted: move |e| tip.mount(18, e.data()),
+                                            onmouseenter: move |_| tip.show(18, wt_tip.clone()),
+                                            onmouseleave: move |_| tip.hide(18),
+                                        }
+                                    }
+                                }
+                                WaitTag::NoRelease => rsx! {
+                                    span {
+                                        class: "p-dot norelease",
+                                        onmounted: move |e| tip.mount(19, e.data()),
+                                        onmouseenter: move |_| tip.show(19, "Премьера уже прошла, но хорошей раздачи пока нет"),
+                                        onmouseleave: move |_| tip.hide(19),
+                                    }
+                                },
                             }
                         }
                         if let Some((_, ref peer_tip)) = peer_chip {
@@ -832,6 +866,33 @@ pub fn PosterCard(
                             onmouseleave: move |_| tip.hide(15),
                             span { class: "p-chip-dot" }
                             span { "Жду выхода" }
+                        }
+                    }
+                    if let Some(ref wt) = wait_tag {
+                        match wt {
+                            WaitTag::Unreleased { label, tip: wt_tip } => {
+                                let wt_tip = wt_tip.clone();
+                                rsx! {
+                                    span {
+                                        class: "p-chip unreleased",
+                                        onmounted: move |e| tip.mount(20, e.data()),
+                                        onmouseenter: move |_| tip.show(20, wt_tip.clone()),
+                                        onmouseleave: move |_| tip.hide(20),
+                                        span { class: "p-chip-dot" }
+                                        span { "{label}" }
+                                    }
+                                }
+                            }
+                            WaitTag::NoRelease => rsx! {
+                                span {
+                                    class: "p-chip norelease",
+                                    onmounted: move |e| tip.mount(21, e.data()),
+                                    onmouseenter: move |_| tip.show(21, "Премьера уже прошла, но хорошей раздачи (от 1080p с русской озвучкой) пока нет"),
+                                    onmouseleave: move |_| tip.hide(21),
+                                    span { class: "p-chip-dot" }
+                                    span { "Нет раздачи" }
+                                }
+                            },
                         }
                     }
                     if let Some((peer_lbl, peer_tip)) = peer_chip {
@@ -3681,6 +3742,22 @@ fn ru_date(d: &str) -> String {
     match (it.next(), it.next().and_then(|m| m.parse::<usize>().ok()), it.next()) {
         (Some(y), Some(m @ 1..=12), Some(day)) => format!("{} {} {y}", day.trim_start_matches('0'), MONTHS[m - 1]),
         _ => d.to_owned(),
+    }
+}
+
+/// `2026-12-17` → `Some("17 дек")`.
+fn short_ru_date(d: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек",
+    ];
+    let mut it = d.split('-');
+    let _y = it.next()?;
+    let m = it.next()?.parse::<usize>().ok()?;
+    let day = it.next()?;
+    if (1..=12).contains(&m) {
+        Some(format!("{} {}", day.trim_start_matches('0'), MONTHS[m - 1]))
+    } else {
+        None
     }
 }
 

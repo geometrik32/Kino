@@ -14,8 +14,8 @@ use crate::icons::{self, Icon};
 use crate::releases::{ReleaseSort, BITRATE_STEPS, CODECS, SEEDER_STEPS, SIZE_STEPS};
 use crate::tooltip::use_tip;
 use crate::{
-    fallback_bg, handle_aux_click, is_plain_primary_click, plural, ru_date, title_href, AvatarContent, GridSkeleton,
-    ListSkeleton, PosterCard,
+    fallback_bg, handle_aux_click, is_plain_primary_click, plural, ru_date, short_ru_date, title_href, AvatarContent,
+    GridSkeleton, ListSkeleton, PosterCard, WaitTag,
 };
 
 /// Sub-section inside "Мои".
@@ -77,17 +77,28 @@ impl MyKindFilter {
 pub enum MySort {
     #[default]
     Updated,
+    ReleaseAsc,
+    ReleaseDesc,
     MyRating,
     Rating,
     Title,
 }
 
 impl MySort {
-    pub const ALL: [MySort; 4] = [MySort::Updated, MySort::MyRating, MySort::Rating, MySort::Title];
+    pub const ALL: [MySort; 6] = [
+        MySort::Updated,
+        MySort::ReleaseAsc,
+        MySort::ReleaseDesc,
+        MySort::MyRating,
+        MySort::Rating,
+        MySort::Title,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            MySort::Updated => "По дате",
+            MySort::Updated => "По дате добавления",
+            MySort::ReleaseAsc => "По выходу (ближайшие)",
+            MySort::ReleaseDesc => "По выходу (сначала новые)",
             MySort::MyRating => "По моей оценке",
             MySort::Rating => "По рейтингу",
             MySort::Title => "По названию",
@@ -97,6 +108,8 @@ impl MySort {
     pub fn as_str(self) -> &'static str {
         match self {
             MySort::Updated => "updated",
+            MySort::ReleaseAsc => "release_asc",
+            MySort::ReleaseDesc => "release_desc",
             MySort::MyRating => "my_rating",
             MySort::Rating => "rating",
             MySort::Title => "title",
@@ -105,6 +118,8 @@ impl MySort {
 
     pub fn parse(s: &str) -> Self {
         match s {
+            "release_asc" => MySort::ReleaseAsc,
+            "release_desc" => MySort::ReleaseDesc,
             "my_rating" => MySort::MyRating,
             "rating" => MySort::Rating,
             "title" => MySort::Title,
@@ -154,6 +169,63 @@ fn status_tag_class(st: TitleStatus) -> &'static str {
 
 fn state_rating_val(s: &TitleState) -> f32 {
     s.effective_rating.or_else(|| s.rating.map(f32::from)).unwrap_or(0.0)
+}
+
+/// Returns the normalized release sort key for ascending or descending order.
+/// Titles with exact `YYYY-MM-DD` dates sort before year-only entries of the same year,
+/// and undated titles always stay at the end regardless of direction.
+fn release_sort_date(item: &TitleState, descending: bool) -> Option<String> {
+    if let Some(d) = item
+        .release_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| d.len() >= 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-')
+    {
+        return Some(d[..10].to_owned());
+    }
+    let y = item.title.as_ref().and_then(|t| t.year).filter(|y| *y > 0)?;
+    if descending {
+        Some(format!("{y:04}-00-00"))
+    } else {
+        Some(format!("{y:04}-99-99"))
+    }
+}
+
+fn wait_tag_for(item: &TitleState, today_ymd: &str) -> Option<WaitTag> {
+    if item.status != Some(TitleStatus::WaitingRelease) {
+        return None;
+    }
+    let date_opt = item
+        .release_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| d.len() >= 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-')
+        .map(|d| &d[..10]);
+    let date_is_future = date_opt.is_some_and(|d| !today_ymd.is_empty() && d > today_ymd);
+    if item.unreleased || date_is_future {
+        let card_has_year = item.title.as_ref().and_then(|t| t.year).is_some();
+        let (label, tip) = match date_opt {
+            Some(d) => {
+                let full = ru_date(d);
+                let short = if card_has_year {
+                    short_ru_date(d).unwrap_or_else(|| full.clone())
+                } else {
+                    full.clone()
+                };
+                (format!("Не вышел · {short}"), format!("Премьера: {full}"))
+            }
+            None => {
+                let tip = match item.title.as_ref().and_then(|t| t.year) {
+                    Some(y) => format!("Ещё не вышел (премьера в {y} году)"),
+                    None => "Ещё не вышел (дата премьеры уточняется)".to_owned(),
+                };
+                ("Не вышел".to_owned(), tip)
+            }
+        };
+        Some(WaitTag::Unreleased { label, tip })
+    } else {
+        Some(WaitTag::NoRelease)
+    }
 }
 
 #[component]
@@ -231,6 +303,26 @@ pub fn MyView(
         .collect();
     match filters.sort {
         MySort::Updated => shown.sort_by_key(|a| std::cmp::Reverse(a.updated_at)),
+        MySort::ReleaseAsc => shown.sort_by(|a, b| {
+            let da = release_sort_date(a, false);
+            let db = release_sort_date(b, false);
+            match (da, db) {
+                (Some(da), Some(db)) => da.cmp(&db).then_with(|| b.updated_at.cmp(&a.updated_at)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => b.updated_at.cmp(&a.updated_at),
+            }
+        }),
+        MySort::ReleaseDesc => shown.sort_by(|a, b| {
+            let da = release_sort_date(a, true);
+            let db = release_sort_date(b, true);
+            match (da, db) {
+                (Some(da), Some(db)) => db.cmp(&da).then_with(|| b.updated_at.cmp(&a.updated_at)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => b.updated_at.cmp(&a.updated_at),
+            }
+        }),
         MySort::MyRating => shown.sort_by(|a, b| {
             state_rating_val(b)
                 .total_cmp(&state_rating_val(a))
@@ -400,12 +492,18 @@ pub fn MyView(
                                             {
                                                 let r_val = item.effective_rating.or_else(|| item.rating.map(f32::from));
                                                 t.user_rating = r_val.or(t.user_rating);
+                                                let wt = if filters.status.is_none() || filters.status == Some(TitleStatus::WaitingRelease) {
+                                                    wait_tag_for(&item, &today_ymd)
+                                                } else {
+                                                    None
+                                                };
                                                 rsx! {
                                                     div { key: "{item.kind.as_str()}{item.tmdb_id}", class: "mine",
                                                         PosterCard {
                                                             item: t,
                                                             status_badge: if filters.status.is_none() { item.status } else { None },
                                                             hide_status_badge: filters.status.is_some(),
+                                                            wait_tag: wt,
                                                             on_open,
                                                         }
                                                     }
@@ -566,12 +664,18 @@ pub fn MyView(
                                                             let r_val = item.effective_rating.or_else(|| item.rating.map(f32::from));
                                                             t.user_rating = r_val;
                                                             let peer_tip = format!("Оценка: {}", lib.profile.name);
+                                                            let wt = if pfilter.is_none() || pfilter == Some(TitleStatus::WaitingRelease) {
+                                                                wait_tag_for(&item, &today_ymd)
+                                                            } else {
+                                                                None
+                                                            };
                                                             rsx! {
                                                                 div { key: "peer-{item.kind.as_str()}{item.tmdb_id}", class: "mine",
                                                                     PosterCard {
                                                                         item: t,
                                                                         status_badge: item.status,
                                                                         hide_status_badge: true,
+                                                                        wait_tag: wt,
                                                                         rating_tooltip: Some(peer_tip),
                                                                         on_open,
                                                                     }
@@ -2417,13 +2521,162 @@ mod tests {
 
     #[test]
     fn my_filters_round_trip() {
-        let f = MyFilters {
-            status: Some(TitleStatus::Watching),
-            kind: MyKindFilter::Tv,
-            sort: MySort::MyRating,
-        };
-        assert_eq!(MyFilters::decode(&f.encode()), f);
+        for sort in MySort::ALL {
+            let f = MyFilters {
+                status: Some(TitleStatus::WaitingRelease),
+                kind: MyKindFilter::Movie,
+                sort,
+            };
+            assert_eq!(MyFilters::decode(&f.encode()), f);
+        }
         assert_eq!(MyFilters::decode("invalid"), MyFilters::default());
+    }
+
+    #[test]
+    fn release_sort_orders_exact_then_year_and_undated_last() {
+        let make = |id, date: Option<&str>, year: Option<i32>| TitleState {
+            kind: MediaKind::Movie,
+            tmdb_id: id,
+            status: Some(TitleStatus::WaitingRelease),
+            completed_movie_views: 0,
+            viewings: Vec::new(),
+            rating: None,
+            effective_rating: None,
+            season_ratings: Vec::new(),
+            episode_ratings: Vec::new(),
+            audio_track: None,
+            subtitle_track: None,
+            video_scale: None,
+            updated_at: Utc::now(),
+            title: Some(TitleSummary {
+                kind: MediaKind::Movie,
+                tmdb_id: id,
+                title: format!("Movie {id}"),
+                original_title: None,
+                year,
+                poster_path: None,
+                backdrop_path: None,
+                rating: None,
+                overview: None,
+                user_rating: None,
+                user_status: Some(TitleStatus::WaitingRelease),
+                peers: Vec::new(),
+                preloaded: false,
+            }),
+            peers: Vec::new(),
+            preloaded_ready_at: None,
+            release_date: date.map(str::to_owned),
+            unreleased: true,
+        };
+        let undated = make(1, None, None);
+        let y2027_only = make(2, None, Some(2027));
+        let d2027_may = make(3, Some("2027-05-20"), Some(2027));
+        let d2026_dec = make(4, Some("2026-12-18"), Some(2026));
+        let d2026_oct = make(5, Some("2026-10-02"), Some(2026));
+
+        let mut asc = [
+            undated.clone(),
+            y2027_only.clone(),
+            d2027_may.clone(),
+            d2026_dec.clone(),
+            d2026_oct.clone(),
+        ];
+        asc.sort_by(
+            |a, b| match (release_sort_date(a, false), release_sort_date(b, false)) {
+                (Some(da), Some(db)) => da.cmp(&db),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            },
+        );
+        assert_eq!(asc.map(|i| i.tmdb_id), [5, 4, 3, 2, 1]);
+
+        let mut desc = [undated, y2027_only, d2027_may, d2026_dec, d2026_oct];
+        desc.sort_by(|a, b| match (release_sort_date(a, true), release_sort_date(b, true)) {
+            (Some(da), Some(db)) => db.cmp(&da),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        assert_eq!(desc.map(|i| i.tmdb_id), [3, 2, 4, 5, 1]);
+    }
+
+    #[test]
+    fn wait_tag_distinguishes_unreleased_and_missing_torrent() {
+        let make = |status: Option<TitleStatus>, date: Option<&str>, year: Option<i32>, unreleased: bool| TitleState {
+            kind: MediaKind::Movie,
+            tmdb_id: 10,
+            status,
+            completed_movie_views: 0,
+            viewings: Vec::new(),
+            rating: None,
+            effective_rating: None,
+            season_ratings: Vec::new(),
+            episode_ratings: Vec::new(),
+            audio_track: None,
+            subtitle_track: None,
+            video_scale: None,
+            updated_at: Utc::now(),
+            title: Some(TitleSummary {
+                kind: MediaKind::Movie,
+                tmdb_id: 10,
+                title: "Test".into(),
+                original_title: None,
+                year,
+                poster_path: None,
+                backdrop_path: None,
+                rating: None,
+                overview: None,
+                user_rating: None,
+                user_status: status,
+                peers: Vec::new(),
+                preloaded: false,
+            }),
+            peers: Vec::new(),
+            preloaded_ready_at: None,
+            release_date: date.map(str::to_owned),
+            unreleased,
+        };
+
+        assert_eq!(
+            wait_tag_for(
+                &make(Some(TitleStatus::WaitingRelease), Some("2027-12-17"), Some(2027), true),
+                "2026-12-25"
+            ),
+            Some(WaitTag::Unreleased {
+                label: "Не вышел · 17 дек".into(),
+                tip: "Премьера: 17 дек 2027".into(),
+            })
+        );
+        assert_eq!(
+            wait_tag_for(&make(Some(TitleStatus::WaitingRelease), None, None, true), "2026-12-25"),
+            Some(WaitTag::Unreleased {
+                label: "Не вышел".into(),
+                tip: "Ещё не вышел (дата премьеры уточняется)".into(),
+            })
+        );
+        assert_eq!(
+            wait_tag_for(
+                &make(Some(TitleStatus::WaitingRelease), Some("2026-11-10"), Some(2026), false),
+                "2026-12-25"
+            ),
+            Some(WaitTag::NoRelease)
+        );
+        // Even if cached unreleased flag is stale, future date still reads as unreleased.
+        assert_eq!(
+            wait_tag_for(
+                &make(Some(TitleStatus::WaitingRelease), Some("2027-01-10"), None, false),
+                "2026-12-25"
+            ),
+            Some(WaitTag::Unreleased {
+                label: "Не вышел · 10 янв 2027".into(),
+                tip: "Премьера: 10 янв 2027".into(),
+            })
+        );
+        assert_eq!(
+            wait_tag_for(&make(Some(TitleStatus::Want), None, Some(2026), false), "2026-12-25"),
+            None
+        );
     }
 
     #[test]

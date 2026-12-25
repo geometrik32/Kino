@@ -938,6 +938,12 @@ pub struct TitleState {
     /// Timestamp of the newest finished server download (`preload.state = 'ready'`), if any.
     #[serde(default)]
     pub preloaded_ready_at: Option<DateTime<Utc>>,
+    /// Release / first-air date (`YYYY-MM-DD`) from catalog, filled in by the server for lists.
+    #[serde(default)]
+    pub release_date: Option<String>,
+    /// True when the catalog indicates the movie or series has not officially premiered yet.
+    #[serde(default)]
+    pub unreleased: bool,
 }
 
 /// Body of `PUT /api/title/{kind}/{id}/status`; `null` clears it.
