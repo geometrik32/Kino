@@ -1553,6 +1553,124 @@ async fn released_title_updates_status_and_queues_notification_once(pool: PgPool
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn waited_tv_requires_verified_release_and_creates_home_alert(pool: PgPool) {
+    let empty_feed = r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>"#;
+    let empty_jackett = serve(Router::new().route(
+        "/api/v2.0/indexers/all/results/torznab/api",
+        get(move || async move { empty_feed }),
+    ))
+    .await;
+
+    let state_empty = test_state_with(
+        pool.clone(),
+        TorrentConfig {
+            jackett_url: Some(empty_jackett),
+            jackett_api_key: Some("secret".into()),
+            ..TorrentConfig::default()
+        },
+    );
+    let app_empty = app(state_empty.clone());
+    let user = login_ok(&app_empty, ADMIN_TG, None).await;
+    sqlx::query(
+        "INSERT INTO title_state (user_id, media_kind, tmdb_id, status) VALUES ($1, 'tv', 1396, 'waiting_release')",
+    )
+    .bind(user.me.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Even if TMDB says the series premiered, zero verified torrent releases must NOT notify or flip status.
+    assert_eq!(jobs::check_released_movies(&state_empty).await.unwrap(), 0);
+    assert_eq!(
+        kino_server::release_alerts::check_all_users(&state_empty)
+            .await
+            .unwrap(),
+        0
+    );
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM title_state WHERE user_id = $1 AND media_kind = 'tv' AND tmdb_id = 1396",
+    )
+    .bind(user.me.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "waiting_release");
+    let queued: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM telegram_notification WHERE telegram_id = $1 AND tmdb_id = 1396")
+            .bind(ADMIN_TG)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(queued, 0);
+    assert!(
+        kino_server::release_alerts::list_active_alerts(&state_empty, user.me.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Once a verified 1080p Russian S01E01 release appears on trackers, status moves to `want`,
+    // Telegram notification is queued, and a Home "Продолжить просмотр" alert card is created.
+    let s1_feed = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Во все тяжкие / Breaking Bad / Сезон: 1 / Серии: 1-2 из 7 [2008, США, WEB-DL 1080p] MVO (LostFilm)</title>
+      <guid>https://rutracker.org/forum/viewtopic.php?t=101</guid>
+      <jackettindexer id="rutracker">RuTracker.org</jackettindexer>
+      <link>magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=bb_s01</link>
+      <pubDate>Fri, 08 Mar 2024 12:00:00 +0300</pubDate>
+      <size>6400000000</size>
+      <torznab:attr name="seeders" value="42" />
+      <torznab:attr name="infohash" value="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" />
+    </item>
+  </channel>
+</rss>"#;
+    let ready_jackett = serve(Router::new().route(
+        "/api/v2.0/indexers/all/results/torznab/api",
+        get(move || async move { s1_feed }),
+    ))
+    .await;
+    let state_ready = test_state_with(
+        pool.clone(),
+        TorrentConfig {
+            jackett_url: Some(ready_jackett),
+            jackett_api_key: Some("secret".into()),
+            ..TorrentConfig::default()
+        },
+    );
+    assert_eq!(
+        kino_server::release_alerts::check_all_users(&state_ready)
+            .await
+            .unwrap(),
+        1
+    );
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM title_state WHERE user_id = $1 AND media_kind = 'tv' AND tmdb_id = 1396",
+    )
+    .bind(user.me.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "want");
+    let queued: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM telegram_notification WHERE telegram_id = $1 AND tmdb_id = 1396")
+            .bind(ADMIN_TG)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(queued, 1);
+    let alerts = kino_server::release_alerts::list_active_alerts(&state_ready, user.me.id)
+        .await
+        .unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].tmdb_id, 1396);
+    assert_eq!(alerts[0].season, 1);
+    assert_eq!(alerts[0].episode, 1);
+    assert_eq!(alerts[0].badge, "Релиз · S01E01–E02");
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn preload_ready_sends_telegram_notification_once(pool: PgPool) {
     let sent: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
     let failures = Arc::new(AtomicU32::new(0));

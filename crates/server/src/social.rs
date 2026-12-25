@@ -649,19 +649,30 @@ pub async fn calendar_entries(
                 } else if status == TitleStatus::WaitingRelease || status == TitleStatus::Want {
                     if let Some(date) = &d.release_date {
                         if date.as_str() >= today_ymd {
+                            let alert_hit = alerts.get(&(MediaKind::Tv, id, 1, 1));
+                            let is_early_release = alert_hit.is_some() && date.as_str() > today_ymd;
+                            let release_badge = alert_hit.map(|_| {
+                                if is_early_release {
+                                    "На торрентах"
+                                } else {
+                                    "Релиз"
+                                }
+                                .to_owned()
+                            });
+                            let release_meta = alert_hit.and_then(|m| m.clone());
                             summaries.push(d.summary.clone());
                             entries.push(CalendarEntry {
                                 date: date.clone(),
                                 kind,
                                 tmdb_id: id,
-                                season: None,
-                                episode: None,
+                                season: alert_hit.map(|_| 1),
+                                episode: alert_hit.map(|_| 1),
                                 episode_name: None,
                                 title: Some(d.summary),
                                 status,
-                                release_badge: None,
-                                is_early_release: false,
-                                release_meta: None,
+                                release_badge,
+                                is_early_release,
+                                release_meta,
                             });
                         }
                     }

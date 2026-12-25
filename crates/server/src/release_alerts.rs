@@ -4,9 +4,10 @@
 //!   user's own chosen Russian season-pack release (automatically refreshing its `infohash`
 //!   when a new episode is appended to the pack), and falls back to any other verified
 //!   1080p+ Russian-voiced release if the user's pack has not updated or was abandoned.
-//! - For waited movies (`waiting_release`), verifies that a proper 1080p+ Russian-voiced
-//!   non-camrip single-movie release with enough seeders is actually available on trackers
-//!   before surfacing a `"Релиз"` / `"На торрентах"` card in «Продолжить просмотр».
+//! - For waited unreleased movies and TV series (`waiting_release`), verifies that a proper
+//!   1080p+ Russian-voiced non-camrip release with enough seeders is actually available on
+//!   trackers before surfacing a `"Релиз"` / `"На торрентах"` card in «Продолжить просмотр»
+//!   and queueing a Telegram notification.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -27,7 +28,7 @@ use crate::{api::AppState, db, social, userdata};
 const MIN_MOVIE_SEEDERS: u32 = 7;
 const MIN_PRIMARY_PACK_SEEDERS: u32 = 2;
 const MIN_FALLBACK_TV_SEEDERS: u32 = 5;
-const EARLY_MOVIE_LOOKAHEAD_DAYS: i64 = 60;
+const EARLY_RELEASE_LOOKAHEAD_DAYS: i64 = 60;
 const USER_REFRESH_COOLDOWN: Duration = Duration::from_secs(12 * 60);
 const BATCH_PAUSE: Duration = Duration::from_secs(3);
 
@@ -67,7 +68,7 @@ pub fn format_alert_badge(is_early: bool, season: i32, episode: i32, episode_end
     }
 }
 
-fn is_too_far_future_movie(release_date: Option<&str>, today_ymd: &str) -> bool {
+fn is_too_far_future(release_date: Option<&str>, today_ymd: &str) -> bool {
     let Some(rel_raw) = release_date else {
         return false;
     };
@@ -77,7 +78,7 @@ fn is_too_far_future_movie(release_date: Option<&str>, today_ymd: &str) -> bool 
     NaiveDate::parse_from_str(&rel_raw[..10], "%Y-%m-%d")
         .ok()
         .zip(NaiveDate::parse_from_str(&today_ymd[..10], "%Y-%m-%d").ok())
-        .is_some_and(|(rel, today)| (rel - today).num_days() > EARLY_MOVIE_LOOKAHEAD_DAYS)
+        .is_some_and(|(rel, today)| (rel - today).num_days() > EARLY_RELEASE_LOOKAHEAD_DAYS)
 }
 
 static LAST_USER_CHECK: LazyLock<Mutex<HashMap<i64, Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -136,14 +137,19 @@ pub fn tv_release_covers_episode(
     match (r.episode_start, r.episode_end) {
         (Some(start), Some(end)) => target_ep >= start && target_ep <= end,
         (None, Some(end)) => target_ep <= end,
-        // A whole-season pack without an episode range only counts as covering `target_ep`
-        // if the season itself has already finished airing on TMDB up to at least `target_ep`.
+        // A whole-season pack without an episode range counts as covering `target_ep`
+        // if it explicitly names `target_season` and we are checking Episode 1 (any season pack
+        // includes its first episode), or if the season itself has already finished airing on TMDB.
         (None, None) => {
-            !details.is_ongoing_series()
-                && details
-                    .seasons
-                    .iter()
-                    .any(|s| s.number == target_season && s.episode_count >= target_ep)
+            if target_ep == 1 && r.season == Some(target_season) {
+                true
+            } else {
+                !details.is_ongoing_series()
+                    && details
+                        .seasons
+                        .iter()
+                        .any(|s| s.number == target_season && s.episode_count >= target_ep)
+            }
         }
         (Some(start), None) => target_ep == start,
     }
@@ -321,6 +327,8 @@ pub async fn list_active_alerts(state: &AppState, user_id: i64) -> Result<Vec<Re
                             .filter(|n| n.season == it.season && n.episode == it.episode)
                         {
                             is_official_date_future(next.air_date.as_deref(), &today_ymd)
+                        } else if it.season == 1 && it.episode == 1 {
+                            is_official_date_future(d.release_date.as_deref(), &today_ymd)
                         } else {
                             true
                         }
@@ -532,17 +540,18 @@ pub fn trigger_background_user_refresh(state: &AppState, user_id: i64, force: bo
     });
 }
 
-/// Checks one specific TV series immediately (e.g. when opening its page while in `waiting_episode`).
+/// Checks one specific TV series immediately (e.g. when opening its page while in `waiting_episode` or `waiting_release`).
 pub async fn check_single_series_for_user(state: &AppState, user_id: i64, tmdb_id: i64) -> anyhow::Result<bool> {
     let cur = userdata::get_state(&state.pool, user_id, MediaKind::Tv, tmdb_id).await?;
     let Some(status) = cur.status else {
         return Ok(false);
     };
-    if status != TitleStatus::WaitingEpisode {
-        return Ok(false);
-    }
     let today = today_msk_ymd();
-    check_one_tv_series(state, user_id, 0, tmdb_id, status, &today, false).await
+    match status {
+        TitleStatus::WaitingEpisode => check_one_tv_series(state, user_id, 0, tmdb_id, status, &today, false).await,
+        TitleStatus::WaitingRelease => check_one_waited_tv(state, user_id, 0, tmdb_id, &today, false).await,
+        _ => Ok(false),
+    }
 }
 
 pub async fn refresh_for_user(state: &AppState, user_id: i64, queue_telegram: bool) -> anyhow::Result<usize> {
@@ -586,7 +595,28 @@ pub async fn refresh_for_user(state: &AppState, user_id: i64, queue_telegram: bo
         }
     }
 
-    // 2. Check waited movies (`waiting_release`).
+    // 2. Check waited unreleased TV series (`waiting_release`).
+    let waited_tv_rows = sqlx::query(
+        "SELECT tmdb_id FROM title_state
+         WHERE user_id = $1 AND media_kind = 'tv' AND status = 'waiting_release'
+         ORDER BY updated_at DESC LIMIT 20",
+    )
+    .bind(user_id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    for r in waited_tv_rows {
+        let tmdb_id: i64 = r.try_get("tmdb_id")?;
+        if check_one_waited_tv(state, user_id, tg_id, tmdb_id, &today, queue_telegram)
+            .await
+            .unwrap_or(false)
+        {
+            created += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    // 3. Check waited movies (`waiting_release`).
     let movie_rows = sqlx::query(
         "SELECT tmdb_id FROM title_state
          WHERE user_id = $1 AND media_kind = 'movie' AND status = 'waiting_release'
@@ -816,6 +846,116 @@ async fn check_one_tv_series(
     Ok(is_new)
 }
 
+/// Finds a verified 1080p+ Russian-voiced release covering S01E01 for a waited unreleased TV series.
+pub async fn find_tv_premiere_release(
+    state: &AppState,
+    details: &TitleDetails,
+    today_ymd: &str,
+) -> anyhow::Result<Option<MatchedTvEpisodeRelease>> {
+    let premiere_date = details
+        .next_episode
+        .as_ref()
+        .filter(|n| n.season == 1 && n.episode == 1)
+        .and_then(|n| n.air_date.as_deref())
+        .or(details.release_date.as_deref());
+    if is_too_far_future(premiere_date, today_ymd) {
+        return Ok(None);
+    }
+    let list = crate::play::fetch_release_list(state, details, Some(1))
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    Ok(pick_tv_episode_release(&list.releases, details, &[], 1, 1))
+}
+
+/// Inserts or updates a S01E01 release alert card for a newly released TV series.
+pub async fn record_waited_tv_alert(
+    state: &AppState,
+    user_id: i64,
+    details: &TitleDetails,
+    matched: &MatchedTvEpisodeRelease,
+    today_ymd: &str,
+) -> anyhow::Result<bool> {
+    let is_early = if details.last_episode.is_some_and(|last| last >= (1, 1)) {
+        false
+    } else {
+        let official_air_date = details
+            .next_episode
+            .as_ref()
+            .filter(|n| n.season == 1 && n.episode == 1)
+            .and_then(|n| n.air_date.clone())
+            .or_else(|| details.release_date.clone());
+        is_official_date_future(official_air_date.as_deref(), today_ymd)
+    };
+    let badge = format_alert_badge(is_early, 1, 1, matched.episode_end);
+    let meta = format_release_meta(&matched.release);
+    let hash_opt = kino_core::is_infohash(&matched.release.infohash).then_some(matched.release.infohash.as_str());
+    let is_new = upsert_alert(
+        &state.pool,
+        user_id,
+        MediaKind::Tv,
+        details.summary.tmdb_id,
+        1,
+        1,
+        &badge,
+        is_early,
+        meta.as_deref(),
+        hash_opt,
+    )
+    .await?;
+    Ok(is_new)
+}
+
+async fn check_one_waited_tv(
+    state: &AppState,
+    user_id: i64,
+    telegram_id: i64,
+    tmdb_id: i64,
+    today_ymd: &str,
+    queue_telegram: bool,
+) -> anyhow::Result<bool> {
+    let progress = db::title_progress(&state.pool, user_id, MediaKind::Tv, tmdb_id).await?;
+    if progress
+        .iter()
+        .any(|p| p.finished || p.position_sec >= WATCH_DISMISS_SEC)
+    {
+        return Ok(false);
+    }
+
+    let details = state.catalog.details(MediaKind::Tv, tmdb_id).await?;
+    let Some(matched) = find_tv_premiere_release(state, &details, today_ymd).await? else {
+        return Ok(false);
+    };
+
+    if queue_telegram && telegram_id > 0 {
+        let _ = sqlx::query(
+            "WITH moved AS (
+                UPDATE title_state SET status = 'want', updated_at = now()
+                WHERE user_id = $1 AND media_kind = 'tv' AND tmdb_id = $2 AND status = 'waiting_release'
+                RETURNING user_id
+            )
+            INSERT INTO telegram_notification (telegram_id, media_kind, tmdb_id, title)
+             SELECT $3::bigint, 'tv', $2, $4 FROM moved WHERE $3::bigint > 0",
+        )
+        .bind(user_id)
+        .bind(tmdb_id)
+        .bind(telegram_id)
+        .bind(&details.summary.title)
+        .execute(&state.pool)
+        .await;
+    } else {
+        let _ = sqlx::query(
+            "UPDATE title_state SET status = 'want', updated_at = now()
+             WHERE user_id = $1 AND media_kind = 'tv' AND tmdb_id = $2 AND status = 'waiting_release'",
+        )
+        .bind(user_id)
+        .bind(tmdb_id)
+        .execute(&state.pool)
+        .await;
+    }
+
+    record_waited_tv_alert(state, user_id, &details, &matched, today_ymd).await
+}
+
 async fn check_one_waited_movie(
     state: &AppState,
     user_id: i64,
@@ -825,7 +965,7 @@ async fn check_one_waited_movie(
     queue_telegram: bool,
 ) -> anyhow::Result<bool> {
     let details = state.catalog.details(MediaKind::Movie, tmdb_id).await?;
-    if is_too_far_future_movie(details.release_date.as_deref(), today_ymd) {
+    if is_too_far_future(details.release_date.as_deref(), today_ymd) {
         return Ok(false);
     }
     let list = crate::play::fetch_release_list(state, &details, None)
@@ -1118,8 +1258,34 @@ mod tests {
         assert_eq!(format_alert_badge(true, 0, 0, 0), "На торрентах");
         assert_eq!(format_alert_badge(false, 0, 0, 0), "Релиз");
 
-        assert!(is_too_far_future_movie(Some("2027-06-01"), "2026-12-21"));
-        assert!(!is_too_far_future_movie(Some("2027-01-15"), "2026-12-21"));
-        assert!(!is_too_far_future_movie(None, "2026-12-21"));
+        assert!(is_too_far_future(Some("2027-06-01"), "2026-12-21"));
+        assert!(!is_too_far_future(Some("2027-01-15"), "2026-12-21"));
+        assert!(!is_too_far_future(None, "2026-12-21"));
+    }
+
+    #[test]
+    fn season_pack_without_episode_range_covers_premiere_ep1_only_when_season_matches() {
+        let mut details = sample_series();
+        details.last_episode = None;
+        details.series_status = Some("Returning Series".into());
+
+        let mut season1_pack = make_tv_rel(
+            'p',
+            "Гарри Поттер / Сезон 1 [2026, WEB-DL 1080p] Дубляж",
+            "Дубляж",
+            "Русский",
+            "1080p",
+            1,
+            1,
+            25,
+        );
+        season1_pack.episode_start = None;
+        season1_pack.episode_end = None;
+        assert!(tv_release_covers_episode(&season1_pack, &details, 1, 1));
+        assert!(!tv_release_covers_episode(&season1_pack, &details, 1, 2));
+
+        let mut unseasoned = season1_pack.clone();
+        unseasoned.season = None;
+        assert!(!tv_release_covers_episode(&unseasoned, &details, 1, 1));
     }
 }

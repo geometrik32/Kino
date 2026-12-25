@@ -84,12 +84,20 @@ pub async fn check_released_movies(state: &AppState) -> anyhow::Result<usize> {
             continue;
         };
         if !d.is_unreleased(&today) {
-            // Movies are announced only once a proper release (Russian, 1080p+, not a theater copy) exists.
-            if kind == MediaKind::Movie
-                && state.media.has_indexers()
-                && !matches!(crate::popular_movies::has_release(state, tmdb_id).await, Ok(true))
-            {
-                continue;
+            // Movies and series are announced only once a proper release (Russian, 1080p+, not a theater copy) exists.
+            let mut matched_tv = None;
+            if state.media.has_indexers() {
+                match kind {
+                    MediaKind::Movie => {
+                        if !matches!(crate::popular_movies::has_release(state, tmdb_id).await, Ok(true)) {
+                            continue;
+                        }
+                    }
+                    MediaKind::Tv => match crate::release_alerts::find_tv_premiere_release(state, &d, &today).await {
+                        Ok(Some(hit)) => matched_tv = Some(hit),
+                        _ => continue,
+                    },
+                }
             }
             let queued = sqlx::query(
                 "WITH moved AS (
@@ -107,6 +115,9 @@ pub async fn check_released_movies(state: &AppState) -> anyhow::Result<usize> {
             .bind(&d.summary.title)
             .execute(&state.pool)
             .await?;
+            if let Some(hit) = &matched_tv {
+                let _ = crate::release_alerts::record_waited_tv_alert(state, user_id, &d, hit, &today).await;
+            }
             sent += queued.rows_affected() as usize;
         }
     }

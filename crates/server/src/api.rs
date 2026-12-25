@@ -604,12 +604,24 @@ async fn title_state(
 ) -> Result<Json<TitleState>, AppError> {
     let kind = parse_kind(&kind)?;
     let mut st = userdata::get_state(&state.pool, user.0, kind, tmdb_id).await?;
-    if kind == MediaKind::Tv && st.status == Some(TitleStatus::WaitingEpisode) {
-        if let Ok(updated) = userdata::refresh_status(&state.pool, &*state.catalog, user.0, kind, tmdb_id, false).await
-        {
-            st.status = updated;
+    if kind == MediaKind::Tv
+        && matches!(
+            st.status,
+            Some(TitleStatus::WaitingEpisode | TitleStatus::WaitingRelease)
+        )
+    {
+        if st.status == Some(TitleStatus::WaitingEpisode) {
+            if let Ok(updated) =
+                userdata::refresh_status(&state.pool, &*state.catalog, user.0, kind, tmdb_id, false).await
+            {
+                st.status = updated;
+            }
         }
-        if st.status == Some(TitleStatus::WaitingEpisode) && state.media.has_indexers() {
+        if matches!(
+            st.status,
+            Some(TitleStatus::WaitingEpisode | TitleStatus::WaitingRelease)
+        ) && state.media.has_indexers()
+        {
             let bg_state = state.clone();
             let uid = user.0;
             tokio::spawn(async move {
@@ -648,16 +660,36 @@ async fn put_status(
         let msk = FixedOffset::east_opt(3 * 3600).expect("UTC+3");
         let today = Utc::now().with_timezone(&msk).format("%Y-%m-%d").to_string();
         let details = state.catalog.details(kind, tmdb_id).await?;
-        let release_missing = if kind == MediaKind::Movie && state.media.has_indexers() {
-            match crate::popular_movies::has_release(&state, tmdb_id).await {
-                Ok(false) => true,
-                Ok(true) => false,
-                Err(error) => {
-                    tracing::warn!(tmdb_id, %error, "release availability check failed during status update");
-                    let cutoff = (Utc::now().with_timezone(&msk) - chrono::Duration::days(180))
+        let release_missing = if !details.is_unreleased(&today) && state.media.has_indexers() {
+            match kind {
+                MediaKind::Movie => match crate::popular_movies::has_release(&state, tmdb_id).await {
+                    Ok(false) => true,
+                    Ok(true) => false,
+                    Err(error) => {
+                        tracing::warn!(tmdb_id, %error, "release availability check failed during status update");
+                        let cutoff = (Utc::now().with_timezone(&msk) - chrono::Duration::days(180))
+                            .format("%Y-%m-%d")
+                            .to_string();
+                        details.is_recent_movie(&cutoff)
+                    }
+                },
+                MediaKind::Tv => {
+                    let cutoff = (Utc::now().with_timezone(&msk) - chrono::Duration::days(60))
                         .format("%Y-%m-%d")
                         .to_string();
-                    details.is_recent_movie(&cutoff)
+                    let is_recent_premiere = details.release_date.as_deref().is_none_or(|d| d >= cutoff.as_str());
+                    if is_recent_premiere {
+                        match crate::release_alerts::find_tv_premiere_release(&state, &details, &today).await {
+                            Ok(None) => true,
+                            Ok(Some(_)) => false,
+                            Err(error) => {
+                                tracing::warn!(tmdb_id, %error, "tv premiere release check failed during status update");
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    }
                 }
             }
         } else {
