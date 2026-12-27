@@ -44,6 +44,8 @@ const HEARTBEAT_TIMEOUT_MS: i64 = 45_000;
 const BACKGROUND_HEARTBEAT_TIMEOUT_MS: i64 = 10 * 60_000;
 const WS_PING_INTERVAL_SECS: u64 = 15;
 const BARRIER_TIMEOUT_MS: i64 = 30_000;
+/// Shorter barrier timeout for unpause (`Play`) so older clients that don't ACK `Play` with `Ready` never stall the room for 30s.
+const PLAY_BARRIER_TIMEOUT_MS: i64 = 2_500;
 const DORMANT_ROOM_TTL_MS: i64 = 15 * 60_000;
 /// Close any room that stays continuously paused for more than 30 minutes.
 const PAUSED_ROOM_TTL_MS: i64 = 30 * 60_000;
@@ -202,6 +204,7 @@ struct Room {
     last_saved_ms: i64,
     guest_last_saved_ms: HashMap<i64, i64>,
     dormant_since_ms: Option<i64>,
+    play_barrier_deadline_ms: Option<i64>,
     members: Vec<Member>,
 }
 
@@ -334,6 +337,9 @@ impl Room {
         }
         self.waiting = should_wait;
         self.waiting_for = names;
+        if !should_wait {
+            self.play_barrier_deadline_ms = None;
+        }
     }
 
     fn ensure_sound_owner(&mut self) {
@@ -1052,6 +1058,7 @@ impl SyncHub {
                     last_saved_ms: now_ms,
                     guest_last_saved_ms: HashMap::new(),
                     dormant_since_ms: None,
+                    play_barrier_deadline_ms: None,
                     members: vec![Member {
                         user_id,
                         client_id: req.client_id.clone(),
@@ -1400,6 +1407,7 @@ impl SyncHub {
                 }
                 if let Some(tr) = transcoded {
                     let was_shared = room.requires_shared_transcode();
+                    let was_any_transcode = room.has_active_transcode_member();
                     room.members[member_idx].transcoded = tr;
                     let now_shared = room.requires_shared_transcode();
                     if !was_shared && now_shared {
@@ -1414,6 +1422,8 @@ impl SyncHub {
                             }
                         }
                         mode_switched = true;
+                    } else if was_any_transcode && !room.has_active_transcode_member() {
+                        self.record_closed_room(room.id.clone());
                     }
                 }
                 let was_waiting = room.waiting;
@@ -1540,6 +1550,7 @@ impl SyncHub {
             SyncClientMsg::Buffering { position_sec } => {
                 let mut changed = !room.members[member_idx].buffering;
                 room.members[member_idx].buffering = true;
+                room.play_barrier_deadline_ms = None;
                 if room.members[member_idx].waiting_since_ms.is_none() {
                     room.members[member_idx].waiting_since_ms = Some(now_ms);
                 }
@@ -1596,11 +1607,28 @@ impl SyncHub {
                 } else {
                     room.current_pos(now_ms)
                 };
+                let was_paused = room.paused;
+                room.anchor_at_ms = now_ms;
+                room.scheduled_start_ms = None;
                 room.paused = false;
                 room.paused_since_ms = None;
                 room.members[member_idx].ready = true;
                 room.members[member_idx].buffering = false;
                 room.members[member_idx].waiting_since_ms = None;
+                if was_paused && room.members.len() > 1 {
+                    let mut waiting_others = false;
+                    for (idx, m) in room.members.iter_mut().enumerate() {
+                        if idx != member_idx && !m.backgrounded {
+                            m.ready = false;
+                            m.buffering = true;
+                            m.waiting_since_ms = Some(now_ms);
+                            waiting_others = true;
+                        }
+                    }
+                    room.play_barrier_deadline_ms = waiting_others.then_some(now_ms + PLAY_BARRIER_TIMEOUT_MS);
+                } else {
+                    room.play_barrier_deadline_ms = None;
+                }
                 room.recompute_waiting(now_ms);
                 if !room.waiting {
                     let lead = room.compute_start_lead_ms();
@@ -1634,6 +1662,7 @@ impl SyncHub {
                 room.scheduled_start_ms = None;
                 room.paused = true;
                 room.paused_since_ms.get_or_insert(now_ms);
+                room.play_barrier_deadline_ms = None;
                 room.recompute_waiting(now_ms);
                 room.revision += 1;
                 let state = room.snapshot(now_ms, Some(client_id.to_owned()), SyncEventKind::Pause);
@@ -1660,6 +1689,7 @@ impl SyncHub {
                 room.anchor_pos = pos;
                 room.anchor_at_ms = now_ms;
                 room.scheduled_start_ms = None;
+                room.play_barrier_deadline_ms = None;
                 if room.members.len() > 1 {
                     for m in &mut room.members {
                         if !m.backgrounded {
@@ -1737,6 +1767,7 @@ impl SyncHub {
                 room.anchor_pos = episode_resume_pos.filter(|p| p.is_finite() && *p >= 0.0).unwrap_or(0.0);
                 room.anchor_at_ms = now_ms;
                 room.scheduled_start_ms = None;
+                room.play_barrier_deadline_ms = None;
                 room.duration_sec = None;
                 room.paused = false;
                 room.paused_since_ms = None;
@@ -1771,6 +1802,7 @@ impl SyncHub {
                 room.anchor_pos = room.current_pos(now_ms);
                 room.anchor_at_ms = now_ms;
                 room.scheduled_start_ms = None;
+                room.play_barrier_deadline_ms = None;
                 room.release = release;
                 room.file_index = None;
                 room.duration_sec = None;
@@ -1795,6 +1827,7 @@ impl SyncHub {
                 room.anchor_pos = sanitize_pos(position_sec, room.duration_sec);
                 room.anchor_at_ms = now_ms;
                 room.scheduled_start_ms = None;
+                room.play_barrier_deadline_ms = None;
                 room.audio_track = audio_track.map(|s| s.chars().take(200).collect());
                 if room.members.len() > 1 {
                     for m in &mut room.members {
@@ -2000,6 +2033,7 @@ impl SyncHub {
                 room.scheduled_start_ms = None;
                 room.paused = true;
                 room.paused_since_ms.get_or_insert(now_ms);
+                room.play_barrier_deadline_ms = None;
                 room.waiting = false;
                 room.waiting_for.clear();
                 closed_room_id = Some(room.id.clone());
@@ -2135,6 +2169,7 @@ impl SyncHub {
                 room.scheduled_start_ms = None;
                 room.paused = true;
                 room.paused_since_ms.get_or_insert(now_ms);
+                room.play_barrier_deadline_ms = None;
                 room.waiting = false;
                 room.waiting_for.clear();
                 room.dormant_since_ms = Some(now_ms);
@@ -2146,22 +2181,39 @@ impl SyncHub {
             let any_ready = room.members.iter().any(|m| m.ready && !m.backgrounded);
             if room.members.len() > 1 && any_ready {
                 let room_id_log = room.id.clone();
+                let play_barrier_expired = room.play_barrier_deadline_ms.is_some_and(|deadline| now_ms >= deadline);
+                if play_barrier_expired {
+                    room.play_barrier_deadline_ms = None;
+                }
                 for m in &mut room.members {
                     if m.backgrounded {
                         m.waiting_since_ms = None;
                         continue;
                     }
-                    if m.waiting_since_ms
-                        .is_some_and(|since| now_ms - since >= BARRIER_TIMEOUT_MS)
-                    {
-                        tracing::warn!(
-                            room_id = %room_id_log,
-                            user_id = m.user_id,
-                            client_id = %m.client_id,
-                            device = %m.device,
-                            waited_ms = now_ms - m.waiting_since_ms.unwrap_or(now_ms),
-                            "releasing stalled sync barrier after timeout"
-                        );
+                    let normal_timeout = m
+                        .waiting_since_ms
+                        .is_some_and(|since| now_ms - since >= BARRIER_TIMEOUT_MS);
+                    let unpause_timeout = play_barrier_expired && (!m.ready || m.buffering);
+                    if normal_timeout || unpause_timeout {
+                        if normal_timeout {
+                            tracing::warn!(
+                                room_id = %room_id_log,
+                                user_id = m.user_id,
+                                client_id = %m.client_id,
+                                device = %m.device,
+                                waited_ms = now_ms - m.waiting_since_ms.unwrap_or(now_ms),
+                                "releasing stalled sync barrier after timeout"
+                            );
+                        } else {
+                            tracing::info!(
+                                room_id = %room_id_log,
+                                user_id = m.user_id,
+                                client_id = %m.client_id,
+                                device = %m.device,
+                                waited_ms = now_ms - m.waiting_since_ms.unwrap_or(now_ms),
+                                "releasing unpause sync barrier after short grace window"
+                            );
+                        }
                         m.ready = true;
                         m.buffering = false;
                         m.waiting_since_ms = None;
@@ -3067,6 +3119,114 @@ mod tests {
                 assert_eq!(st.event, SyncEventKind::Resumed);
             }
             _ => panic!("expected barrier timeout resume"),
+        }
+    }
+
+    #[test]
+    fn unpause_waits_for_peer_ready_with_short_timeout() {
+        let hub = SyncHub::new();
+        let mut t = 2_500_000_i64;
+        hub.join_in_memory(1, &join_req("a", "ПК"), &[], None, t);
+        let (tx_a, mut rx_a) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let claims_a = SyncTicketClaims {
+            uid: 1,
+            party_host: None,
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "a".into(),
+            exp: 9_999_999_999,
+        };
+        let (key, conn_a, _) = hub.attach_ws(&claims_a, tx_a, t).unwrap();
+        hub.handle_ws_msg(
+            key,
+            "a",
+            conn_a,
+            SyncClientMsg::Ready {
+                position_sec: 0.0,
+                duration_sec: Some(3600.0),
+                file_index: None,
+            },
+            None,
+            t,
+        );
+
+        hub.join_in_memory(1, &join_req("b", "Телефон"), &[], None, t);
+        let (tx_b, _rx_b) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let claims_b = SyncTicketClaims {
+            uid: 1,
+            party_host: None,
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "b".into(),
+            exp: 9_999_999_999,
+        };
+        let (_, conn_b, _) = hub.attach_ws(&claims_b, tx_b, t).unwrap();
+        hub.handle_ws_msg(
+            key,
+            "b",
+            conn_b,
+            SyncClientMsg::Ready {
+                position_sec: 0.0,
+                duration_sec: Some(3600.0),
+                file_index: None,
+            },
+            None,
+            t,
+        );
+        while rx_a.try_recv().is_ok() {}
+
+        // Pause both viewers, then A presses Play -> room waits for B before advancing.
+        hub.handle_ws_msg(key, "a", conn_a, SyncClientMsg::Pause { position_sec: 1800.0 }, None, t);
+        let _ = rx_a.try_recv();
+        t += 5_000;
+        hub.handle_ws_msg(key, "a", conn_a, SyncClientMsg::Play { position_sec: 1800.0 }, None, t);
+        match rx_a.try_recv().unwrap() {
+            SyncServerMsg::State(st) => {
+                assert!(!st.paused);
+                assert!(st.waiting);
+                assert_eq!(st.event, SyncEventKind::Play);
+                assert_eq!(st.waiting_for, vec!["Телефон".to_owned()]);
+            }
+            _ => panic!("expected waiting play state"),
+        }
+
+        // B confirms Ready -> room resumes immediately.
+        t += 400;
+        hub.handle_ws_msg(
+            key,
+            "b",
+            conn_b,
+            SyncClientMsg::Ready {
+                position_sec: 1800.0,
+                duration_sec: Some(3600.0),
+                file_index: None,
+            },
+            None,
+            t,
+        );
+        match rx_a.try_recv().unwrap() {
+            SyncServerMsg::State(st) => {
+                assert!(!st.waiting);
+                assert_eq!(st.event, SyncEventKind::Resumed);
+            }
+            _ => panic!("expected resumed state"),
+        }
+
+        // If an older client does not ACK Play with Ready, the short unpause grace window releases it.
+        t += 1_000;
+        hub.handle_ws_msg(key, "a", conn_a, SyncClientMsg::Pause { position_sec: 1801.0 }, None, t);
+        let _ = rx_a.try_recv();
+        t += 1_000;
+        hub.handle_ws_msg(key, "a", conn_a, SyncClientMsg::Play { position_sec: 1801.0 }, None, t);
+        let _ = rx_a.try_recv();
+        t += PLAY_BARRIER_TIMEOUT_MS;
+        hub.sweep(t);
+        match rx_a.try_recv().unwrap() {
+            SyncServerMsg::State(st) => {
+                assert!(!st.waiting);
+                assert_eq!(st.event, SyncEventKind::Resumed);
+            }
+            _ => panic!("expected short unpause timeout resume"),
         }
     }
 
@@ -4344,6 +4504,64 @@ mod tests {
         let _ = hub.remove_member(key, "n1", Some(conn_h), t + 1_000);
         let closed = hub.drain_closed_rooms();
         assert!(!closed.contains(&shared_room_id));
+    }
+
+    #[test]
+    fn shared_stream_closes_when_last_transcoded_member_switches_direct() {
+        let hub = SyncHub::new();
+        let t = SyncHub::now_ms();
+        let mut host_req = join_req("n1", "Приложение");
+        host_req.native = true;
+        hub.try_join_in_memory(1, &host_req, &[], None, t).unwrap();
+        let (tx_h, _rx_h) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let c_h = SyncTicketClaims {
+            uid: 1,
+            party_host: None,
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "n1".into(),
+            exp: i64::MAX,
+        };
+        let (key, conn_h, _) = hub.attach_ws(&c_h, tx_h, t).unwrap();
+        let joined = hub.try_join_in_memory(1, &host_req, &[], None, t + 100).unwrap().0;
+        let room_id = joined.shared_room_id.unwrap_or_else(|| {
+            hub.rooms
+                .lock()
+                .expect("rooms")
+                .get(&key)
+                .unwrap()
+                .lock()
+                .expect("room")
+                .id
+                .clone()
+        });
+        let _ = hub.handle_ws_msg(
+            key,
+            "n1",
+            conn_h,
+            SyncClientMsg::Telemetry {
+                rtt_ms: Some(10),
+                buffered_sec: Some(5.0),
+                transcoded: Some(true),
+            },
+            None,
+            t + 200,
+        );
+        assert!(hub.drain_closed_rooms().is_empty());
+
+        let _ = hub.handle_ws_msg(
+            key,
+            "n1",
+            conn_h,
+            SyncClientMsg::Telemetry {
+                rtt_ms: Some(10),
+                buffered_sec: Some(5.0),
+                transcoded: Some(false),
+            },
+            None,
+            t + 300,
+        );
+        assert!(hub.drain_closed_rooms().contains(&room_id));
     }
 
     #[test]

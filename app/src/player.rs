@@ -2763,6 +2763,8 @@ pub fn Player(
                                                     let diff = (local_pos - target_pos).abs();
                                                     let is_seek = st.event == SyncEventKind::Seek;
                                                     let is_pause = st.event == SyncEventKind::Pause;
+                                                    let ack_ready =
+                                                        is_seek || (st.event == SyncEventKind::Play && st.waiting);
                                                     let is_align = matches!(
                                                         st.event,
                                                         SyncEventKind::Seek
@@ -2790,7 +2792,7 @@ pub fn Player(
                                                                 last_seek_cmd_ms.set(platform::now_ms());
                                                                 platform::video::seek_hls_buffered(target_pos);
                                                                 ui.with_mut(|s| s.position = target_pos);
-                                                                if is_seek && !awaiting_ready() {
+                                                                if ack_ready && !awaiting_ready() {
                                                                     let fi = info.peek().as_ref().map(|i| i.file_index);
                                                                     sync::send(&SyncClientMsg::Ready {
                                                                         position_sec: target_pos,
@@ -2801,7 +2803,7 @@ pub fn Player(
                                                             } else if diff > min_diff {
                                                                 last_seek_cmd_ms.set(platform::now_ms());
                                                                 load_source(target_pos);
-                                                            } else if is_seek && !awaiting_ready() {
+                                                            } else if ack_ready && !awaiting_ready() {
                                                                 let fi = info.peek().as_ref().map(|i| i.file_index);
                                                                 sync::send(&SyncClientMsg::Ready {
                                                                     position_sec: local_pos,
@@ -2826,7 +2828,7 @@ pub fn Player(
                                                                     v.set_current_time(target_pos);
                                                                     ui.with_mut(|s| s.position = target_pos);
                                                                 }
-                                                                if is_seek && !awaiting_ready() {
+                                                                if ack_ready && !awaiting_ready() {
                                                                     let fi = info.peek().as_ref().map(|i| i.file_index);
                                                                     sync::send(&SyncClientMsg::Ready {
                                                                         position_sec: target_pos,
@@ -2834,7 +2836,7 @@ pub fn Player(
                                                                         file_index: fi,
                                                                     });
                                                                 }
-                                                            } else if is_seek && !awaiting_ready() {
+                                                            } else if ack_ready && !awaiting_ready() {
                                                                 let fi = info.peek().as_ref().map(|i| i.file_index);
                                                                 sync::send(&SyncClientMsg::Ready {
                                                                     position_sec: local_pos,
@@ -3590,11 +3592,25 @@ pub fn Player(
             invalidate_prefetch();
             ws_gen.set(ws_gen() + 1);
             let mut s = ui.peek().clone();
-            if !connecting() && !awaiting_ready() && pending_seek.peek().is_none() && seeking_target.peek().is_none() {
+            if !connecting() && pending_seek.peek().is_none() && seeking_target.peek().is_none() {
                 let live_pos = video().map_or(s.position, |v| offset() + v.current_time());
-                if live_pos.is_finite() && live_pos >= 0.0 && (played() || live_pos >= 1.0) {
-                    s.position = live_pos;
-                    ui.with_mut(|st| st.position = live_pos);
+                let party_pos = sync_state
+                    .peek()
+                    .as_ref()
+                    .filter(|st| st.members.len() > 1)
+                    .map(|st| clock.peek().expected_position(st, platform::now_ms()));
+                let best_pos = if awaiting_ready() {
+                    party_pos
+                        .into_iter()
+                        .chain(Some(live_pos))
+                        .filter(|p| p.is_finite() && *p >= 0.0)
+                        .fold(s.position, f64::max)
+                } else {
+                    live_pos
+                };
+                if best_pos.is_finite() && best_pos >= 0.0 && (played() || best_pos >= 1.0) {
+                    s.position = best_pos;
+                    ui.with_mut(|st| st.position = best_pos);
                 }
             }
             save(false);
@@ -4360,11 +4376,25 @@ pub fn Player(
             invalidate_prefetch();
             ws_gen.set(ws_gen() + 1);
             let mut s = ui.peek().clone();
-            if !connecting() && !awaiting_ready() && pending_seek.peek().is_none() && seeking_target.peek().is_none() {
+            if !connecting() && pending_seek.peek().is_none() && seeking_target.peek().is_none() {
                 let live_pos = video().map_or(s.position, |v| offset() + v.current_time());
-                if live_pos.is_finite() && live_pos >= 0.0 && (played() || live_pos >= 1.0) {
-                    s.position = live_pos;
-                    ui.with_mut(|st| st.position = live_pos);
+                let party_pos = sync_state
+                    .peek()
+                    .as_ref()
+                    .filter(|st| st.members.len() > 1)
+                    .map(|st| clock.peek().expected_position(st, platform::now_ms()));
+                let best_pos = if awaiting_ready() {
+                    party_pos
+                        .into_iter()
+                        .chain(Some(live_pos))
+                        .filter(|p| p.is_finite() && *p >= 0.0)
+                        .fold(s.position, f64::max)
+                } else {
+                    live_pos
+                };
+                if best_pos.is_finite() && best_pos >= 0.0 && (played() || best_pos >= 1.0) {
+                    s.position = best_pos;
+                    ui.with_mut(|st| st.position = best_pos);
                 }
             }
             save(false);
