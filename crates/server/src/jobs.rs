@@ -122,31 +122,67 @@ pub async fn check_released_movies(state: &AppState) -> anyhow::Result<usize> {
         }
     }
 
-    // Also move recent "Хочу посмотреть" movies with no normal release yet back to "Жду" (without notifying).
+    // Also move recent "Хочу посмотреть" movies and unfinished "В процессе" movies
+    // (recent or played from a theater copy) with no normal release yet to "Жду" (without notifying).
     if state.media.has_indexers() {
         let cutoff = (Utc::now().with_timezone(&msk) - chrono::Duration::days(180))
             .format("%Y-%m-%d")
             .to_string();
-        let want_movies =
-            sqlx::query("SELECT user_id, tmdb_id FROM title_state WHERE media_kind = 'movie' AND status = 'want'")
-                .fetch_all(&state.pool)
-                .await?;
-        for r in want_movies {
+        let candidate_movies = sqlx::query(
+            "SELECT ts.user_id, ts.tmdb_id, ts.status, wp.release_title
+             FROM title_state ts
+             LEFT JOIN watch_progress wp
+               ON wp.user_id = ts.user_id AND wp.media_kind = 'movie'
+              AND wp.tmdb_id = ts.tmdb_id AND wp.season = 0 AND wp.episode = 0
+             WHERE ts.media_kind = 'movie'
+               AND (ts.status = 'want'
+                    OR (ts.status = 'watching' AND COALESCE(wp.finished, false) = false))",
+        )
+        .fetch_all(&state.pool)
+        .await?;
+        let mut release_cache: HashMap<i64, bool> = HashMap::new();
+        for r in candidate_movies {
             let user_id: i64 = r.try_get("user_id")?;
             let tmdb_id: i64 = r.try_get("tmdb_id")?;
+            let status: String = r.try_get("status")?;
+            let release_title: Option<String> = r.try_get("release_title")?;
+            let is_theater_copy = status == "watching"
+                && release_title
+                    .as_deref()
+                    .is_some_and(|t| crate::torrent::title::parse_title(t).theater_copy);
             let Ok(d) = state.catalog.details(MediaKind::Movie, tmdb_id).await else {
                 continue;
             };
-            if d.is_unreleased(&today)
-                || (d.is_recent_movie(&cutoff)
-                    && matches!(crate::popular_movies::has_release(state, tmdb_id).await, Ok(false)))
-            {
+            let should_check = if status == "watching" {
+                is_theater_copy || d.is_recent_movie(&cutoff)
+            } else {
+                d.is_recent_movie(&cutoff)
+            };
+            let no_release = if d.is_unreleased(&today) {
+                true
+            } else if should_check {
+                let checked = match release_cache.get(&tmdb_id) {
+                    Some(&ok) => Some(ok),
+                    None => match crate::popular_movies::has_release(state, tmdb_id).await {
+                        Ok(ok) => {
+                            release_cache.insert(tmdb_id, ok);
+                            Some(ok)
+                        }
+                        Err(_) => None,
+                    },
+                };
+                checked == Some(false)
+            } else {
+                false
+            };
+            if no_release {
                 let _ = sqlx::query(
                     "UPDATE title_state SET status = 'waiting_release', updated_at = now()
-                     WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = $2 AND status = 'want'",
+                     WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = $2 AND status = $3",
                 )
                 .bind(user_id)
                 .bind(tmdb_id)
+                .bind(&status)
                 .execute(&state.pool)
                 .await;
             }

@@ -411,15 +411,63 @@ pub async fn save_progress(pool: &PgPool, user_id: i64, u: &ProgressUpdate) -> R
         });
     }
     if u.kind == MediaKind::Movie {
+        let movie_status = if finished {
+            "watched"
+        } else {
+            let effective_release_title = match u.release.as_ref().and_then(|r| r.title.as_deref()) {
+                Some(t) => Some(t.to_owned()),
+                None => {
+                    let stored: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                        "SELECT release_infohash, release_title FROM watch_progress
+                         WHERE user_id=$1 AND media_kind='movie' AND tmdb_id=$2 AND season=0 AND episode=0",
+                    )
+                    .bind(user_id)
+                    .bind(u.tmdb_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    stored.and_then(|(stored_hash, stored_title)| {
+                        let same_release = match u.release.as_ref() {
+                            None => true,
+                            Some(r) => stored_hash
+                                .as_deref()
+                                .is_some_and(|h| h.eq_ignore_ascii_case(&r.infohash)),
+                        };
+                        if same_release {
+                            stored_title
+                        } else {
+                            None
+                        }
+                    })
+                }
+            };
+            let is_theater_copy = effective_release_title
+                .as_deref()
+                .is_some_and(|t| crate::torrent::title::parse_title(t).theater_copy);
+            if is_theater_copy {
+                let has_release: Option<bool> =
+                    sqlx::query_scalar("SELECT has_release FROM verified_movie WHERE tmdb_id=$1")
+                        .bind(u.tmdb_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if has_release == Some(true) {
+                    "watching"
+                } else {
+                    "waiting_release"
+                }
+            } else {
+                "watching"
+            }
+        };
         sqlx::query(
-            "UPDATE title_state SET status=CASE WHEN $3 THEN 'watched' ELSE 'watching' END,
+            "UPDATE title_state SET status=$3,
              completed_movie_views=(SELECT cardinality(completed_at) FROM viewing_state
                  WHERE user_id=$1 AND media_kind='movie' AND tmdb_id=$2 AND season=0 AND episode=0),
-             movie_closed_at_ms=CASE WHEN $3 THEN $4 ELSE movie_closed_at_ms END, updated_at=now()
+             movie_closed_at_ms=CASE WHEN $4 THEN $5 ELSE movie_closed_at_ms END, updated_at=now()
              WHERE user_id=$1 AND media_kind='movie' AND tmdb_id=$2",
         )
         .bind(user_id)
         .bind(u.tmdb_id)
+        .bind(movie_status)
         .bind(finished)
         .bind(Utc::now().timestamp_millis())
         .execute(&mut *tx)

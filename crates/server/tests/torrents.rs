@@ -2004,3 +2004,154 @@ async fn all_server_preloads_visibility_and_single_episode_deletion(pool: PgPool
     assert_eq!(code, StatusCode::NO_CONTENT);
     assert_eq!(q.deleted.lock().unwrap().len(), 1);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn theater_copy_movie_routes_to_waiting_release_until_normal_release_exists(pool: PgPool) {
+    let empty_feed = r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>"#;
+    let empty_jackett = serve(Router::new().route(
+        "/api/v2.0/indexers/all/results/torznab/api",
+        get(move || async move { empty_feed }),
+    ))
+    .await;
+    let state = test_state_with(
+        pool.clone(),
+        TorrentConfig {
+            jackett_url: Some(empty_jackett),
+            jackett_api_key: Some("secret".into()),
+            ..TorrentConfig::default()
+        },
+    );
+    let app = app(state.clone());
+    let user = login_ok(&app, ADMIN_TG, None).await;
+    let hash = "ca".repeat(20);
+
+    // Starting a movie from a TeleSynch copy with no confirmed normal release routes to waiting_release
+    // while keeping the saved playback position and hiding it from "Continue watching".
+    let (code, saved) = call(
+        &app,
+        Method::PUT,
+        "/api/progress",
+        Some(&user.token),
+        Some(json!({
+            "kind": "movie",
+            "tmdb_id": 603,
+            "position_sec": 1200.0,
+            "duration_sec": 6000.0,
+            "release": {
+                "infohash": hash,
+                "file_index": 0,
+                "title": "Матрица / The Matrix (1999) TeleSynch | [Dragon Money Studio].rus"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{saved}");
+    assert_eq!(saved["position_sec"], 1200.0);
+
+    let st: String = sqlx::query_scalar(
+        "SELECT status FROM title_state WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = 603",
+    )
+    .bind(user.me.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(st, "waiting_release");
+
+    let (_, cont) = call(&app, Method::GET, "/api/continue", Some(&user.token), None).await;
+    assert_eq!(cont, json!([]));
+
+    // A follow-up progress tick without `release` keeps the movie in waiting_release.
+    let (code, _) = call(
+        &app,
+        Method::PUT,
+        "/api/progress",
+        Some(&user.token),
+        Some(json!({
+            "kind": "movie",
+            "tmdb_id": 603,
+            "position_sec": 1210.0,
+            "duration_sec": 6000.0
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let st: String = sqlx::query_scalar(
+        "SELECT status FROM title_state WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = 603",
+    )
+    .bind(user.me.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(st, "waiting_release");
+
+    // Simulate a legacy row that ended up in `watching` on a TeleSynch copy; background check moves it
+    // back to `waiting_release` silently while leaving an old non-theater-copy movie in `watching`.
+    sqlx::query("UPDATE title_state SET status = 'watching' WHERE user_id = $1 AND tmdb_id = 603")
+        .bind(user.me.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO title_state (user_id, media_kind, tmdb_id, status) VALUES ($1, 'movie', 27205, 'watching')",
+    )
+    .bind(user.me.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO watch_progress (user_id, media_kind, tmdb_id, season, episode, position_sec, duration_sec, finished, release_title)
+         VALUES ($1, 'movie', 27205, 0, 0, 300.0, 8000.0, false, 'Начало / Inception (2010) BDRip 720p | Дубляж')",
+    )
+    .bind(user.me.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(jobs::check_released_movies(&state).await.unwrap(), 0);
+    let st_cam: String = sqlx::query_scalar("SELECT status FROM title_state WHERE user_id = $1 AND tmdb_id = 603")
+        .bind(user.me.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(st_cam, "waiting_release");
+    let st_old: String = sqlx::query_scalar("SELECT status FROM title_state WHERE user_id = $1 AND tmdb_id = 27205")
+        .bind(user.me.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(st_old, "watching");
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM telegram_notification WHERE tmdb_id = 603")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0);
+
+    // Once a normal release is verified, playing even the TeleSynch file sets status to `watching`.
+    sqlx::query(
+        "INSERT INTO verified_movie (tmdb_id, has_release, checked_at) VALUES (603, TRUE, now())
+         ON CONFLICT (tmdb_id) DO UPDATE SET has_release = TRUE, checked_at = now()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (code, _) = call(
+        &app,
+        Method::PUT,
+        "/api/progress",
+        Some(&user.token),
+        Some(json!({
+            "kind": "movie",
+            "tmdb_id": 603,
+            "position_sec": 1220.0,
+            "duration_sec": 6000.0
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let st_after: String = sqlx::query_scalar("SELECT status FROM title_state WHERE user_id = $1 AND tmdb_id = 603")
+        .bind(user.me.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(st_after, "watching");
+}

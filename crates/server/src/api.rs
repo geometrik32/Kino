@@ -429,6 +429,39 @@ pub async fn persist_progress(state: &AppState, user_id: i64, mut u: ProgressUpd
     }
     if p.kind == MediaKind::Tv {
         userdata::refresh_status(&state.pool, &*state.catalog, user_id, p.kind, p.tmdb_id, true).await?;
+    } else if !p.finished && state.media.has_indexers() {
+        let normal_active_release = p.release.as_ref().and_then(|r| r.title.as_deref()).is_some_and(|t| {
+            let parsed = crate::torrent::title::parse_title(t);
+            parsed.has_explicit_audio
+                && parsed.language == "Русский"
+                && matches!(parsed.quality.as_str(), "1080p" | "1440p" | "2160p")
+                && !parsed.theater_copy
+        });
+        if !normal_active_release {
+            let has_release: Option<bool> =
+                sqlx::query_scalar("SELECT has_release FROM verified_movie WHERE tmdb_id = $1")
+                    .bind(p.tmdb_id)
+                    .fetch_optional(&state.pool)
+                    .await?;
+            if has_release == Some(false) {
+                let msk = FixedOffset::east_opt(3 * 3600).expect("UTC+3");
+                let cutoff = (Utc::now().with_timezone(&msk) - chrono::Duration::days(180))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                if let Ok(d) = state.catalog.details(MediaKind::Movie, p.tmdb_id).await {
+                    if d.is_recent_movie(&cutoff) {
+                        sqlx::query(
+                            "UPDATE title_state SET status = 'waiting_release', updated_at = now()
+                             WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = $2 AND status = 'watching'",
+                        )
+                        .bind(user_id)
+                        .bind(p.tmdb_id)
+                        .execute(&state.pool)
+                        .await?;
+                    }
+                }
+            }
+        }
     }
     if saved.newly_finished {
         after_finished(state, user_id, p.kind, p.tmdb_id, p.season, p.episode).await?;

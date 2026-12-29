@@ -95,9 +95,16 @@ pub async fn record(
         });
     }
     accumulated += delta;
-    let finished = update.duration_sec > 0.0
-        && accumulated >= update.duration_sec * 0.5
-        && kino_core::is_finished(update.position_sec, update.duration_sec);
+    let at_end = kino_core::is_finished(update.position_sec, update.duration_sec);
+    let finished = update.duration_sec > 0.0 && accumulated >= update.duration_sec * 0.5 && at_end;
+    if was_finished && at_end && !finished {
+        // Reopening already-finished media near the end/credits must not flip it back to unfinished.
+        return Ok(ViewingSave {
+            accepted: false,
+            finished: true,
+            newly_finished: false,
+        });
+    }
     sqlx::query(
         "UPDATE viewing_state SET watched_sec=CASE WHEN $6 THEN 0 ELSE $7 END,
              finished=$6,

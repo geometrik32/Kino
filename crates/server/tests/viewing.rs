@@ -212,3 +212,92 @@ async fn same_day_rewatch_and_remark_do_not_add_second_view(pool: PgPool) {
         assert_eq!(count, 2, "{kind} must gain a second view on a different day");
     }
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn reopening_finished_media_at_end_keeps_finished_status(pool: PgPool) {
+    let app = test_app(pool.clone());
+    let user = login_ok(&app, ADMIN_TG, None).await;
+    for kind in ["movie", "tv"] {
+        let season = if kind == "tv" { 1 } else { 0 };
+        let episode = if kind == "tv" { 1 } else { 0 };
+        let started = chrono::Utc::now().timestamp_millis();
+        let make = |started_ms, position, watched| {
+            json!({
+                "kind": kind,
+                "tmdb_id": 603,
+                "season": season,
+                "episode": episode,
+                "position_sec": position,
+                "duration_sec": 100.0,
+                "playback_started_at_ms": started_ms,
+                "watched_sec": watched
+            })
+        };
+        let (code, _) = call(
+            &app,
+            Method::PUT,
+            "/api/progress",
+            Some(&user.token),
+            Some(make(started, 0.0, 0.0)),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        elapse(&pool).await;
+        let (code, saved) = call(
+            &app,
+            Method::PUT,
+            "/api/progress",
+            Some(&user.token),
+            Some(make(started, 95.0, 60.0)),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{saved}");
+        assert_eq!(saved["finished"], true);
+
+        // New playback session opens at the end/credits and plays only 3 seconds.
+        let reopen_started = chrono::Utc::now().timestamp_millis() + 50;
+        let (code, _) = call(
+            &app,
+            Method::PUT,
+            "/api/progress",
+            Some(&user.token),
+            Some(make(reopen_started, 99.0, 0.0)),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        elapse(&pool).await;
+        let (code, reopened) = call(
+            &app,
+            Method::PUT,
+            "/api/progress",
+            Some(&user.token),
+            Some(make(reopen_started, 100.0, 3.0)),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{reopened}");
+        assert_eq!(
+            reopened["finished"], true,
+            "{kind} must stay finished on brief reopen at credits"
+        );
+
+        let db_finished: bool = sqlx::query_scalar(
+            "SELECT finished FROM viewing_state WHERE user_id = $1 AND media_kind = $2 AND tmdb_id = 603 AND season = $3 AND episode = $4",
+        )
+        .bind(user.me.id)
+        .bind(kind)
+        .bind(season)
+        .bind(episode)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(db_finished, "{kind} viewing_state must stay finished");
+    }
+    let movie_status: String = sqlx::query_scalar(
+        "SELECT status FROM title_state WHERE user_id = $1 AND media_kind = 'movie' AND tmdb_id = 603",
+    )
+    .bind(user.me.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(movie_status, "watched");
+}
