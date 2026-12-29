@@ -607,6 +607,7 @@ async fn main() -> anyhow::Result<()> {
         menu: None,
         next: Some("S02E07".into()),
         transcoded: true,
+        remux_only: false,
         native_video: false,
         preloaded: false,
         controls: true,

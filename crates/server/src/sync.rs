@@ -132,6 +132,8 @@ struct Member {
     device: String,
     native: bool,
     transcoded: bool,
+    /// True when this native member was switched onto shared transcoding solely by another room member.
+    forced_by_room: bool,
     rtt_ms: Option<u32>,
     buffered_sec: Option<f32>,
     backgrounded: bool,
@@ -271,11 +273,49 @@ impl Room {
     }
 
     fn requires_shared_transcode(&self) -> bool {
-        self.members.len() > 1 && self.members.iter().any(|m| !m.native || m.transcoded)
+        self.members.len() > 1
+            && self
+                .members
+                .iter()
+                .any(|m| !m.native || (m.transcoded && !m.forced_by_room))
     }
 
     fn has_active_transcode_member(&self) -> bool {
-        self.members.iter().any(|m| !m.native || m.transcoded)
+        self.members
+            .iter()
+            .any(|m| !m.native || (m.transcoded && !m.forced_by_room))
+    }
+
+    fn switch_room_to_shared_transcode(&mut self, now_ms: i64) {
+        self.anchor_pos = self.current_pos(now_ms);
+        self.anchor_at_ms = now_ms;
+        for m in &mut self.members {
+            if m.native && !m.transcoded {
+                m.transcoded = true;
+                m.forced_by_room = true;
+                m.ready = false;
+                m.buffering = true;
+                m.waiting_since_ms = Some(now_ms);
+            }
+        }
+    }
+
+    fn release_room_forced_transcode(&mut self, now_ms: i64) -> bool {
+        if self.requires_shared_transcode() {
+            return false;
+        }
+        let mut changed = false;
+        for m in &mut self.members {
+            if m.forced_by_room {
+                m.transcoded = false;
+                m.forced_by_room = false;
+                m.ready = false;
+                m.buffering = true;
+                m.waiting_since_ms = Some(now_ms);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn has_browser_member(&self) -> bool {
@@ -666,6 +706,7 @@ impl SyncHub {
             member.native = req.native;
             if !req.native {
                 member.transcoded = true;
+                member.forced_by_room = false;
             }
             member.backgrounded = false;
             member.joined_at_ms = now_ms;
@@ -690,6 +731,7 @@ impl SyncHub {
                 device: device_label(&req.device),
                 native: req.native,
                 transcoded: !req.native,
+                forced_by_room: false,
                 rtt_ms: None,
                 buffered_sec: None,
                 backgrounded: false,
@@ -708,16 +750,7 @@ impl SyncHub {
         let now_shared_transcode = room.requires_shared_transcode();
         if !was_shared_transcode && now_shared_transcode {
             // A browser viewer joined a direct-play room: move all native members onto the unified shared transcoded stream.
-            room.anchor_pos = room.current_pos(now_ms);
-            room.anchor_at_ms = now_ms;
-            for m in &mut room.members {
-                if m.native && !m.transcoded {
-                    m.transcoded = true;
-                    m.ready = false;
-                    m.buffering = true;
-                    m.waiting_since_ms = Some(now_ms);
-                }
-            }
+            room.switch_room_to_shared_transcode(now_ms);
             tracing::info!(
                 room_id = %room.id,
                 host_id = key.user_id,
@@ -1065,6 +1098,7 @@ impl SyncHub {
                         device: device.clone(),
                         native: req.native,
                         transcoded: !req.native,
+                        forced_by_room: false,
                         rtt_ms: None,
                         buffered_sec: None,
                         backgrounded: false,
@@ -1135,6 +1169,7 @@ impl SyncHub {
                 device,
                 native: req.native,
                 transcoded: !req.native,
+                forced_by_room: false,
                 rtt_ms: None,
                 buffered_sec: None,
                 backgrounded: false,
@@ -1209,6 +1244,7 @@ impl SyncHub {
             m.native = req.native;
             if !req.native {
                 m.transcoded = true;
+                m.forced_by_room = false;
             }
             m.backgrounded = false;
             m.joined_at_ms = now_ms;
@@ -1243,6 +1279,7 @@ impl SyncHub {
                 device,
                 native: req.native,
                 transcoded: !req.native,
+                forced_by_room: false,
                 rtt_ms: None,
                 buffered_sec: None,
                 backgrounded: false,
@@ -1260,16 +1297,7 @@ impl SyncHub {
         }
         let now_shared_transcode = room.requires_shared_transcode();
         if !was_shared_transcode && now_shared_transcode {
-            room.anchor_pos = room.current_pos(now_ms);
-            room.anchor_at_ms = now_ms;
-            for m in &mut room.members {
-                if m.native && !m.transcoded {
-                    m.transcoded = true;
-                    m.ready = false;
-                    m.buffering = true;
-                    m.waiting_since_ms = Some(now_ms);
-                }
-            }
+            room.switch_room_to_shared_transcode(now_ms);
         }
         room.ensure_sound_owner();
         room.recompute_waiting(now_ms);
@@ -1393,6 +1421,7 @@ impl SyncHub {
                 rtt_ms,
                 buffered_sec,
                 transcoded,
+                reason,
             } => {
                 let mut mode_switched = false;
                 if let Some(r) = rtt_ms.filter(|&r| r <= 15_000) {
@@ -1408,21 +1437,44 @@ impl SyncHub {
                 if let Some(tr) = transcoded {
                     let was_shared = room.requires_shared_transcode();
                     let was_any_transcode = room.has_active_transcode_member();
-                    room.members[member_idx].transcoded = tr;
+                    let clean_reason: Option<String> = reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(160).collect());
+                    if tr {
+                        let self_initiated = !room.members[member_idx].forced_by_room || clean_reason.is_some();
+                        if self_initiated {
+                            if !room.members[member_idx].transcoded || room.members[member_idx].forced_by_room {
+                                tracing::warn!(
+                                    room_id = %room.id,
+                                    client_id = %client_id,
+                                    device = %room.members[member_idx].device,
+                                    native = room.members[member_idx].native,
+                                    reason = ?clean_reason,
+                                    "sync member entered transcode mode"
+                                );
+                            }
+                            room.members[member_idx].transcoded = true;
+                            room.members[member_idx].forced_by_room = false;
+                        }
+                    } else {
+                        room.members[member_idx].transcoded = false;
+                        room.members[member_idx].forced_by_room = false;
+                    }
                     let now_shared = room.requires_shared_transcode();
                     if !was_shared && now_shared {
-                        room.anchor_pos = room.current_pos(now_ms);
-                        room.anchor_at_ms = now_ms;
-                        for m in &mut room.members {
-                            if m.native && !m.transcoded {
-                                m.transcoded = true;
-                                m.ready = false;
-                                m.buffering = true;
-                                m.waiting_since_ms = Some(now_ms);
-                            }
-                        }
+                        room.switch_room_to_shared_transcode(now_ms);
                         mode_switched = true;
+                    } else if was_shared && !now_shared {
+                        if room.release_room_forced_transcode(now_ms) {
+                            mode_switched = true;
+                        }
+                        if !room.has_active_transcode_member() {
+                            self.record_closed_room(room.id.clone());
+                        }
                     } else if was_any_transcode && !room.has_active_transcode_member() {
+                        room.release_room_forced_transcode(now_ms);
                         self.record_closed_room(room.id.clone());
                     }
                 }
@@ -1585,7 +1637,12 @@ impl SyncHub {
                 }
                 None
             }
-            SyncClientMsg::Play { position_sec } => {
+            SyncClientMsg::Play { position_sec, source } => {
+                let clean_source: Option<String> = source
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(64).collect());
                 let sanitized = sanitize_pos(position_sec, room.duration_sec);
                 room.anchor_pos = if room.members.len() <= 1 {
                     sanitized
@@ -1608,6 +1665,17 @@ impl SyncHub {
                     room.current_pos(now_ms)
                 };
                 let was_paused = room.paused;
+                let was_bg = room.members[member_idx].backgrounded;
+                room.members[member_idx].backgrounded = false;
+                if was_bg {
+                    tracing::info!(
+                        room_id = %room.id,
+                        user_id,
+                        client_id = %client_id,
+                        device = %room.members[member_idx].device,
+                        "sync play command cleared backgrounded state"
+                    );
+                }
                 room.anchor_at_ms = now_ms;
                 room.scheduled_start_ms = None;
                 room.paused = false;
@@ -1644,6 +1712,7 @@ impl SyncHub {
                     room_id = %room.id,
                     user_id,
                     client_id = %client_id,
+                    source = ?clean_source,
                     pos = state.position_sec,
                     waiting = state.waiting,
                     weakest = ?state.weakest_client_id,
@@ -2045,13 +2114,14 @@ impl SyncHub {
                     false
                 }
             } else {
+                let released_tc = room.release_room_forced_transcode(now_ms);
                 if !room.has_active_transcode_member() {
                     closed_room_id = Some(room.id.clone());
                 }
                 room.ensure_sound_owner();
                 room.recompute_waiting(now_ms);
                 room.revision += 1;
-                let event = if was_waiting && !room.waiting {
+                let event = if !released_tc && was_waiting && !room.waiting {
                     SyncEventKind::Resumed
                 } else {
                     SyncEventKind::Members
@@ -2223,13 +2293,14 @@ impl SyncHub {
             }
 
             if room.members.len() != before || barrier_released {
+                let released_tc = room.release_room_forced_transcode(now_ms);
                 if !room.has_active_transcode_member() {
                     self.record_closed_room(room.id.clone());
                 }
                 room.ensure_sound_owner();
                 room.recompute_waiting(now_ms);
                 room.revision += 1;
-                let event = if was_waiting && !room.waiting {
+                let event = if !released_tc && was_waiting && !room.waiting {
                     SyncEventKind::Resumed
                 } else {
                     SyncEventKind::Members
@@ -2786,7 +2857,10 @@ mod tests {
                 file_index: Some(2),
             },
             SyncClientMsg::Buffering { position_sec: 45.0 },
-            SyncClientMsg::Play { position_sec: 45.0 },
+            SyncClientMsg::Play {
+                position_sec: 45.0,
+                source: Some("toggle".into()),
+            },
             SyncClientMsg::Pause { position_sec: 46.2 },
             SyncClientMsg::Seek { position_sec: 300.0 },
             SyncClientMsg::Rate {
@@ -3179,7 +3253,17 @@ mod tests {
         hub.handle_ws_msg(key, "a", conn_a, SyncClientMsg::Pause { position_sec: 1800.0 }, None, t);
         let _ = rx_a.try_recv();
         t += 5_000;
-        hub.handle_ws_msg(key, "a", conn_a, SyncClientMsg::Play { position_sec: 1800.0 }, None, t);
+        hub.handle_ws_msg(
+            key,
+            "a",
+            conn_a,
+            SyncClientMsg::Play {
+                position_sec: 1800.0,
+                source: None,
+            },
+            None,
+            t,
+        );
         match rx_a.try_recv().unwrap() {
             SyncServerMsg::State(st) => {
                 assert!(!st.paused);
@@ -3217,7 +3301,17 @@ mod tests {
         hub.handle_ws_msg(key, "a", conn_a, SyncClientMsg::Pause { position_sec: 1801.0 }, None, t);
         let _ = rx_a.try_recv();
         t += 1_000;
-        hub.handle_ws_msg(key, "a", conn_a, SyncClientMsg::Play { position_sec: 1801.0 }, None, t);
+        hub.handle_ws_msg(
+            key,
+            "a",
+            conn_a,
+            SyncClientMsg::Play {
+                position_sec: 1801.0,
+                source: None,
+            },
+            None,
+            t,
+        );
         let _ = rx_a.try_recv();
         t += PLAY_BARRIER_TIMEOUT_MS;
         hub.sweep(t);
@@ -4107,6 +4201,7 @@ mod tests {
                 rtt_ms: Some(6),
                 buffered_sec: Some(25.0),
                 transcoded: Some(false),
+                reason: None,
             },
             None,
             t,
@@ -4143,6 +4238,7 @@ mod tests {
                 rtt_ms: Some(320),
                 buffered_sec: Some(10.0),
                 transcoded: Some(true),
+                reason: None,
             },
             None,
             t + 1_500,
@@ -4298,7 +4394,10 @@ mod tests {
             key,
             "guest",
             conn_g,
-            SyncClientMsg::Play { position_sec: 417.0 },
+            SyncClientMsg::Play {
+                position_sec: 417.0,
+                source: None,
+            },
             None,
             t + 2_000,
         );
@@ -4543,6 +4642,7 @@ mod tests {
                 rtt_ms: Some(10),
                 buffered_sec: Some(5.0),
                 transcoded: Some(true),
+                reason: None,
             },
             None,
             t + 200,
@@ -4557,6 +4657,7 @@ mod tests {
                 rtt_ms: Some(10),
                 buffered_sec: Some(5.0),
                 transcoded: Some(false),
+                reason: None,
             },
             None,
             t + 300,
@@ -4639,5 +4740,205 @@ mod tests {
         let guest = room.members.iter().find(|m| m.client_id == "party-b").unwrap();
         assert!(guest.backgrounded);
         assert!(guest.waiting_since_ms.is_none());
+    }
+
+    #[test]
+    fn play_command_clears_backgrounded_state() {
+        let hub = SyncHub::new();
+        let t = SyncHub::now_ms();
+        let mut host_req = join_req("n1", "Приложение, Windows");
+        host_req.native = true;
+        hub.try_join_in_memory(1, &host_req, &[], None, t).unwrap();
+        let (tx_h, _rx_h) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let c_h = SyncTicketClaims {
+            uid: 1,
+            party_host: None,
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "n1".into(),
+            exp: i64::MAX,
+        };
+        let (key, conn_h, _) = hub.attach_ws(&c_h, tx_h, t).unwrap();
+        let _ = hub.handle_ws_msg(
+            key,
+            "n1",
+            conn_h,
+            SyncClientMsg::Pause { position_sec: 120.0 },
+            None,
+            t + 100,
+        );
+        let _ = hub.handle_ws_msg(
+            key,
+            "n1",
+            conn_h,
+            SyncClientMsg::Background {
+                backgrounded: true,
+                position_sec: 120.0,
+            },
+            None,
+            t + 200,
+        );
+        let _ = hub.handle_ws_msg(
+            key,
+            "n1",
+            conn_h,
+            SyncClientMsg::Play {
+                position_sec: 120.0,
+                source: None,
+            },
+            None,
+            t + 300,
+        );
+        let rooms = hub.rooms.lock().unwrap();
+        let room = rooms.get(&key).unwrap().lock().unwrap();
+        let host = room.members.iter().find(|m| m.client_id == "n1").unwrap();
+        assert!(!host.backgrounded);
+    }
+
+    #[test]
+    fn native_members_return_to_direct_when_browser_leaves_or_peer_recovers() {
+        let hub = SyncHub::new();
+        let t = SyncHub::now_ms();
+        let mut host_req = join_req("win", "Приложение, Windows");
+        host_req.native = true;
+        hub.try_join_in_memory(1, &host_req, &[], None, t).unwrap();
+        let (tx_w, _rx_w) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let c_w = SyncTicketClaims {
+            uid: 1,
+            party_host: None,
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "win".into(),
+            exp: i64::MAX,
+        };
+        let (key, conn_w, _) = hub.attach_ws(&c_w, tx_w, t).unwrap();
+        let _ = hub.handle_ws_msg(
+            key,
+            "win",
+            conn_w,
+            SyncClientMsg::Ready {
+                position_sec: 50.0,
+                duration_sec: Some(3600.0),
+                file_index: Some(0),
+            },
+            None,
+            t,
+        );
+        let party = hub.watch_parties().pop().unwrap();
+        hub.join_party(
+            2,
+            &kino_core::WatchPartyJoin {
+                target: party.target.clone(),
+                client_id: "android".into(),
+                device: "Приложение, Android".into(),
+                native: true,
+            },
+            t + 100,
+        )
+        .unwrap();
+        let (tx_a, _rx_a) = mpsc::channel(WS_OUTBOUND_CAPACITY);
+        let c_a = SyncTicketClaims {
+            uid: 2,
+            party_host: Some(1),
+            kind: MediaKind::Movie,
+            tmdb_id: 603,
+            cid: "android".into(),
+            exp: i64::MAX,
+        };
+        let (_, conn_a, _) = hub.attach_ws(&c_a, tx_a, t + 100).unwrap();
+
+        // Android hits a transient error and falls back to transcoding -> room switches to shared stream.
+        let _ = hub.handle_ws_msg(
+            key,
+            "android",
+            conn_a,
+            SyncClientMsg::Telemetry {
+                rtt_ms: Some(25),
+                buffered_sec: Some(0.0),
+                transcoded: Some(true),
+                reason: Some("native_open_error".into()),
+            },
+            None,
+            t + 200,
+        );
+        // Windows follows the room onto the shared stream and reports transcoded=true without a local failure reason.
+        let _ = hub.handle_ws_msg(
+            key,
+            "win",
+            conn_w,
+            SyncClientMsg::Telemetry {
+                rtt_ms: Some(5),
+                buffered_sec: Some(10.0),
+                transcoded: Some(true),
+                reason: None,
+            },
+            None,
+            t + 300,
+        );
+        {
+            let rooms = hub.rooms.lock().unwrap();
+            let room = rooms.get(&key).unwrap().lock().unwrap();
+            assert!(room.requires_shared_transcode());
+            assert!(
+                room.members
+                    .iter()
+                    .find(|m| m.client_id == "win")
+                    .unwrap()
+                    .forced_by_room
+            );
+        }
+
+        // Android recovers back to direct playback -> room exits shared transcode and releases Windows.
+        let _ = hub.handle_ws_msg(
+            key,
+            "android",
+            conn_a,
+            SyncClientMsg::Telemetry {
+                rtt_ms: Some(20),
+                buffered_sec: Some(10.0),
+                transcoded: Some(false),
+                reason: None,
+            },
+            None,
+            t + 400,
+        );
+        {
+            let rooms = hub.rooms.lock().unwrap();
+            let room = rooms.get(&key).unwrap().lock().unwrap();
+            assert!(!room.requires_shared_transcode());
+            assert!(!room.members.iter().any(|m| m.transcoded));
+            assert!(!room.members.iter().any(|m| m.forced_by_room));
+        }
+
+        // Browser joins, forcing both native apps to shared stream, then leaves -> native apps return to direct.
+        hub.join_party(
+            3,
+            &kino_core::WatchPartyJoin {
+                target: party.target,
+                client_id: "browser".into(),
+                device: "Браузер".into(),
+                native: false,
+            },
+            t + 500,
+        )
+        .unwrap();
+        let _ = hub.handle_ws_msg(
+            key,
+            "win",
+            conn_w,
+            SyncClientMsg::Telemetry {
+                rtt_ms: Some(5),
+                buffered_sec: Some(10.0),
+                transcoded: Some(true),
+                reason: None,
+            },
+            None,
+            t + 600,
+        );
+        let _ = hub.remove_member(key, "browser", None, t + 700);
+        let rooms = hub.rooms.lock().unwrap();
+        let room = rooms.get(&key).unwrap().lock().unwrap();
+        assert!(!room.requires_shared_transcode());
+        assert!(!room.members.iter().any(|m| m.transcoded));
     }
 }

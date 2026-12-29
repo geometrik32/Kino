@@ -116,8 +116,10 @@ pub struct PlayerState {
     pub menu: Option<PlayerMenu>,
     /// "S02E07", when there is a next episode.
     pub next: Option<String>,
-    /// Re-encoded on the server (shown as a small note).
+    /// Re-encoded or remuxed on the server (shown as a small note).
     pub transcoded: bool,
+    /// True when the server copies the video track untouched (remuxing container/audio only).
+    pub remux_only: bool,
     /// Video renders natively behind a transparent WebView (e.g. Android ExoPlayer TextureView).
     pub native_video: bool,
     /// Played from the server's disk.
@@ -202,6 +204,7 @@ impl Default for PlayerState {
             menu: None,
             next: None,
             transcoded: false,
+            remux_only: false,
             native_video: false,
             preloaded: false,
             controls: false,
@@ -933,7 +936,12 @@ pub fn PlayerView(
                                 span { "{s.release}" }
                                 if let Some(rw) = &s.rewatch_label { span { class: "tag acc", "{rw}" } }
                                 if s.preloaded { span { class: "tag srv", "Скачан" } }
-                                if s.transcoded { span { class: "tag warn", "перекодируется" } }
+                                if s.transcoded {
+                                    span {
+                                        class: if s.remux_only { "tag srv" } else { "tag warn" },
+                                        if s.remux_only { "общий поток" } else { "перекодируется" }
+                                    }
+                                }
                             }
                         }
                     }

@@ -435,9 +435,7 @@ fn transcode_args_base(
             "-f",
             "mp4",
             "-movflags",
-            "empty_moov+default_base_moof",
-            "-frag_duration",
-            "1000000",
+            "empty_moov+default_base_moof+frag_keyframe",
         ]
         .map(String::from),
     );
@@ -531,8 +529,8 @@ mod tests {
         assert!(a.contains("-map 0:a:1?"));
         assert!(a.contains("h264_qsv"));
         assert!(a.contains("-dn"));
-        assert!(a.contains("-movflags empty_moov+default_base_moof -frag_duration 1000000"));
-        assert!(!a.contains("frag_keyframe"));
+        assert!(a.contains("-movflags empty_moov+default_base_moof+frag_keyframe"));
+        assert!(!a.contains("-frag_duration"));
         let a = transcode_args("f.mkv", 600, 0, true, HwAccel::Vaapi).join(" ");
         assert!(a.contains("-noaccurate_seek -ss 600 -i f.mkv"));
         assert!(a.contains("-c:v copy"));

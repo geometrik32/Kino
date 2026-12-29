@@ -21,6 +21,14 @@ use crate::{
 
 /// Keep paused transcoded streams alive up to 8 minutes before forcing a clean reload.
 const TRANSCODE_PAUSE_RELOAD_MS: i64 = 480_000;
+/// Reload transcoded/shared streams after 1 minute in background so Play resumes cleanly.
+const TRANSCODE_BACKGROUND_RELOAD_MS: i64 = 60_000;
+/// Ignore spurious OS/WebView `pause` events fired right after Play while playback starts.
+const EXTERNAL_PAUSE_GRACE_MS: i64 = 2_500;
+/// Ignore spurious OS/WebView `play` events fired while hidden or right after returning from background.
+const EXTERNAL_PLAY_BG_GRACE_MS: i64 = 5_000;
+/// Number of quick retries for transient early native open errors before falling back to the server stream.
+const MAX_NATIVE_EARLY_RETRIES: u32 = 2;
 
 /// What to play.
 #[derive(Debug, Clone, PartialEq)]
@@ -520,8 +528,43 @@ enum StreamCheckOutcome {
     CheckFailed,
 }
 
+fn should_ignore_external_pause(now_ms: i64, last_play_cmd_ms: i64, waiting: bool, tab_hidden: bool) -> bool {
+    tab_hidden || waiting || (last_play_cmd_ms > 0 && now_ms - last_play_cmd_ms < EXTERNAL_PAUSE_GRACE_MS)
+}
+
+fn should_ignore_external_play(
+    now_ms: i64,
+    last_visible_ms: i64,
+    tab_hidden: bool,
+    native_video: bool,
+    in_party: bool,
+) -> bool {
+    tab_hidden
+        || (!native_video && in_party)
+        || (last_visible_ms > 0 && now_ms - last_visible_ms < EXTERNAL_PLAY_BG_GRACE_MS)
+}
+
+fn should_retry_native_on_error(
+    native_video: bool,
+    err_kind: VideoErrorKind,
+    already_played: bool,
+    auto_reloads: u32,
+    early_retries: u32,
+) -> bool {
+    if !native_video {
+        return false;
+    }
+    if already_played {
+        auto_reloads < 3
+    } else {
+        !matches!(err_kind, VideoErrorKind::NotSupported | VideoErrorKind::Decode)
+            && early_retries < MAX_NATIVE_EARLY_RETRIES
+    }
+}
+
 fn status_on_open(
     transcode: bool,
+    remux_only: bool,
     at_sec: f64,
     preloaded: bool,
     force_reload: bool,
@@ -531,6 +574,8 @@ fn status_on_open(
     if force_reload && attempt > 0 {
         return if transcode && preloaded {
             format!("Поток прервался — переподключаемся к файлу на сервере (попытка {attempt} из {max_attempts})…")
+        } else if transcode && remux_only {
+            format!("Поток прервался — переподключаем общий поток (попытка {attempt} из {max_attempts})…")
         } else if transcode {
             format!("Поток прервался — перезапускаем перекодирование (попытка {attempt} из {max_attempts})…")
         } else if preloaded {
@@ -539,7 +584,13 @@ fn status_on_open(
             format!("Поток прервался — переподключаемся к раздаче (попытка {attempt} из {max_attempts})…")
         };
     }
-    if transcode {
+    if transcode && remux_only {
+        if at_sec >= 1.0 {
+            "Готовим общий поток с нужной минуты…".into()
+        } else {
+            "Запускаем общий поток…".into()
+        }
+    } else if transcode {
         if at_sec >= 1.0 {
             "Готовим видео с нужной минуты (перекодирование)…".into()
         } else {
@@ -552,9 +603,17 @@ fn status_on_open(
     }
 }
 
-fn buffering_status_text(stalled_event: bool, already_played: bool, preloaded: bool, transcoded: bool) -> &'static str {
+fn buffering_status_text(
+    stalled_event: bool,
+    already_played: bool,
+    preloaded: bool,
+    transcoded: bool,
+    remux_only: bool,
+) -> &'static str {
     if !already_played {
-        return if transcoded {
+        return if transcoded && remux_only {
+            "Запускаем общий поток…"
+        } else if transcoded {
             "Запускаем перекодирование видео…"
         } else if preloaded {
             "Открываем скачанный файл с сервера…"
@@ -562,7 +621,13 @@ fn buffering_status_text(stalled_event: bool, already_played: bool, preloaded: b
             "Запускаем видеопоток с раздачи…"
         };
     }
-    if transcoded && preloaded {
+    if transcoded && remux_only {
+        if preloaded {
+            "Ждём кадры: сервер отдаёт общий поток…"
+        } else {
+            "Подгружаем общий поток с раздачи…"
+        }
+    } else if transcoded && preloaded {
         "Ждём кадры: сервер перекодирует скачанный файл…"
     } else if transcoded {
         "Подгружаем видео: сервер перекодирует поток с раздачи…"
@@ -575,8 +640,10 @@ fn buffering_status_text(stalled_event: bool, already_played: bool, preloaded: b
     }
 }
 
-fn seek_status_text(preloaded: bool, transcoded: bool) -> &'static str {
-    if transcoded {
+fn seek_status_text(preloaded: bool, transcoded: bool, remux_only: bool) -> &'static str {
+    if transcoded && remux_only {
+        "Перематываем и готовим общий поток…"
+    } else if transcoded {
         "Перематываем и готовим видео (перекодирование)…"
     } else if preloaded {
         "Перематываем видео с сервера…"
@@ -585,15 +652,36 @@ fn seek_status_text(preloaded: bool, transcoded: bool) -> &'static str {
     }
 }
 
-fn freeze_wait_status_text(seeking: bool, preloaded: bool, transcoded: bool, stuck_secs: u64) -> String {
+fn freeze_wait_status_text(
+    seeking: bool,
+    already_played: bool,
+    preloaded: bool,
+    transcoded: bool,
+    remux_only: bool,
+    stuck_secs: u64,
+) -> String {
     if seeking {
-        if transcoded {
+        if transcoded && remux_only {
+            format!("Перематываем и готовим общий поток ({stuck_secs} с)…")
+        } else if transcoded {
             format!("Перематываем и перекодируем видео ({stuck_secs} с)…")
         } else if preloaded {
             format!("Перематываем видео с сервера ({stuck_secs} с)…")
         } else {
             format!("Перематываем и ждём данные с раздачи ({stuck_secs} с)…")
         }
+    } else if !already_played {
+        if transcoded && remux_only {
+            format!("Запускаем видео — ждём общий поток ({stuck_secs} с)…")
+        } else if transcoded {
+            format!("Запускаем видео — ждём перекодирование ({stuck_secs} с)…")
+        } else if preloaded {
+            format!("Запускаем видео — ждём данные с сервера ({stuck_secs} с)…")
+        } else {
+            format!("Запускаем видео — ждём первые данные с раздачи ({stuck_secs} с)…")
+        }
+    } else if transcoded && remux_only {
+        format!("Видео остановилось — ждём общий поток ({stuck_secs} с)…")
     } else if transcoded {
         format!("Видео остановилось — ждём перекодирование ({stuck_secs} с)…")
     } else if preloaded {
@@ -1040,9 +1128,14 @@ pub fn Player(
         }
     };
     let mut paused_since_ms = use_signal(|| None::<i64>);
+    let mut backgrounded_at_ms = use_signal(|| None::<i64>);
+    let mut last_visible_ms = use_signal(|| 0_i64);
+    let mut last_play_cmd_ms = use_signal(|| 0_i64);
     let mut last_advance = use_signal(|| (0.0_f64, 0_i64));
     let mut tab_hidden = use_signal(|| false);
     let mut auto_reloads = use_signal(|| 0_u32);
+    let mut native_open_retries = use_signal(|| 0_u32);
+    let mut last_fallback_reason = use_signal(|| None::<String>);
     let mut raw_releases_cache = use_signal(|| None::<(i32, Vec<ReleaseOption>)>);
     let mut player_preloads = use_signal(Vec::<PreloadItem>::new);
     let mut prompted_hashes = use_signal(Vec::<String>::new);
@@ -1379,8 +1472,10 @@ pub fn Player(
         last_advance.set((effective_at, platform::now_ms()));
         awaiting_ready.set(true);
         canplay_seen.set(false);
+        let remux_only = transcode && i.copy_video;
         let status = status_on_open(
             transcode,
+            remux_only,
             at,
             i.preloaded,
             force_reload,
@@ -1469,6 +1564,7 @@ pub fn Player(
             s.src = src;
             s.native_video = native;
             s.transcoded = transcode;
+            s.remux_only = remux_only;
             s.position = effective_at;
             s.waiting = true;
             s.status = Some(status);
@@ -2090,6 +2186,8 @@ pub fn Player(
                 seeking_target.set(None);
                 info.set(None);
                 force_transcode.set(false);
+                native_open_retries.set(0);
+                last_fallback_reason.set(None);
                 ui.with_mut(|s| {
                     s.subtitles_src = None;
                     s.error = None;
@@ -2436,6 +2534,7 @@ pub fn Player(
                                                     rtt_ms,
                                                     buffered_sec,
                                                     transcoded: Some(ui.peek().transcoded),
+                                                    reason: last_fallback_reason.peek().clone(),
                                                 });
                                             }
                                             SyncServerMsg::RoomClosed { reason } => {
@@ -2523,7 +2622,6 @@ pub fn Player(
                                                     && info.peek().is_some()
                                                     && !connecting();
                                                 let switch_back_native = !want_shared_tc
-                                                    && st.members.len() <= 1
                                                     && ui.peek().transcoded
                                                     && platform::video::supports_native()
                                                     && !force_transcode()
@@ -2678,10 +2776,12 @@ pub fn Player(
                                                                         && play_gen() == expected_gen
                                                                         && !*desired_paused.peek()
                                                                     {
+                                                                        last_play_cmd_ms.set(platform::now_ms());
                                                                         attempt_play(expected_gen, false);
                                                                     }
                                                                 });
                                                             } else {
+                                                                last_play_cmd_ms.set(platform::now_ms());
                                                                 attempt_play(expected_gen, false);
                                                             }
                                                         }
@@ -3209,8 +3309,14 @@ pub fn Player(
                                 let stuck_ms = now_ms - prev_ms;
                                 let stuck_secs = (stuck_ms / 1000).max(1) as u64;
                                 if stuck_ms >= 2_500 && !ui.peek().paused {
-                                    let wait_msg =
-                                        freeze_wait_status_text(is_seeking, preloaded, is_transcoded, stuck_secs);
+                                    let wait_msg = freeze_wait_status_text(
+                                        is_seeking,
+                                        played(),
+                                        preloaded,
+                                        is_transcoded,
+                                        ui.peek().remux_only,
+                                        stuck_secs,
+                                    );
                                     ui.with_mut(|s| {
                                         s.waiting = true;
                                         s.status = Some(wait_msg);
@@ -3393,6 +3499,7 @@ pub fn Player(
                 rtt_ms: clock.peek().last_rtt_ms,
                 buffered_sec,
                 transcoded: Some(ui.peek().transcoded),
+                reason: last_fallback_reason.peek().clone(),
             });
             sync::send(&SyncClientMsg::Report {
                 position_sec: local_pos,
@@ -3814,6 +3921,15 @@ pub fn Player(
             if is_paused_now {
                 let now_ms = platform::now_ms();
                 let paused_ms = paused_since_ms().map_or(0, |t| now_ms - t);
+                let bg_ms = backgrounded_at_ms().map_or(0, |t| now_ms - t);
+                let was_hidden = tab_hidden();
+                let server_thinks_bg = st_opt.as_ref().is_some_and(|st| {
+                    let cid = ui.peek().sync_client_id.clone();
+                    st.members.iter().any(|m| m.client_id == cid && m.backgrounded)
+                });
+                tab_hidden.set(false);
+                backgrounded_at_ms.set(None);
+                last_play_cmd_ms.set(now_ms);
                 pause_catchup_gen.with_mut(|g| *g += 1);
                 pause_catchup_target.set(None);
                 desired_paused.set(false);
@@ -3825,8 +3941,17 @@ pub fn Player(
                         s.paused = false;
                     }
                 });
+                if was_hidden || server_thinks_bg {
+                    sync::send(&SyncClientMsg::Background {
+                        backgrounded: false,
+                        position_sec: cur_pos,
+                    });
+                }
                 if st_opt.as_ref().is_none_or(|st| st.paused || st.waiting) {
-                    sync::send(&SyncClientMsg::Play { position_sec: cur_pos });
+                    sync::send(&SyncClientMsg::Play {
+                        position_sec: cur_pos,
+                        source: Some("toggle".into()),
+                    });
                 }
                 if !waiting_peer {
                     let sync_expected = st_opt
@@ -3838,6 +3963,7 @@ pub fn Player(
                     let need_transcode_reload = ui.peek().transcoded
                         && (v.ended()
                             || paused_ms >= TRANSCODE_PAUSE_RELOAD_MS
+                            || bg_ms >= TRANSCODE_BACKGROUND_RELOAD_MS
                             || (!hls_can_align_locally
                                 && sync_expected.is_some_and(|exp| (cur_pos - exp).abs() > 2.0)));
                     if need_transcode_reload {
@@ -3904,7 +4030,7 @@ pub fn Player(
             }
         } else if let Some(v) = video() {
             if !s.native_video && v.ready_state() < 1 {
-                let msg = seek_status_text(s.preloaded, s.transcoded);
+                let msg = seek_status_text(s.preloaded, s.transcoded, s.remux_only);
                 pending_seek.set(Some(at));
                 ui.with_mut(|s| {
                     s.position = at;
@@ -3913,7 +4039,7 @@ pub fn Player(
                 });
                 sync::set_playback_state(at, ui.peek().duration, played());
             } else if (v.current_time() - at).abs() > 0.25 {
-                let msg = seek_status_text(s.preloaded, s.transcoded);
+                let msg = seek_status_text(s.preloaded, s.transcoded, s.remux_only);
                 stall_secs.set(0);
                 awaiting_ready.set(true);
                 canplay_seen.set(false);
@@ -4116,7 +4242,13 @@ pub fn Player(
                         ui.with_mut(|s| {
                             s.waiting = true;
                             if s.status.is_none() {
-                                let msg = buffering_status_text(true, already_played, s.preloaded, s.transcoded);
+                                let msg = buffering_status_text(
+                                    true,
+                                    already_played,
+                                    s.preloaded,
+                                    s.transcoded,
+                                    s.remux_only,
+                                );
                                 s.status = Some(msg.into());
                             }
                         });
@@ -4127,7 +4259,8 @@ pub fn Player(
                     ui.with_mut(|s| {
                         s.waiting = true;
                         if s.status.is_none() {
-                            let msg = buffering_status_text(false, already_played, s.preloaded, s.transcoded);
+                            let msg =
+                                buffering_status_text(false, already_played, s.preloaded, s.transcoded, s.remux_only);
                             s.status = Some(msg.into());
                         }
                     });
@@ -4159,6 +4292,7 @@ pub fn Player(
                     }
                     last_advance.set((offset() + v.current_time(), platform::now_ms()));
                     played.set(true);
+                    native_open_retries.set(0);
                     canplay_seen.set(true);
                     arm_seeking_target(None);
                     pending_seek.set(None);
@@ -4175,10 +4309,24 @@ pub fn Player(
                             return;
                         }
                         if sync_state.peek().as_ref().is_some_and(|st| st.paused) {
+                            let now_ms = platform::now_ms();
+                            let in_party = sync_state.peek().as_ref().is_some_and(|st| st.members.len() > 1);
+                            if should_ignore_external_play(
+                                now_ms,
+                                last_visible_ms(),
+                                tab_hidden(),
+                                ui.peek().native_video,
+                                in_party,
+                            ) {
+                                pause_video();
+                                ui.with_mut(|s| s.paused = true);
+                                return;
+                            }
                             // External play trigger (e.g. MediaSession / headphone button).
                             desired_paused.set(false);
                             sync::send(&SyncClientMsg::Play {
                                 position_sec: offset() + v.current_time(),
+                                source: Some("media_event".into()),
                             });
                         }
                     }
@@ -4217,7 +4365,15 @@ pub fn Player(
                         attempt_play(play_gen(), false);
                         return;
                     }
-                    if !v.paused() || platform::now_ms() - last_prog_pause_ms() < 600 {
+                    if !v.paused()
+                        || platform::now_ms() - last_prog_pause_ms() < 600
+                        || should_ignore_external_pause(
+                            platform::now_ms(),
+                            last_play_cmd_ms(),
+                            ui.peek().waiting,
+                            tab_hidden(),
+                        )
+                    {
                         return;
                     }
                     // External pause trigger (e.g. MediaSession / headphone disconnect).
@@ -4289,24 +4445,81 @@ pub fn Player(
                         return;
                     }
                     if !s.transcoded {
-                        if s.native_video && played() && auto_reloads() < 3 {
-                            // Native player already decoded frames earlier (codec is supported);
-                            // recover from dropped idle/post-background HTTP stream natively without forcing transcode.
-                            auto_reloads.set(auto_reloads() + 1);
-                            last_advance.set((s.position, platform::now_ms()));
-                            open_source(s.position, true);
+                        let already_played = played();
+                        if should_retry_native_on_error(
+                            s.native_video,
+                            err_kind,
+                            already_played,
+                            auto_reloads(),
+                            native_open_retries(),
+                        ) {
+                            if already_played {
+                                // Native player already decoded frames earlier (codec is supported);
+                                // recover from dropped idle/post-background HTTP stream natively without forcing transcode.
+                                auto_reloads.set(auto_reloads() + 1);
+                                last_advance.set((s.position, platform::now_ms()));
+                                open_source(s.position, true);
+                            } else {
+                                // Transient early error while opening the direct stream: retry briefly
+                                // before escalating the entire Watch Party room to server streaming.
+                                let attempt = native_open_retries() + 1;
+                                native_open_retries.set(attempt);
+                                let expected_gen = play_gen();
+                                let retry_pos = s.position;
+                                ui.with_mut(|st| {
+                                    st.waiting = true;
+                                    st.status = Some(format!(
+                                        "Повторяем подключение к прямому потоку (попытка {attempt} из {MAX_NATIVE_EARLY_RETRIES})…"
+                                    ));
+                                });
+                                spawn(async move {
+                                    platform::sleep(600 * attempt).await;
+                                    if !closing()
+                                        && play_gen() == expected_gen
+                                        && ui.peek().native_video
+                                        && !ui.peek().transcoded
+                                    {
+                                        last_advance.set((retry_pos, platform::now_ms()));
+                                        open_source(retry_pos, true);
+                                    }
+                                });
+                            }
                         } else {
-                            // The client could not decode the file: let the server re-encode it.
-                            let fallback_msg = match err_kind {
-                                VideoErrorKind::Decode => {
-                                    "Сбой декодирования на устройстве — включаем перекодирование…"
+                            // The client could not decode or open the file after retries: let the server handle it.
+                            let reason = format!(
+                                "native_fallback:{err_kind:?}:played={already_played}:retries={}",
+                                native_open_retries()
+                            );
+                            let remux_only = info.peek().as_ref().is_some_and(|i| i.copy_video);
+                            let fallback_msg = if remux_only {
+                                match err_kind {
+                                    VideoErrorKind::Decode => {
+                                        "Сбой декодирования на устройстве — переключаем на общий поток…"
+                                    }
+                                    VideoErrorKind::NotSupported => {
+                                        "Устройство не поддерживает формат видео — переключаем на общий поток…"
+                                    }
+                                    _ => "Не удалось открыть прямой поток — переключаем на общий поток…",
                                 }
-                                VideoErrorKind::NotSupported => {
-                                    "Устройство не поддерживает формат видео — включаем перекодирование…"
+                            } else {
+                                match err_kind {
+                                    VideoErrorKind::Decode => {
+                                        "Сбой декодирования на устройстве — включаем перекодирование…"
+                                    }
+                                    VideoErrorKind::NotSupported => {
+                                        "Устройство не поддерживает формат видео — включаем перекодирование…"
+                                    }
+                                    _ => "Не удалось открыть прямой поток — пробуем перекодирование…",
                                 }
-                                _ => "Не удалось открыть прямой поток — пробуем перекодирование…",
                             };
+                            last_fallback_reason.set(Some(reason.clone()));
                             force_transcode.set(true);
+                            sync::send(&SyncClientMsg::Telemetry {
+                                rtt_ms: clock.peek().last_rtt_ms,
+                                buffered_sec: None,
+                                transcoded: Some(true),
+                                reason: Some(reason),
+                            });
                             load_source(s.position);
                             ui.with_mut(|st| st.status = Some(fallback_msg.into()));
                         }
@@ -4796,6 +5009,9 @@ pub fn Player(
                     match state.as_str() {
                         "hidden" => {
                             tab_hidden.set(true);
+                            if backgrounded_at_ms().is_none() {
+                                backgrounded_at_ms.set(Some(platform::now_ms()));
+                            }
                             if info.peek().is_some() && !connecting() {
                                 let pos = pending_seek.peek().or(*seeking_target.peek()).unwrap_or_else(|| {
                                     if awaiting_ready() {
@@ -4837,10 +5053,13 @@ pub fn Player(
                             }
                         }
                         "visible" => {
+                            let now_ms = platform::now_ms();
+                            let bg_ms = backgrounded_at_ms().map_or(0, |t| now_ms - t);
                             tab_hidden.set(false);
+                            backgrounded_at_ms.set(None);
+                            last_visible_ms.set(now_ms);
                             stall_secs.set(0);
                             auto_reloads.set(0);
-                            let now_ms = platform::now_ms();
                             let pos_ready = info.peek().is_some()
                                 && !connecting()
                                 && !awaiting_ready()
@@ -4875,6 +5094,7 @@ pub fn Player(
                                             && sync_expected.is_some_and(|exp| v.buffered_contains(exp));
                                         if ui.peek().transcoded
                                             && (v.ended()
+                                                || bg_ms >= TRANSCODE_BACKGROUND_RELOAD_MS
                                                 || (!hls_vis_buffered
                                                     && sync_expected.is_some_and(|exp| (cur_t - exp).abs() > 8.0)))
                                         {
@@ -5480,7 +5700,10 @@ pub fn Player(
                     });
                 }
                 sync::send(&SyncClientMsg::Seek { position_sec: rewind_at });
-                sync::send(&SyncClientMsg::Play { position_sec: rewind_at });
+                sync::send(&SyncClientMsg::Play {
+                    position_sec: rewind_at,
+                    source: Some("disk_switch".into()),
+                });
                 let my_gen = play_gen() + 1;
                 play_gen.set(my_gen);
                 switch_fetch(cur_s, cur_e, target_rel, rewind_at, my_gen);
@@ -5778,6 +6001,7 @@ mod tests {
             next: Some((1, 3)),
             preloaded,
             native: false,
+            copy_video: false,
             stream_start_at: None,
             segments: Vec::new(),
         }
@@ -6041,14 +6265,16 @@ mod tests {
 
     #[test]
     fn informative_status_and_error_messages() {
-        assert!(status_on_open(true, 120.0, false, true, 1, 2).contains("попытка 1 из 2"));
-        assert!(status_on_open(false, 0.0, true, false, 0, 2).contains("скачанный файл"));
-        assert!(status_on_open(false, 0.0, false, false, 0, 2).contains("прямой видеопоток"));
+        assert!(status_on_open(true, false, 120.0, false, true, 1, 2).contains("попытка 1 из 2"));
+        assert!(status_on_open(true, true, 120.0, false, false, 0, 2).contains("общий поток"));
+        assert!(status_on_open(false, false, 0.0, true, false, 0, 2).contains("скачанный файл"));
+        assert!(status_on_open(false, false, 0.0, false, false, 0, 2).contains("прямой видеопоток"));
 
-        assert!(buffering_status_text(true, true, false, false).contains("остановилась"));
-        assert!(buffering_status_text(false, true, true, false).contains("с сервера"));
-        assert!(buffering_status_text(false, true, false, true).contains("перекодирует"));
-        assert!(buffering_status_text(false, true, false, false).contains("Буфер опустел"));
+        assert!(buffering_status_text(true, true, false, false, false).contains("остановилась"));
+        assert!(buffering_status_text(false, true, true, false, false).contains("с сервера"));
+        assert!(buffering_status_text(false, true, false, true, false).contains("перекодирует"));
+        assert!(buffering_status_text(false, true, false, true, true).contains("общий поток"));
+        assert!(buffering_status_text(false, true, false, false, false).contains("Буфер опустел"));
 
         let no_seed = kino_core::StreamProgress {
             phase: StreamPhase::Connecting,
@@ -6083,18 +6309,75 @@ mod tests {
         assert!(freeze_msg.contains("2 попыток"));
         assert!(freeze_msg.contains("сервере"));
 
-        assert!(seek_status_text(false, false).contains("разд"));
-        assert!(seek_status_text(true, false).contains("сервера"));
-        assert!(seek_status_text(false, true).contains("перекодирование"));
+        assert!(seek_status_text(false, false, false).contains("разд"));
+        assert!(seek_status_text(true, false, false).contains("сервера"));
+        assert!(seek_status_text(false, true, false).contains("перекодирование"));
+        assert!(seek_status_text(false, true, true).contains("общий поток"));
 
-        let native_seek = freeze_wait_status_text(true, false, false, 5);
+        let native_seek = freeze_wait_status_text(true, true, false, false, false, 5);
         assert!(native_seek.contains("Перематываем"));
         assert!(native_seek.contains("5 с"));
 
-        let native_stall = freeze_wait_status_text(false, true, false, 7);
+        let initial_wait = freeze_wait_status_text(false, false, false, false, false, 4);
+        assert!(initial_wait.contains("Запускаем"));
+        assert!(!initial_wait.contains("остановилось"));
+        assert!(initial_wait.contains("4 с"));
+
+        let initial_server = freeze_wait_status_text(false, false, true, false, false, 3);
+        assert!(initial_server.contains("Запускаем"));
+        assert!(initial_server.contains("сервера"));
+
+        let initial_transcode = freeze_wait_status_text(false, false, false, true, false, 6);
+        assert!(initial_transcode.contains("Запускаем"));
+        assert!(initial_transcode.contains("перекодирование"));
+
+        let initial_remux = freeze_wait_status_text(false, false, false, true, true, 6);
+        assert!(initial_remux.contains("общий поток"));
+        assert!(!initial_remux.contains("перекодирование"));
+
+        let native_stall = freeze_wait_status_text(false, true, true, false, false, 7);
         assert!(native_stall.contains("остановилось"));
         assert!(native_stall.contains("сервера"));
         assert!(native_stall.contains("7 с"));
+    }
+
+    #[test]
+    fn external_pause_and_native_early_retry_guards() {
+        assert!(should_ignore_external_pause(10_000, 9_200, false, false));
+        assert!(should_ignore_external_pause(10_000, 1_000, true, false));
+        assert!(should_ignore_external_pause(10_000, 1_000, false, true));
+        assert!(!should_ignore_external_pause(10_000, 5_000, false, false));
+
+        assert!(should_ignore_external_play(10_000, 0, true, true, false));
+        assert!(should_ignore_external_play(10_000, 7_000, false, true, false));
+        assert!(should_ignore_external_play(10_000, 0, false, false, true));
+        assert!(!should_ignore_external_play(10_000, 4_000, false, true, true));
+        assert!(!should_ignore_external_play(10_000, 4_000, false, false, false));
+
+        assert!(should_retry_native_on_error(true, VideoErrorKind::Unknown, false, 0, 0));
+        assert!(should_retry_native_on_error(true, VideoErrorKind::Network, false, 0, 1));
+        assert!(!should_retry_native_on_error(
+            true,
+            VideoErrorKind::Unknown,
+            false,
+            0,
+            2
+        ));
+        assert!(!should_retry_native_on_error(
+            true,
+            VideoErrorKind::NotSupported,
+            false,
+            0,
+            0
+        ));
+        assert!(should_retry_native_on_error(true, VideoErrorKind::Decode, true, 2, 0));
+        assert!(!should_retry_native_on_error(
+            false,
+            VideoErrorKind::Unknown,
+            false,
+            0,
+            0
+        ));
     }
 
     #[test]

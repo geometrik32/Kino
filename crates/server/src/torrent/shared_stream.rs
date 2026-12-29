@@ -39,6 +39,10 @@ const MAX_AHEAD_OF_ROOM_SECS: f64 = 24.0;
 const MIN_INITIAL_BUFFER_SECS: f64 = 10.0;
 /// Minimum duration of a grouped GOP `.m4s` segment before starting a new segment at the next keyframe.
 const MIN_SEGMENT_DURATION_SECS: f64 = 1.8;
+/// Safety cap: force-flush an open segment if a non-standard file lacks keyframe-aligned fragment boundaries.
+const MAX_SEGMENT_DURATION_SECS: f64 = 16.0;
+/// Safety cap: force-flush an open segment if it grows unusually large before the next keyframe boundary.
+const MAX_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
 /// Pause reading `ffmpeg` stdout once the write head is this far ahead of the slowest legacy continuous reader.
 const MAX_AHEAD_OF_READERS_BYTES: usize = 56 * 1024 * 1024;
 /// Liveness floor for legacy continuous readers: resume producing if the fastest healthy reader is close to starving.
@@ -129,6 +133,12 @@ impl SegmentBuilder {
 
     fn duration_sec(&self) -> f64 {
         (self.end_sec - self.start_sec).max(0.0)
+    }
+
+    fn should_flush(&self, next_is_keyframe: bool) -> bool {
+        (next_is_keyframe && self.duration_sec() >= MIN_SEGMENT_DURATION_SECS)
+            || self.duration_sec() >= MAX_SEGMENT_DURATION_SECS
+            || self.byte_len >= MAX_SEGMENT_BYTES
     }
 
     fn finish(self, seq: u64) -> BufferedSegment {
@@ -1075,6 +1085,7 @@ async fn run_producer(
                         sid = %sess.sid,
                         "stopping detached shared transcode session after grace period"
                     );
+                    sess.stop.store(true, Ordering::Relaxed);
                     break 'produce;
                 }
                 if !detached && readers == 0 {
@@ -1089,6 +1100,7 @@ async fn run_producer(
                             sid = %sess.sid,
                             "stopping idle shared transcode session with no active viewers"
                         );
+                        sess.stop.store(true, Ordering::Relaxed);
                         break 'produce;
                     }
                 }
@@ -1230,7 +1242,16 @@ async fn run_producer(
                     // Assemble complete keyframe-aligned `.m4s` segments sharing the exact same refcounted `Bytes`.
                     let mut seg_completed = false;
                     if let Some(ref mut cur) = active_seg {
-                        if is_keyframe && cur.duration_sec() >= MIN_SEGMENT_DURATION_SECS {
+                        if cur.should_flush(is_keyframe) {
+                            if !is_keyframe {
+                                tracing::warn!(
+                                    room_id = %sess.room_id,
+                                    sid = %sess.sid,
+                                    duration_sec = cur.duration_sec(),
+                                    byte_len = cur.byte_len,
+                                    "forcing shared HLS segment flush without keyframe boundary"
+                                );
+                            }
                             let finished = active_seg
                                 .replace(SegmentBuilder::new(
                                     moof_bytes.clone(),
@@ -1490,6 +1511,23 @@ mod tests {
         assert_eq!(&seg.flatten()[..], b"m0d0m1d1");
         assert!((seg.start_sec - 10.0).abs() < 1e-6);
         assert!((seg.end_sec - 12.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn segment_builder_force_flushes_on_duration_or_size_cap() {
+        let mut by_dur = SegmentBuilder::new(Bytes::from_static(b"m0"), Bytes::from_static(b"d0"), 0.0, 5.0);
+        assert!(!by_dur.should_flush(false));
+        assert!(by_dur.should_flush(true));
+        by_dur.push(
+            Bytes::from_static(b"m1"),
+            Bytes::from_static(b"d1"),
+            MAX_SEGMENT_DURATION_SECS,
+        );
+        assert!(by_dur.should_flush(false));
+
+        let big = Bytes::from(vec![0u8; MAX_SEGMENT_BYTES]);
+        let by_sz = SegmentBuilder::new(Bytes::from_static(b"m0"), big, 0.0, 1.0);
+        assert!(by_sz.should_flush(false));
     }
 
     #[test]

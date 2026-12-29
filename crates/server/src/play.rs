@@ -1255,6 +1255,7 @@ async fn play(
         next,
         preloaded,
         native: req.native,
+        copy_video: claims.v,
         stream_start_at,
         segments,
     }))

@@ -208,6 +208,9 @@ pub enum SyncClientMsg {
     },
     Play {
         position_sec: f64,
+        /// Optional diagnostic trigger source (e.g. "toggle", "media_event", "disk_switch").
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     Pause {
         position_sec: f64,
@@ -256,6 +259,9 @@ pub enum SyncClientMsg {
         buffered_sec: Option<f32>,
         #[serde(default)]
         transcoded: Option<bool>,
+        /// Optional diagnostic reason when a native client falls back to server transcoding.
+        #[serde(default)]
+        reason: Option<String>,
     },
     /// App/tab minimized to background or restored to foreground.
     Background {

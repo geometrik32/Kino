@@ -548,6 +548,10 @@ pub struct PlayInfo {
     /// Client requested native direct playback (MKV/HEVC/AC3/DTS without server transcoding).
     #[serde(default)]
     pub native: bool,
+    /// True when the server can copy the video track as-is (remuxing container/audio only)
+    /// without re-encoding video frames.
+    #[serde(default)]
+    pub copy_video: bool,
     /// Actual start timestamp (seconds) of a pre-transcoded ready segment when `-noaccurate_seek`
     /// snapped backward to an earlier keyframe, if known.
     #[serde(default)]
@@ -931,6 +935,7 @@ mod tests {
             next: None,
             preloaded: false,
             native: false,
+            copy_video: false,
             stream_start_at: None,
             segments: Vec::new(),
         };
