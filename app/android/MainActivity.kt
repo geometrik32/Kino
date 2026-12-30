@@ -81,6 +81,7 @@ class MainActivity : WryActivity() {
     @Volatile private var seekSeq: Long = 0L
     @Volatile private var currentPosSec: Double = 0.0
     @Volatile private var lastKnownPosMs: Long = 0L
+    @Volatile private var bufferedEndSec: Double = Double.NaN
     @Volatile private var durationSec: Double = Double.NaN
     @Volatile private var isPaused: Boolean = true
     @Volatile private var isBuffering: Boolean = false
@@ -505,7 +506,8 @@ class MainActivity : WryActivity() {
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(2_500, 30_000, 1_000, 2_000)
+            .setBufferDurationsMs(5_000, 60_000, 1_000, 2_000)
+            .setBackBuffer(10_000, true)
             .build()
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(false)
@@ -689,6 +691,7 @@ class MainActivity : WryActivity() {
             lastKnownPosMs
         }
         currentPosSec = posMs / 1000.0
+        bufferedEndSec = if (exo.isPlayingAd || exo.bufferedPosition < posMs) Double.NaN else exo.bufferedPosition / 1000.0
         val durMs = exo.duration
         durationSec = if (durMs != C.TIME_UNSET && durMs > 0L) durMs / 1000.0 else Double.NaN
         isPaused = !exo.playWhenReady
@@ -775,6 +778,7 @@ class MainActivity : WryActivity() {
         currentPosSec = startSec.coerceAtLeast(0.0)
         lastKnownPosMs = if (startSec > 0.5) (startSec * 1000.0).toLong() else 0L
         durationSec = Double.NaN
+        bufferedEndSec = Double.NaN
         isPaused = !autoplay
         isBuffering = true
         isReady = false
@@ -938,6 +942,6 @@ class MainActivity : WryActivity() {
 
     fun kinoNativePoll(): String {
         val b = { v: Boolean -> if (v) 1 else 0 }
-        return "$openSeq|$seekSeq|$currentPosSec|$durationSec|${b(isPaused)}|${b(isBuffering)}|${b(isReady)}|${b(isEnded)}|${b(hasError)}|$cachedEffectiveScale"
+        return "$openSeq|$seekSeq|$currentPosSec|$durationSec|${b(isPaused)}|${b(isBuffering)}|${b(isReady)}|${b(isEnded)}|${b(hasError)}|$cachedEffectiveScale|$bufferedEndSec"
     }
 }

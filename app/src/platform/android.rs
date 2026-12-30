@@ -139,6 +139,7 @@ pub struct NativePlayerSnapshot {
     pub ended: bool,
     pub error: bool,
     pub scale_mode: u8,
+    pub buffered_end: f64,
 }
 
 pub fn native_open(
@@ -293,6 +294,7 @@ pub fn poll_native_player() -> Option<NativePlayerSnapshot> {
         ended: flag(p.next()),
         error: flag(p.next()),
         scale_mode: p.next().and_then(|s| s.parse().ok()).unwrap_or(1),
+        buffered_end: p.next().and_then(|s| s.parse().ok()).unwrap_or(f64::NAN),
     })
 }
 

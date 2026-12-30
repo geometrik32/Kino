@@ -1145,6 +1145,7 @@ pub fn ProfileView(
     #[props(default)] on_hist_limit: Option<EventHandler<usize>>,
     #[props(default)] initial_expanded_series: Vec<i64>,
     #[props(default)] on_toggle_series: Option<EventHandler<i64>>,
+    #[props(default)] diagnostics: Option<Element>,
     #[props(default)] search_sources: Option<SearchSourcesSettings>,
     #[props(default)] on_toggle_jackett: Option<EventHandler<bool>>,
     on_open: EventHandler<(MediaKind, i64)>,
@@ -1250,6 +1251,7 @@ pub fn ProfileView(
                 }
             }
 
+            {diagnostics}
             if let Some(src) = search_sources.filter(|s| s.available) {
                 section { class: "section",
                     div { class: "sec-head",

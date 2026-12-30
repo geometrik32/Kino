@@ -479,6 +479,10 @@ pub async fn save_prefs(token: &str, p: &UserPrefs) -> Result<UserPrefs, Failure
     send("PUT", "/api/prefs", token, Some(p)).await
 }
 
+pub async fn playback_diagnostics(token: &str) -> Result<Vec<kino_core::PlaybackDiagnostics>, Failure> {
+    get("/api/admin/playback", token).await
+}
+
 pub async fn admin_search_sources(token: &str) -> Result<Option<SearchSourcesSettings>, Failure> {
     match get::<SearchSourcesSettings>("/api/admin/search-sources", token).await {
         Ok(s) => Ok(Some(s)),

@@ -461,6 +461,8 @@ pub fn PlayerView(
     on_seek: EventHandler<f64>,
     on_menu: EventHandler<Option<PlayerMenu>>,
     on_audio: EventHandler<i32>,
+    #[props(default)] personal_audio: bool,
+    #[props(default)] on_personal_audio: Option<EventHandler<bool>>,
     on_subtitle: EventHandler<Option<i32>>,
     on_next: EventHandler<()>,
     on_scale: EventHandler<()>,
@@ -487,6 +489,7 @@ pub fn PlayerView(
     #[props(default)] on_download_release: Option<EventHandler<ReleaseOption>>,
     #[props(default)] on_cancel_download: Option<EventHandler<i64>>,
     #[props(default)] on_switch_to_disk: Option<EventHandler<()>>,
+    #[props(default)] lag_sec: Option<u32>,
     #[props(default)] on_dismiss_disk_prompt: Option<EventHandler<()>>,
     #[props(default)] on_jump_episode: Option<EventHandler<(i32, i32)>>,
     #[props(default)] on_lock: Option<EventHandler<bool>>,
@@ -550,6 +553,12 @@ pub fn PlayerView(
     let remaining = (dur - display_pos).max(0.0);
     let prompt_at = next_prompt_start(dur, &s.segments);
     let near_end = dur > 0.0 && prompt_at.is_some_and(|at| pos >= at);
+    let mut dismissed_lag = use_signal(|| false);
+    use_effect(use_reactive!(|lag_sec| {
+        if lag_sec.is_none() {
+            dismissed_lag.set(false);
+        }
+    }));
     let disk_prompt = s.disk_ready_prompt.clone();
     let show_disk_prompt = disk_prompt.is_some();
     let disk_ready_title = match disk_prompt.as_ref().and_then(DiskReadyPrompt::detail_label) {
@@ -557,13 +566,16 @@ pub fn PlayerView(
         None if s.season > 0 => "Сезон скачался".to_owned(),
         None => "Фильм скачался".to_owned(),
     };
-    let show_next = !show_disk_prompt
+    let show_lag = lag_sec.is_some() && !dismissed_lag() && !s.paused && !locked() && !show_disk_prompt && !s.waiting;
+    let show_next = !show_lag
+        && !show_disk_prompt
         && near_end
         && s.next.is_some()
         && dismissed_next().as_deref() != s.next.as_deref()
         && !locked();
     let rate_ep_key = (s.season, s.episode);
-    let show_rate = on_rate.is_some()
+    let show_rate = !show_lag
+        && on_rate.is_some()
         && !show_disk_prompt
         && near_end
         && !locked()
@@ -571,7 +583,7 @@ pub fn PlayerView(
         && s.error.is_none()
         && dismissed_rate() != Some(rate_ep_key)
         && (s.my_rating.is_none() || rate_just_saved() == Some(rate_ep_key));
-    let active_skip = if !locked() && !show_disk_prompt && !s.waiting && s.error.is_none() {
+    let active_skip = if !show_lag && !locked() && !show_disk_prompt && !s.waiting && s.error.is_none() {
         active_skip_segment(pos, dur, &s.segments, s.next.is_some())
             .filter(|seg| dismissed_skip() != Some((rate_ep_key, seg.start_sec, seg.end_sec)))
             .cloned()
@@ -1072,6 +1084,22 @@ pub fn PlayerView(
                     }
                 }
 
+                if show_lag {
+                    div { class:"p-next-card",
+                        div { class:"p-next-info",
+                            div { class:"p-next-sub", "Совместный просмотр" }
+                            div { class:"p-next-title", "Отставание {lag_sec.unwrap_or_default()} с" }
+                        }
+                        button { class:"btn primary sm", onclick: move |_| {
+                            dismissed_lag.set(true);
+                            on_toggle.call(());
+                        }, "Подождать" }
+                        button { class:"p-glass-btn icon p-next-close", "aria-label":"Скрыть",
+                            onclick:move |_| dismissed_lag.set(true),
+                            Icon { svg: icons::CLOSE, class:"ic sm" }
+                        }
+                    }
+                }
                 if show_disk_prompt && !locked() {
                     div { class: "p-next-card p-disk-card",
                         div { class: "p-next-info",
@@ -1567,6 +1595,14 @@ pub fn PlayerView(
                                 }
                             }
                             if menu == PlayerMenu::Audio {
+                                if s.native_video && s.sync_members.len() > 1 {
+                                    if let Some(change) = on_personal_audio {
+                                        div { class:"p-pop-tabs",
+                                            button { class: if !personal_audio {"active"} else {""}, onclick:move |_| change.call(false), "Для всех" }
+                                            button { class: if personal_audio {"active"} else {""}, onclick:move |_| change.call(true), "Только мне" }
+                                        }
+                                    }
+                                }
                                 if s.audio.is_empty() {
                                     p { class: "muted small p-pop-note", "Сервер не смог прочитать звуковые дорожки файла." }
                                 }

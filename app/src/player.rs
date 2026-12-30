@@ -532,6 +532,13 @@ fn should_ignore_external_pause(now_ms: i64, last_play_cmd_ms: i64, waiting: boo
     tab_hidden || waiting || (last_play_cmd_ms > 0 && now_ms - last_play_cmd_ms < EXTERNAL_PAUSE_GRACE_MS)
 }
 
+fn ready_for_room_start(pos: f64, target: f64, duration: Option<f64>, state: u16, ahead: Option<f64>) -> bool {
+    let need = duration
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map_or(3.0, |d| (d - pos).clamp(0.0, 3.0));
+    (pos - target).abs() <= 0.15 && state >= 3 && ahead.is_some_and(|b| b.is_finite() && b >= need)
+}
+
 fn should_ignore_external_play(
     now_ms: i64,
     last_visible_ms: i64,
@@ -1100,6 +1107,9 @@ pub fn Player(
     let mut user_touched_scale = use_signal(|| false);
 
     // Synchronization state.
+    let mut personal_audio = use_signal(|| false);
+    let mut preparing_play = use_signal(|| None::<u64>);
+    let mut lag_sec = use_signal(|| None::<u32>);
     let mut sync_state = use_signal(|| None::<SyncState>);
     let mut sync_connected = use_signal(|| false);
     let mut last_sync_rx_ms = use_signal(|| 0_i64);
@@ -1347,7 +1357,7 @@ pub fn Player(
             .as_ref()
             .and_then(|st| st.shared_room_id.clone())
             .filter(|_| room_force_tc);
-        let native = platform::video::supports_native() && !force_transcode() && !room_force_tc;
+        let native = platform::video::supports_native() && !force_transcode();
         let transcode = !native && (force_transcode() || room_force_tc || !i.plays_directly(audio));
         let use_hls = transcode && shared_room.is_some();
         let members_len = scoped_sync.as_ref().map_or(0, |st| st.members.len());
@@ -1709,6 +1719,10 @@ pub fn Player(
                 attempt_play(play_gen(), false);
             }
         }
+        // During coordinated Play only the buffer check below may confirm readiness.
+        if waiting_peer && preparing_play.peek().is_some() {
+            return;
+        }
         let s = ui.peek();
         let file_index = info.peek().as_ref().map(|i| i.file_index);
         sync::send(&SyncClientMsg::Ready {
@@ -1758,7 +1772,11 @@ pub fn Player(
                             }
                         });
                     }
-                    let synced_audio = sync_audio_index(&sync_state.peek(), &i.audio, i.audio_track);
+                    let synced_audio = if personal_audio() && i.native {
+                        i.audio_track
+                    } else {
+                        sync_audio_index(&sync_state.peek(), &i.audio, i.audio_track)
+                    };
                     let should_probe = i.duration.is_none();
                     let probe_stream = i.stream.clone();
                     let probe_native = i.native;
@@ -1861,7 +1879,11 @@ pub fn Player(
                                 } else {
                                     p.audio.iter().find(|a| a.default).or(p.audio.first()).map(|a| a.index)
                                 };
-                                let synced_audio = sync_audio_index(&sync_state.peek(), &p.audio, fallback_audio);
+                                let synced_audio = if personal_audio() && ui.peek().native_video {
+                                    fallback_audio
+                                } else {
+                                    sync_audio_index(&sync_state.peek(), &p.audio, fallback_audio)
+                                };
                                 info.with_mut(|cur| {
                                     if let Some(cur) = cur.as_mut() {
                                         if cur.duration.is_none() {
@@ -2520,7 +2542,14 @@ pub fn Player(
                                             continue;
                                         };
                                         match msg {
-                                            SyncServerMsg::Pong { client_ms, server_ms } => {
+                                            SyncServerMsg::Pong {
+                                                client_ms,
+                                                server_ms,
+                                                lag_sec: gap,
+                                            } => {
+                                                if *lag_sec.peek() != gap {
+                                                    lag_sec.set(gap);
+                                                }
                                                 let now_ms = platform::now_ms();
                                                 clock.with_mut(|c| {
                                                     c.on_pong(client_ms, server_ms, now_ms);
@@ -2531,6 +2560,7 @@ pub fn Player(
                                                     .filter(|b| b.is_finite() && *b >= 0.0)
                                                     .map(|b| b as f32);
                                                 sync::send(&SyncClientMsg::Telemetry {
+                                                    cache: video().map(|v| v.cache_details()),
                                                     rtt_ms,
                                                     buffered_sec,
                                                     transcoded: Some(ui.peek().transcoded),
@@ -2612,11 +2642,19 @@ pub fn Player(
                                                         }
                                                     }
                                                 }
+                                                if st.paused || st.waiting || st.members.len() < 2 {
+                                                    lag_sec.set(None);
+                                                }
+                                                if !st.waiting || st.paused || st.event == SyncEventKind::Seek {
+                                                    preparing_play.set(None);
+                                                }
                                                 last_revision.set(st.revision);
                                                 sync_state.set(Some(st.clone()));
 
-                                                // Switch onto (or back from) unified shared room transcoding whenever a browser guest joins/leaves.
-                                                let want_shared_tc = st.force_transcode && st.members.len() > 1;
+                                                // Only devices that require prepared video follow the shared stream.
+                                                let want_shared_tc = st.force_transcode
+                                                    && st.members.len() > 1
+                                                    && (!platform::video::supports_native() || force_transcode());
                                                 let switch_to_shared = want_shared_tc
                                                     && !ui.peek().transcoded
                                                     && info.peek().is_some()
@@ -2653,7 +2691,7 @@ pub fn Player(
                                                         let local_pos = offset() + v.current_time();
                                                         let pause_pos = st.position_sec.max(0.0);
                                                         let gap = pause_pos - local_pos;
-                                                        let max_gap = if ui.peek().transcoded { 6.0 } else { 12.0 };
+                                                        let max_gap = 1.0;
                                                         if !v.paused() && gap > 0.20 && gap <= max_gap {
                                                             catching_up_to_pause = true;
                                                             let cg = *pause_catchup_gen.peek() + 1;
@@ -2792,6 +2830,62 @@ pub fn Player(
                                                     paused_since_ms.set(None);
                                                 }
 
+                                                if st.event == SyncEventKind::Play && st.waiting {
+                                                    let preparing_revision = st.revision;
+                                                    preparing_play.set(Some(preparing_revision));
+                                                    let target_pos = st.position_sec;
+                                                    if let Some(v) = video() {
+                                                        let diff = (offset() + v.current_time() - target_pos).abs();
+                                                        if diff > 0.1 && !connecting() && !awaiting_ready() {
+                                                            if !ui.peek().transcoded {
+                                                                v.set_current_time(target_pos);
+                                                            } else if hls_active() && v.buffered_contains(target_pos) {
+                                                                platform::video::seek_hls_buffered(target_pos);
+                                                            } else {
+                                                                load_source(target_pos);
+                                                            }
+                                                        }
+                                                    }
+                                                    spawn(async move {
+                                                        for _ in 0..24 {
+                                                            platform::sleep(50).await;
+                                                            if closing()
+                                                                || *preparing_play.peek() != Some(preparing_revision)
+                                                                || sync_state.peek().as_ref().is_none_or(|s| {
+                                                                    !s.waiting
+                                                                        || s.paused
+                                                                        || (s.position_sec - target_pos).abs() > 0.1
+                                                                })
+                                                            {
+                                                                return;
+                                                            }
+                                                            if connecting() || awaiting_ready() {
+                                                                continue;
+                                                            }
+                                                            let Some(v) = video() else { continue };
+                                                            let pos = offset() + v.current_time();
+                                                            let duration = ui.peek().duration;
+                                                            if ready_for_room_start(
+                                                                pos,
+                                                                target_pos,
+                                                                duration,
+                                                                v.ready_state(),
+                                                                v.buffered_ahead(),
+                                                            ) {
+                                                                sync::send(&SyncClientMsg::Ready {
+                                                                    position_sec: pos,
+                                                                    duration_sec: duration,
+                                                                    file_index: info
+                                                                        .peek()
+                                                                        .as_ref()
+                                                                        .map(|i| i.file_index),
+                                                                });
+                                                                return;
+                                                            }
+                                                        }
+                                                    });
+                                                    continue;
+                                                }
                                                 if is_self {
                                                     continue;
                                                 }
@@ -2817,7 +2911,9 @@ pub fn Player(
                                                 }
 
                                                 // Remote audio track switch.
-                                                if st.event == SyncEventKind::Audio {
+                                                if st.event == SyncEventKind::Audio
+                                                    && (!personal_audio() || !ui.peek().native_video)
+                                                {
                                                     if let Some(i) = info.peek().clone() {
                                                         let target_idx = st
                                                             .audio_track
@@ -2863,8 +2959,7 @@ pub fn Player(
                                                     let diff = (local_pos - target_pos).abs();
                                                     let is_seek = st.event == SyncEventKind::Seek;
                                                     let is_pause = st.event == SyncEventKind::Pause;
-                                                    let ack_ready =
-                                                        is_seek || (st.event == SyncEventKind::Play && st.waiting);
+                                                    let ack_ready = is_seek;
                                                     let is_align = matches!(
                                                         st.event,
                                                         SyncEventKind::Seek
@@ -2876,18 +2971,12 @@ pub fn Player(
                                                         let exact_event = is_pause || is_seek;
                                                         if ui.peek().transcoded {
                                                             let in_hls_buf = hls_active()
-                                                                && diff > 0.15
+                                                                && diff > 0.04
                                                                 && (exact_event || diff > 2.5)
                                                                 && video()
                                                                     .is_some_and(|v| v.buffered_contains(target_pos));
                                                             // On shared stream, only reload FFmpeg/ring-buffer on explicit seeks or large >10s divergence.
-                                                            let min_diff = if is_seek {
-                                                                1.0
-                                                            } else if is_pause {
-                                                                6.0
-                                                            } else {
-                                                                10.0
-                                                            };
+                                                            let min_diff = if exact_event { 0.1 } else { 10.0 };
                                                             if in_hls_buf {
                                                                 last_seek_cmd_ms.set(platform::now_ms());
                                                                 platform::video::seek_hls_buffered(target_pos);
@@ -3496,6 +3585,7 @@ pub fn Player(
                 .filter(|b| b.is_finite() && *b >= 0.0)
                 .map(|b| b as f32);
             sync::send(&SyncClientMsg::Telemetry {
+                cache: video().map(|v| v.cache_details()),
                 rtt_ms: clock.peek().last_rtt_ms,
                 buffered_sec,
                 transcoded: Some(ui.peek().transcoded),
@@ -3526,41 +3616,16 @@ pub fn Player(
                 continue;
             }
 
+            // Only align a paused room. A running room never silently seeks on drift.
             if st.paused {
-                // Re-align a viewer who got stuck far behind the room's pause point (e.g. after a stream reset).
-                let target_pos = st.position_sec.max(0.0);
-                if (local_pos - target_pos).abs() > 8.0 {
+                let target = st.position_sec.max(0.0);
+                if (local_pos - target).abs() > 0.1 {
                     last_seek_cmd_ms.set(now_ms);
                     if !ui.peek().transcoded {
-                        v.set_current_time(target_pos);
-                        ui.with_mut(|s| s.position = target_pos);
-                    } else if hls_active() && v.buffered_contains(target_pos) {
-                        platform::video::seek_hls_buffered(target_pos);
-                        ui.with_mut(|s| s.position = target_pos);
-                    } else {
-                        load_source(target_pos);
+                        v.set_current_time(target);
+                    } else if hls_active() && v.buffered_contains(target) {
+                        platform::video::seek_hls_buffered(target);
                     }
-                }
-                continue;
-            }
-            if !played() {
-                continue;
-            }
-
-            // Never alter playback speed to chase sub-second drift (which causes music pitch warble).
-            // Minor network lag is allowed naturally and aligned cleanly on Pause; only hard-resync extreme divergence (>12s).
-            let expected = clock.peek().expected_position(&st, now_ms);
-            let abs_drift = (local_pos - expected).abs();
-            if abs_drift > 12.0 {
-                last_seek_cmd_ms.set(now_ms);
-                if !ui.peek().transcoded {
-                    v.set_current_time(expected);
-                    ui.with_mut(|s| s.position = expected);
-                } else if hls_active() && v.buffered_contains(expected) {
-                    platform::video::seek_hls_buffered(expected);
-                    ui.with_mut(|s| s.position = expected);
-                } else {
-                    load_source(expected);
                 }
             }
         }
@@ -3909,7 +3974,11 @@ pub fn Player(
         let mut save = save.clone();
         move || {
             let Some(v) = video() else { return };
-            let cur_pos = ui.peek().position;
+            let cur_pos = if awaiting_ready() || pending_seek.peek().is_some() {
+                ui.peek().position
+            } else {
+                offset() + v.current_time()
+            };
             let (cur_s, cur_e) = *target.peek();
             let st_opt = sync_state
                 .peek()
@@ -3950,8 +4019,15 @@ pub fn Player(
                 if st_opt.as_ref().is_none_or(|st| st.paused || st.waiting) {
                     sync::send(&SyncClientMsg::Play {
                         position_sec: cur_pos,
-                        source: Some("toggle".into()),
+                        source: Some("coordinated".into()),
                     });
+                }
+                if st_opt
+                    .as_ref()
+                    .is_some_and(|st| st.members.len() > 1 && (st.paused || st.waiting))
+                {
+                    show_controls();
+                    return;
                 }
                 if !waiting_peer {
                     let sync_expected = st_opt
@@ -4326,8 +4402,12 @@ pub fn Player(
                             desired_paused.set(false);
                             sync::send(&SyncClientMsg::Play {
                                 position_sec: offset() + v.current_time(),
-                                source: Some("media_event".into()),
+                                source: Some(if in_party { "coordinated" } else { "media_event" }.into()),
                             });
+                            if in_party {
+                                pause_video();
+                                return;
+                            }
                         }
                     }
                     let was_paused = ui.peek().paused;
@@ -4515,6 +4595,7 @@ pub fn Player(
                             last_fallback_reason.set(Some(reason.clone()));
                             force_transcode.set(true);
                             sync::send(&SyncClientMsg::Telemetry {
+                                cache: video().map(|v| v.cache_details()),
                                 rtt_ms: clock.peek().last_rtt_ms,
                                 buffered_sec: None,
                                 transcoded: Some(true),
@@ -5610,18 +5691,13 @@ pub fn Player(
                 let prompt = ui.peek().disk_ready_prompt.clone();
                 clear_disk_ready_prompt();
                 let cur_pos = ui.peek().position;
-                let rewind_at = (cur_pos - 1.0).max(0.0);
+                let stay_paused = sync_state.peek().as_ref().map_or(*desired_paused.peek(), |s| s.paused);
+                let rewind_at = sync_state.peek().as_ref().filter(|s| s.paused).map_or(cur_pos, |s|s.position_sec);
                 switch_save(false);
                 switch_save_tracks();
                 invalidate_prefetch();
                 override_seek.set(Some(rewind_at));
-                desired_paused.set(false);
-                paused_since_ms.set(None);
-                sync_state.with_mut(|st| {
-                    if let Some(s) = st.as_mut() {
-                        s.paused = false;
-                    }
-                });
+                desired_paused.set(stay_paused);
                 let (cur_s, cur_e) = *target.peek();
                 let mut target_rel = release.peek().clone();
                 let mut switched_release = false;
@@ -5679,7 +5755,7 @@ pub fn Player(
                     }
                 }
                 ui.with_mut(|s| {
-                    s.paused = false;
+                    s.paused = stay_paused;
                     s.menu = None;
                     if switched_release {
                         s.release = release_label(&target_rel);
@@ -5699,15 +5775,17 @@ pub fn Player(
                         release: Some(target_rel.clone()),
                     });
                 }
-                sync::send(&SyncClientMsg::Seek { position_sec: rewind_at });
-                sync::send(&SyncClientMsg::Play {
-                    position_sec: rewind_at,
-                    source: Some("disk_switch".into()),
-                });
+                if switched_release {
+                    sync::send(&SyncClientMsg::Seek { position_sec: rewind_at });
+                    if stay_paused {
+                        sync::send(&SyncClientMsg::Pause { position_sec: rewind_at });
+                    }
+                }
                 let my_gen = play_gen() + 1;
                 play_gen.set(my_gen);
                 switch_fetch(cur_s, cur_e, target_rel, rewind_at, my_gen);
             })),
+            lag_sec: lag_sec(),
             on_dismiss_disk_prompt: Some(Callback::new(move |_| {
                 clear_disk_ready_prompt();
             })),
@@ -5846,6 +5924,15 @@ pub fn Player(
                     }
                 }
             })),
+            personal_audio: personal_audio(),
+            on_personal_audio: Some(Callback::new(move |personal:bool| {
+                personal_audio.set(personal);
+                if !personal && ui.peek().native_video {
+                    let track = sync_audio_index(&sync_state.peek(), &ui.peek().audio, ui.peek().audio_track);
+                    platform::video::native_set_audio(track);
+                    ui.with_mut(|s| s.audio_track=track);
+                }
+            })),
             on_audio: {
                 let save_tracks = save_tracks.clone();
                 move |a: i32| {
@@ -5867,11 +5954,17 @@ pub fn Player(
                     });
                     invalidate_prefetch();
                     show_controls();
-                    sync::send(&SyncClientMsg::Audio {
-                        audio_track: label,
-                        position_sec: at,
-                    });
-                    load_source(at);
+                    if !personal_audio() || !ui.peek().native_video || ui.peek().sync_members.len()<=1 {
+                        sync::send(&SyncClientMsg::Audio {
+                            audio_track: label,
+                            position_sec: at,
+                        });
+                    }
+                    if ui.peek().native_video {
+                        platform::video::native_set_audio(Some(a));
+                    } else {
+                        load_source(at);
+                    }
                     save_tracks();
                 }
             },
@@ -6339,6 +6432,16 @@ mod tests {
         assert!(native_stall.contains("остановилось"));
         assert!(native_stall.contains("сервера"));
         assert!(native_stall.contains("7 с"));
+    }
+
+    #[test]
+    fn coordinated_start_checks_position_and_playable_time() {
+        assert!(!ready_for_room_start(10., 10., None, 4, None));
+        assert!(!ready_for_room_start(10., 10., None, 4, Some(0.1)));
+        assert!(!ready_for_room_start(11., 10., None, 4, Some(10.)));
+        assert!(!ready_for_room_start(10., 10., None, 1, Some(10.)));
+        assert!(ready_for_room_start(10., 10., None, 4, Some(3.)));
+        assert!(ready_for_room_start(10., 10., Some(11.), 4, Some(1.)));
     }
 
     #[test]

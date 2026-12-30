@@ -258,6 +258,8 @@ pub enum SyncClientMsg {
         #[serde(default)]
         buffered_sec: Option<f32>,
         #[serde(default)]
+        cache: Option<(Option<f32>, Option<i64>)>,
+        #[serde(default)]
         transcoded: Option<bool>,
         /// Optional diagnostic reason when a native client falls back to server transcoding.
         #[serde(default)]
@@ -284,6 +286,8 @@ pub enum SyncClientMsg {
 pub enum SyncServerMsg {
     State(Box<SyncState>),
     Pong {
+        #[serde(default)]
+        lag_sec: Option<u32>,
         client_ms: i64,
         server_ms: i64,
     },
@@ -309,4 +313,19 @@ pub enum SyncServerMsg {
         #[serde(default)]
         voice: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlaybackDiagnostics {
+    pub title: String,
+    pub user_id: i64,
+    pub device: String,
+    pub rtt_ms: Option<u32>,
+    pub ahead: Option<f32>,
+    pub behind: Option<f32>,
+    pub bytes: Option<i64>,
+    pub drift: Option<f64>,
+    pub status: String,
+    pub transcoded: bool,
+    pub stalls: u32,
 }

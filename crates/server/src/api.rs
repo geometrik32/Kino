@@ -142,6 +142,7 @@ pub fn router() -> Router<AppState> {
             put(watchlist_add).delete(watchlist_remove),
         )
         .route("/invites", post(create_invite))
+        .route("/admin/playback", get(playback_diagnostics))
         .route("/admin/search-sources", get(get_search_sources).put(put_search_sources))
         .route("/catalog/home", get(catalog_home))
         .route("/catalog/home/shelves", get(catalog_home_shelves))
@@ -1736,6 +1737,16 @@ async fn create_invite(State(state): State<AppState>, user: CurrentUser) -> Resu
     let code = db::create_invite(&state.pool, Some(me.id)).await?;
     let link = format!("{}/?invite={code}", state.config.public_url);
     Ok(Json(InviteResponse { code, link }))
+}
+
+async fn playback_diagnostics(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> Result<Json<Vec<kino_core::PlaybackDiagnostics>>, AppError> {
+    if load_me(&state, &user).await?.role != Role::Admin {
+        return Err(AppError::forbidden("admin_only", "Только для администратора"));
+    }
+    Ok(Json(state.sync.diagnostics()))
 }
 
 async fn get_search_sources(

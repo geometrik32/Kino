@@ -84,10 +84,15 @@ pub enum PlayerEvent {
         audio: Vec<Track>,
         subtitles: Vec<Track>,
     },
-    /// Roughly once a second while playing.
+    /// Position for pause and room alignment.
     Position {
         position: f64,
         duration: Option<f64>,
+    },
+    Cache {
+        ahead: Option<f64>,
+        start: Option<f64>,
+        bytes: Option<i64>,
     },
     Paused(bool),
     Buffering(bool),
@@ -178,6 +183,7 @@ fn base_options(headless: bool, wid: Option<isize>) -> Vec<(String, String)> {
         ("sub-font-size", "46"),
         ("cache", "yes"),
         ("demuxer-max-bytes", "200MiB"),
+        ("demuxer-max-back-bytes", "56MiB"),
         ("demuxer-readahead-secs", "120"),
         ("network-timeout", "30"),
         (
@@ -552,8 +558,31 @@ fn display_aspect(mpv: &Mpv) -> Option<f64> {
 
 fn event_loop(mpv: Arc<Mpv>, shared: Arc<Mutex<Shared>>, closing: Arc<AtomicBool>, on_event: impl Fn(PlayerEvent)) {
     let mut last_sent_sec = -1.0_f64;
+    let mut last_cache = None::<std::time::Instant>;
     loop {
         let ev = mpv.wait_event(0.5);
+        if last_cache.is_none_or(|t| t.elapsed().as_millis() >= 500) {
+            last_cache = Some(std::time::Instant::now());
+            let ahead = mpv
+                .property_f64("demuxer-cache-duration")
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let start = mpv.property_f64("time-pos").and_then(|pos| {
+                for i in 0..8 {
+                    let prefix = format!("demuxer-cache-state/seekable-ranges/{i}");
+                    let lo = mpv.property_f64(&format!("{prefix}/start"))?;
+                    let hi = mpv.property_f64(&format!("{prefix}/end"))?;
+                    if lo <= pos && pos <= hi {
+                        return Some(lo);
+                    }
+                }
+                None
+            });
+            on_event(PlayerEvent::Cache {
+                ahead,
+                start,
+                bytes: mpv.property_i64("demuxer-cache-state/total-bytes"),
+            });
+        }
         let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
         match ev {
             Event::Timeout | Event::StartFile | Event::Other(_) => {}
@@ -642,9 +671,8 @@ fn event_loop(mpv: Arc<Mpv>, shared: Arc<Mutex<Shared>>, closing: Arc<AtomicBool
                     if let Some(text) = offer {
                         let _ = mpv.command(&["show-text", &text, "6000"]);
                     }
-                    // About once a second of video.
-                    if (pos.floor() - last_sent_sec).abs() >= 1.0 {
-                        last_sent_sec = pos.floor();
+                    if (pos - last_sent_sec).abs() >= 0.04 {
+                        last_sent_sec = pos;
                         on_event(PlayerEvent::Position {
                             position: pos,
                             duration,

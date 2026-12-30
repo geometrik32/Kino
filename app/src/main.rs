@@ -3033,6 +3033,62 @@ where
 }
 
 #[component]
+fn PlaybackPanel(token: String) -> Element {
+    let mut expanded = use_signal(|| false);
+    rsx! {
+        section { class: "section",
+            button { class: "btn sm", "aria-expanded": "{expanded}",
+                onclick: move |_| expanded.toggle(),
+                if expanded() { "Скрыть диагностику просмотра" } else { "Диагностика просмотра" }
+            }
+            if expanded() { PlaybackReadings { token } }
+        }
+    }
+}
+
+#[component]
+fn PlaybackReadings(token: String) -> Element {
+    let mut readings = use_signal(|| None);
+    use_future(move || {
+        let token = token.clone();
+        async move {
+            loop {
+                readings.set(Some(api::playback_diagnostics(&token).await.ok()));
+                platform::sleep(3000).await;
+            }
+        }
+    });
+    let seconds = |v: Option<f32>| v.map_or_else(|| "—".into(), |n| format!("{n:.1} с"));
+    rsx! {
+        div { style: "display:grid;gap:12px;margin-top:12px",
+            match readings() {
+                None => rsx! { "Получаем показатели…" },
+                Some(None) => rsx! { "Нет связи с диагностикой. Повторяем запрос…" },
+                Some(Some(rows)) if rows.is_empty() => rsx! { "Сейчас никто не смотрит." },
+                Some(Some(rows)) => rsx! {
+                    for row in rows {
+                        div { class:"panel", style:"padding:16px;overflow-wrap:anywhere;line-height:1.6",
+                            strong { "{row.title}" }
+                            div { "Зритель №{row.user_id} · {row.device} · {row.status}" }
+                            div { "Вперёд {seconds(row.ahead)} · Назад {seconds(row.behind)}"
+                                if let Some(bytes) = row.bytes { " · {bytes / 1048576} МБ" }
+                            }
+                            div { class:"muted",
+                                if row.transcoded { "Подготовленный поток" } else { "Прямой просмотр" }
+                                if let Some(ms) = row.rtt_ms { " · {ms} мс" }
+                                if let Some(d) = row.drift { " · Отклонение от комнаты {d:+.2} с" }
+                                " · Подгрузок {row.stalls}"
+                            }
+                        }
+                    }
+                    small { class:"muted", "Обновление каждые 3 секунды. Прочерк означает, что измерения недоступны." }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 fn Profile(
     token: String,
     name: String,
@@ -3222,6 +3278,7 @@ fn Profile(
                     }
                 });
             },
+            diagnostics: cur_search_sources.map(|_| rsx! { PlaybackPanel { token: token.clone() } }),
             search_sources: cur_search_sources,
             on_toggle_jackett: move |enabled: bool| {
                 let prev = cur_search_sources;

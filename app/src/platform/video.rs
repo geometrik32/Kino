@@ -79,6 +79,15 @@ mod imp {
                 .unwrap_or(0.0) as u16;
             VideoErrorKind::from_media_code(code)
         }
+        pub fn cache_details(&self) -> (Option<f32>, Option<i64>) {
+            let cur = self.0.current_time();
+            let ranges = self.0.buffered();
+            let behind = (0..ranges.length()).find_map(|i| {
+                let start = ranges.start(i).ok()?;
+                (start <= cur && ranges.end(i).ok()? >= cur).then_some((cur - start) as f32)
+            });
+            (behind, None)
+        }
         pub fn buffered_ahead(&self) -> Option<f64> {
             let cur = self.0.current_time();
             let ranges = self.0.buffered();
@@ -242,6 +251,7 @@ mod imp {
         paused: bool,
         ended: bool,
         ready_state: u16,
+        cache_bytes: Option<i64>,
         buffered_start: f64,
         buffered_end: f64,
         buffered_ahead: f64,
@@ -254,6 +264,7 @@ mod imp {
         paused: true,
         ended: false,
         ready_state: 0,
+        cache_bytes: None,
         buffered_start: f64::NAN,
         buffered_end: f64::NAN,
         buffered_ahead: f64::NAN,
@@ -834,6 +845,7 @@ mod imp {
             paused: !autoplay,
             ended: false,
             ready_state: 0,
+            cache_bytes: None,
             buffered_start: f64::NAN,
             buffered_end: f64::NAN,
             buffered_ahead: f64::NAN,
@@ -872,6 +884,7 @@ mod imp {
             paused: !autoplay,
             ended: false,
             ready_state: 0,
+            cache_bytes: None,
             buffered_start: f64::NAN,
             buffered_end: f64::NAN,
             buffered_ahead: f64::NAN,
@@ -962,6 +975,13 @@ mod imp {
                         if !m.paused {
                             m.events.push_back("playing");
                         }
+                    }
+                    kino_mpv::PlayerEvent::Cache { ahead, start, bytes } => {
+                        let mut snap = SNAPSHOT.lock().expect("video snapshot");
+                        snap.buffered_start = start.unwrap_or(f64::NAN);
+                        snap.buffered_ahead = ahead.unwrap_or(f64::NAN);
+                        snap.buffered_end = snap.time + snap.buffered_ahead;
+                        snap.cache_bytes = bytes;
                     }
                     kino_mpv::PlayerEvent::Position { position, duration } => {
                         let mut snap = SNAPSHOT.lock().expect("video snapshot");
@@ -1188,20 +1208,20 @@ mod imp {
         pub fn error_kind(&self) -> VideoErrorKind {
             VideoErrorKind::from_media_code(snapshot().error_code)
         }
+        pub fn cache_details(&self) -> (Option<f32>, Option<i64>) {
+            let s = snapshot();
+            let behind = s.time - s.buffered_start;
+            (
+                (behind.is_finite() && behind >= 0.0).then_some(behind as f32),
+                s.cache_bytes,
+            )
+        }
         pub fn buffered_ahead(&self) -> Option<f64> {
-            #[cfg(any(target_os = "android", all(feature = "desktop", not(target_os = "android"))))]
-            if is_native_active() {
-                return None;
-            }
             let buf = snapshot().buffered_ahead;
             buf.is_finite().then_some(buf.max(0.0))
         }
         pub fn buffered_contains(&self, t: f64) -> bool {
             if !t.is_finite() {
-                return false;
-            }
-            #[cfg(any(target_os = "android", all(feature = "desktop", not(target_os = "android"))))]
-            if is_native_active() {
                 return false;
             }
             let s = snapshot();
@@ -1215,7 +1235,14 @@ mod imp {
                 return;
             }
             let t = t.max(0.0);
-            SNAPSHOT.lock().expect("video snapshot").time = t;
+            {
+                let mut snap = SNAPSHOT.lock().expect("video snapshot");
+                snap.time = t;
+                snap.buffered_ahead = f64::NAN;
+                snap.buffered_start = f64::NAN;
+                snap.buffered_end = f64::NAN;
+                snap.cache_bytes = None;
+            }
             #[cfg(target_os = "android")]
             if is_native_active() {
                 {
@@ -1404,6 +1431,7 @@ mod imp {
             paused: true,
             ended: false,
             ready_state: 0,
+            cache_bytes: None,
             buffered_start: f64::NAN,
             buffered_end: f64::NAN,
             buffered_ahead: f64::NAN,
@@ -1457,6 +1485,7 @@ mod imp {
                             paused,
                             ended,
                             ready_state,
+                            cache_bytes: None,
                             buffered_start: if b_start < 0.0 { f64::NAN } else { b_start },
                             buffered_end: if b_end < 0.0 { f64::NAN } else { b_end },
                             buffered_ahead: if buffered_ahead < 0.0 { f64::NAN } else { buffered_ahead },
@@ -1505,6 +1534,8 @@ mod imp {
         if !seek_guarded {
             st.ignore_seek_until = None;
             cur.time = snap.position_sec;
+            cur.buffered_end = snap.buffered_end;
+            cur.buffered_ahead = snap.buffered_end - cur.time;
         }
 
         let pause_guarded = match st.ignore_paused_until {
@@ -1975,7 +2006,7 @@ const HLS_CONTROLLER_JS: &str = r#"
     for (var i = 0; i < v.buffered.length; i++) {
       var s = v.buffered.start(i), e = v.buffered.end(i);
       if (targetSec >= s && targetSec <= e - 0.05) {
-        if (Math.abs((v.currentTime || 0) - targetSec) > 0.12) {
+        if (Math.abs((v.currentTime || 0) - targetSec) > 0.04) {
           try { v.currentTime = targetSec; } catch (err) {}
           if (window.__kinoVideoBridgeSync) window.__kinoVideoBridgeSync();
         }
