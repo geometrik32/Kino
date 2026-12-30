@@ -1767,7 +1767,7 @@ button.p-q-dl.busy:hover { background: var(--err-bg); color: var(--err); border-
   html.kino-android .topbar:not(.is-search) { display: none; }
 
   .content { padding: 0 calc(16px + var(--sar)) calc(84px + var(--sab)) calc(16px + var(--sal)); }
-  html.kino-android:has(.topbar:not(.is-search)) .content { padding-top: var(--sat); }
+  html.kino-android:has(.topbar:not(.is-search)):not(:has(.home-cats-sticky)) .content { padding-top: var(--sat); }
   .content.no-tabbar { padding-bottom: calc(32px + var(--sab)); }
   .section { margin-top: 22px; }
   .sec-head h2, .section > h2, .row-head h2 { font-size: 20px; }
@@ -2388,7 +2388,7 @@ html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #
     top: 0;
     z-index: 27;
     margin: 0 calc(-16px - var(--sar)) 8px calc(-16px - var(--sal));
-    padding: calc(8px + var(--sat)) calc(16px + var(--sar)) 18px calc(16px + var(--sal));
+    padding: calc(6px + var(--sat)) calc(16px + var(--sar)) 14px calc(16px + var(--sal));
   }
   html.kino-android:has(.home-cats-sticky) .content {
     padding-top: 0;
