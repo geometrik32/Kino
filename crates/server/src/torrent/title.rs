@@ -191,7 +191,7 @@ impl Regexes {
             ),
             theater_copy: re(concat!(
                 r"(?iu)\b(?:(?:hd[ ._-]*)?cam(?:[ ._-]*rip)?|(?:hd[ ._-]*)?ts(?:[ ._-]*rip)?|",
-                r"tele[ ._-]*sync|(?:hd[ ._-]*)?tc|tele[ ._-]*cine|(?:dvd[ ._-]*)?scr(?:eener)?|",
+                r"tele[ ._-]*synch?|(?:hd[ ._-]*)?tc|tele[ ._-]*cine|(?:dvd[ ._-]*)?scr(?:eener)?|",
                 r"work[ ._-]*print|экранк[аиу]?|кам[ ._-]*рип|звук\s+(?:из|с)\s+(?:кинотеатра|зала|ts))\b",
             )),
         }
@@ -804,6 +804,7 @@ mod tests {
     fn detects_theater_copy_releases() {
         for raw in [
             "CLAYFACE (2026) 1080p TELESYNC HEVC",
+            "Матрица / The Matrix (1999) TeleSynch | [Dragon Money Studio].rus",
             "Клэйфейс / Clayface [2026, TSRip, звук с TS].rus",
             "Фильм (2026) HD-TS 720p RUS",
             "Фильм (2026) HDCAM 1080p Дубляж",
