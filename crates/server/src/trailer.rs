@@ -4,22 +4,28 @@
 //! in memory via `yt-dlp` (bounded by a strict concurrency semaphore, hard
 //! timeout with `kill_on_drop`, and a capped 200-entry RAM cache) and streams
 //! upstream response chunks straight to the client through the configured proxy.
+//! When `googlevideo.com` rejects direct HTTP fetches (e.g. HTTP 403), falls
+//! back to piping `yt-dlp -o -` stdout straight through memory with the same
+//! semaphore, timeout, and `kill_on_drop` bounds.
 
 use std::{
     collections::HashMap,
+    process::Stdio,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
+use futures_util::stream;
 use kino_core::is_valid_youtube_key;
 use tokio::{
-    process::Command,
-    sync::{RwLock, Semaphore},
+    io::AsyncReadExt,
+    process::{Child, ChildStdout, Command},
+    sync::{OwnedSemaphorePermit, RwLock, Semaphore},
 };
 use url::Url;
 
@@ -27,6 +33,8 @@ use crate::error::AppError;
 
 const MAX_CONCURRENT_RESOLVES: usize = 2;
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(22);
+const STREAM_TIMEOUT: Duration = Duration::from_secs(90);
+const STREAM_CHUNK_BYTES: usize = 32 * 1024;
 const MAX_CACHE_ENTRIES: usize = 200;
 const OK_TTL: Duration = Duration::from_secs(60 * 60);
 const MISS_TTL: Duration = Duration::from_secs(5 * 60);
@@ -39,8 +47,15 @@ struct ResolvedTrailer {
     headers: Vec<(String, String)>,
 }
 
+#[derive(Clone)]
+enum CachedEntryValue {
+    Url(ResolvedTrailer),
+    PipeOnly,
+    Miss,
+}
+
 struct CacheEntry {
-    value: Option<ResolvedTrailer>,
+    value: CachedEntryValue,
     expires_at: Instant,
     inserted_at: Instant,
 }
@@ -63,7 +78,7 @@ fn is_allowed_video_url(raw: &str) -> bool {
     host == "googlevideo.com" || host.ends_with(".googlevideo.com")
 }
 
-fn cache_insert(map: &mut HashMap<String, CacheEntry>, key: String, value: Option<ResolvedTrailer>, ttl: Duration) {
+fn cache_insert(map: &mut HashMap<String, CacheEntry>, key: String, value: CachedEntryValue, ttl: Duration) {
     let now = Instant::now();
     map.retain(|_, v| v.expires_at > now);
     if map.len() >= MAX_CACHE_ENTRIES {
@@ -79,6 +94,20 @@ fn cache_insert(map: &mut HashMap<String, CacheEntry>, key: String, value: Optio
             inserted_at: now,
         },
     );
+}
+
+async fn cache_get(key: &str) -> Option<CachedEntryValue> {
+    let now = Instant::now();
+    let guard = URL_CACHE.read().await;
+    guard
+        .get(key)
+        .filter(|entry| entry.expires_at > now)
+        .map(|entry| entry.value.clone())
+}
+
+async fn cache_put(key: &str, value: CachedEntryValue, ttl: Duration) {
+    let mut guard = URL_CACHE.write().await;
+    cache_insert(&mut guard, key.to_owned(), value, ttl);
 }
 
 async fn http_client_for(proxy: Option<&str>) -> Result<reqwest::Client, AppError> {
@@ -130,11 +159,7 @@ fn parse_ytdlp_output(stdout: &str) -> Option<ResolvedTrailer> {
     Some(ResolvedTrailer { url, headers })
 }
 
-async fn resolve_with_ytdlp(key: &str, proxy: Option<&str>) -> Option<ResolvedTrailer> {
-    let Ok(_permit) = tokio::time::timeout(Duration::from_secs(6), RESOLVE_GATE.acquire()).await else {
-        tracing::warn!(key = key, "trailer resolve queue busy");
-        return None;
-    };
+fn ytdlp_base_command(proxy: Option<&str>) -> Command {
     let mut cmd = Command::new("yt-dlp");
     cmd.kill_on_drop(true)
         .arg("--no-config")
@@ -143,16 +168,25 @@ async fn resolve_with_ytdlp(key: &str, proxy: Option<&str>) -> Option<ResolvedTr
         .arg("--no-warnings")
         .arg("--socket-timeout")
         .arg("8")
-        .arg("--print")
-        .arg("%(url)s")
-        .arg("--print")
-        .arg("%(http_headers)j")
         .arg("-f")
         .arg(FORMAT_SPEC);
     if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
         cmd.arg("--proxy").arg(p);
     }
-    cmd.arg(format!("https://www.youtube.com/watch?v={key}"));
+    cmd
+}
+
+async fn resolve_with_ytdlp(key: &str, proxy: Option<&str>) -> Option<ResolvedTrailer> {
+    let Ok(_permit) = tokio::time::timeout(Duration::from_secs(6), RESOLVE_GATE.acquire()).await else {
+        tracing::warn!(key = key, "trailer resolve queue busy");
+        return None;
+    };
+    let mut cmd = ytdlp_base_command(proxy);
+    cmd.arg("--print")
+        .arg("%(url)s")
+        .arg("--print")
+        .arg("%(http_headers)j")
+        .arg(format!("https://www.youtube.com/watch?v={key}"));
 
     let output = match tokio::time::timeout(RESOLVE_TIMEOUT, cmd.output()).await {
         Ok(Ok(o)) => o,
@@ -182,23 +216,6 @@ async fn resolve_with_ytdlp(key: &str, proxy: Option<&str>) -> Option<ResolvedTr
     parsed
 }
 
-async fn cached_resolve(key: &str, proxy: Option<&str>, force_refresh: bool) -> Option<ResolvedTrailer> {
-    if !force_refresh {
-        let now = Instant::now();
-        let guard = URL_CACHE.read().await;
-        if let Some(entry) = guard.get(key) {
-            if entry.expires_at > now {
-                return entry.value.clone();
-            }
-        }
-    }
-    let resolved = resolve_with_ytdlp(key, proxy).await;
-    let ttl = if resolved.is_some() { OK_TTL } else { MISS_TTL };
-    let mut guard = URL_CACHE.write().await;
-    cache_insert(&mut guard, key.to_owned(), resolved.clone(), ttl);
-    resolved
-}
-
 async fn fetch_upstream(
     client: &reqwest::Client,
     trailer: &ResolvedTrailer,
@@ -216,6 +233,121 @@ async fn fetch_upstream(
     req.send().await
 }
 
+struct PipeState {
+    first: Option<Bytes>,
+    stdout: ChildStdout,
+    _child: Child,
+    _permit: OwnedSemaphorePermit,
+    deadline: Instant,
+}
+
+async fn serve_via_ytdlp_pipe(key: &str, proxy: Option<&str>) -> Result<Response, AppError> {
+    let permit = tokio::time::timeout(Duration::from_secs(6), RESOLVE_GATE.clone().acquire_owned())
+        .await
+        .map_err(|_| AppError::new(StatusCode::TOO_MANY_REQUESTS, "trailer_busy", "Trailer stream busy"))?
+        .map_err(|_| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "trailer_gate", "Trailer gate closed"))?;
+
+    let mut cmd = ytdlp_base_command(proxy);
+    cmd.arg("--quiet")
+        .arg("-o")
+        .arg("-")
+        .arg(format!("https://www.youtube.com/watch?v={key}"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        tracing::warn!(key = key, error = %e, "failed to spawn yt-dlp pipe");
+        AppError::new(StatusCode::NOT_FOUND, "trailer_unavailable", "Trailer unavailable")
+    })?;
+
+    let Some(mut stdout) = child.stdout.take() else {
+        tracing::warn!(key = key, "yt-dlp pipe missing stdout");
+        return Err(AppError::new(
+            StatusCode::NOT_FOUND,
+            "trailer_unavailable",
+            "Trailer unavailable",
+        ));
+    };
+
+    let mut first_buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let first_len = match tokio::time::timeout(RESOLVE_TIMEOUT, stdout.read(&mut first_buf)).await {
+        Ok(Ok(n)) if n > 0 => n,
+        Ok(Ok(_)) => {
+            tracing::warn!(key = key, "yt-dlp pipe returned empty stream");
+            cache_put(key, CachedEntryValue::Miss, MISS_TTL).await;
+            return Err(AppError::new(
+                StatusCode::NOT_FOUND,
+                "trailer_unavailable",
+                "Trailer unavailable",
+            ));
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(key = key, error = %e, "yt-dlp pipe read failed");
+            return Err(AppError::new(
+                StatusCode::NOT_FOUND,
+                "trailer_unavailable",
+                "Trailer unavailable",
+            ));
+        }
+        Err(_) => {
+            tracing::warn!(key = key, "yt-dlp pipe timed out before first byte");
+            return Err(AppError::new(
+                StatusCode::NOT_FOUND,
+                "trailer_unavailable",
+                "Trailer unavailable",
+            ));
+        }
+    };
+    first_buf.truncate(first_len);
+
+    // Hold Child (kill_on_drop) and semaphore permit for the exact lifetime of the response stream.
+    let state = PipeState {
+        first: Some(Bytes::from(first_buf)),
+        stdout,
+        _child: child,
+        _permit: permit,
+        deadline: Instant::now() + STREAM_TIMEOUT,
+    };
+
+    let byte_stream = stream::unfold(state, |mut st| async move {
+        if let Some(chunk) = st.first.take() {
+            return Some((Ok::<Bytes, std::io::Error>(chunk), st));
+        }
+        if Instant::now() >= st.deadline {
+            return None;
+        }
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        match tokio::time::timeout(Duration::from_secs(20), st.stdout.read(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => None,
+            Ok(Ok(n)) => {
+                buf.truncate(n);
+                Some((Ok(Bytes::from(buf)), st))
+            }
+            Ok(Err(e)) => Some((Err(e), st)),
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCEPT_RANGES, "none")
+        .header(header::CACHE_CONTROL, "private, max-age=1800")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from_stream(byte_stream))
+        .map_err(|_| {
+            AppError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "trailer_response",
+                "failed to build trailer response",
+            )
+        })
+        .map(IntoResponse::into_response)
+}
+
+fn is_upstream_rejected(status: StatusCode) -> bool {
+    status == StatusCode::FORBIDDEN || status == StatusCode::GONE
+}
+
 /// Streams a clean MP4 trailer directly through memory (never touches disk).
 pub async fn serve(key: &str, proxy: Option<&str>, req_headers: &HeaderMap) -> Result<Response, AppError> {
     if !is_valid_youtube_key(key) {
@@ -225,9 +357,35 @@ pub async fn serve(key: &str, proxy: Option<&str>, req_headers: &HeaderMap) -> R
             "Invalid trailer key",
         ));
     }
-    let mut trailer = cached_resolve(key, proxy, false)
-        .await
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "trailer_unavailable", "Trailer unavailable"))?;
+
+    let mut trailer = match cache_get(key).await {
+        Some(CachedEntryValue::Miss) => {
+            return Err(AppError::new(
+                StatusCode::NOT_FOUND,
+                "trailer_unavailable",
+                "Trailer unavailable",
+            ));
+        }
+        Some(CachedEntryValue::PipeOnly) => {
+            return serve_via_ytdlp_pipe(key, proxy).await;
+        }
+        Some(CachedEntryValue::Url(t)) => t,
+        None => match resolve_with_ytdlp(key, proxy).await {
+            Some(t) => {
+                cache_put(key, CachedEntryValue::Url(t.clone()), OK_TTL).await;
+                t
+            }
+            None => {
+                cache_put(key, CachedEntryValue::Miss, MISS_TTL).await;
+                return Err(AppError::new(
+                    StatusCode::NOT_FOUND,
+                    "trailer_unavailable",
+                    "Trailer unavailable",
+                ));
+            }
+        },
+    };
+
     let client = http_client_for(proxy).await?;
     let range = req_headers.get(header::RANGE);
 
@@ -236,13 +394,29 @@ pub async fn serve(key: &str, proxy: Option<&str>, req_headers: &HeaderMap) -> R
         .map_err(|_| AppError::new(StatusCode::BAD_GATEWAY, "trailer_upstream", "Trailer fetch failed"))?;
 
     // If a cached Google link expired early, refresh once cleanly.
-    if upstream.status() == StatusCode::FORBIDDEN || upstream.status() == StatusCode::GONE {
-        trailer = cached_resolve(key, proxy, true)
-            .await
-            .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "trailer_unavailable", "Trailer unavailable"))?;
-        upstream = fetch_upstream(&client, &trailer, range)
-            .await
-            .map_err(|_| AppError::new(StatusCode::BAD_GATEWAY, "trailer_upstream", "Trailer fetch failed"))?;
+    if is_upstream_rejected(upstream.status()) {
+        if let Some(fresh) = resolve_with_ytdlp(key, proxy).await {
+            trailer = fresh;
+            cache_put(key, CachedEntryValue::Url(trailer.clone()), OK_TTL).await;
+            upstream = fetch_upstream(&client, &trailer, range)
+                .await
+                .map_err(|_| AppError::new(StatusCode::BAD_GATEWAY, "trailer_upstream", "Trailer fetch failed"))?;
+        } else {
+            tracing::warn!(key = key, "falling back to yt-dlp pipe after upstream rejection");
+            cache_put(key, CachedEntryValue::PipeOnly, OK_TTL).await;
+            return serve_via_ytdlp_pipe(key, proxy).await;
+        }
+    }
+
+    // Some googlevideo edges reject reqwest even on fresh URLs; stream straight via yt-dlp stdout.
+    if is_upstream_rejected(upstream.status()) {
+        tracing::warn!(
+            key = key,
+            status = %upstream.status(),
+            "upstream googlevideo rejected trailer request; switching to zero-disk yt-dlp pipe"
+        );
+        cache_put(key, CachedEntryValue::PipeOnly, OK_TTL).await;
+        return serve_via_ytdlp_pipe(key, proxy).await;
     }
 
     let status = upstream.status();
@@ -313,7 +487,12 @@ mod tests {
     fn cache_evicts_oldest_when_capped() {
         let mut map = HashMap::new();
         for i in 0..=MAX_CACHE_ENTRIES {
-            cache_insert(&mut map, format!("k{i}"), None, Duration::from_secs(60));
+            cache_insert(
+                &mut map,
+                format!("k{i}"),
+                CachedEntryValue::Miss,
+                Duration::from_secs(60),
+            );
         }
         assert_eq!(map.len(), MAX_CACHE_ENTRIES);
         assert!(map.contains_key(&format!("k{MAX_CACHE_ENTRIES}")));
@@ -327,5 +506,13 @@ mod tests {
         assert_eq!(t.headers.len(), 2);
         assert_eq!(t.headers[0], ("User-Agent".into(), "Mozilla/5.0".into()));
         assert!(parse_ytdlp_output("https://evil.com/x\n{}\n").is_none());
+    }
+
+    #[test]
+    fn detects_upstream_rejection_statuses() {
+        assert!(is_upstream_rejected(StatusCode::FORBIDDEN));
+        assert!(is_upstream_rejected(StatusCode::GONE));
+        assert!(!is_upstream_rejected(StatusCode::OK));
+        assert!(!is_upstream_rejected(StatusCode::PARTIAL_CONTENT));
     }
 }

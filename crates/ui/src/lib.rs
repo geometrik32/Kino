@@ -1685,17 +1685,82 @@ fn build_carousel_slides(release_alerts: &[ReleaseAlert], want_items: &[TitleSum
     slides
 }
 
-fn set_video_muted(video_id: &str, muted: bool) {
-    let flag = if muted { "true" } else { "false" };
-    let js = format!("const v = document.getElementById('{video_id}'); if (v) {{ v.muted = {flag}; }} return 0;");
+const TRAILER_LIFECYCLE_JS: &str = r#"
+if (!window.__kinoTrailerLifecycle) {
+  window.__kinoTrailerLifecycle = true;
+  window.__kinoPauseTrailers = () => {
+    if (window.__kinoHcTimer) { clearTimeout(window.__kinoHcTimer); window.__kinoHcTimer = null; }
+    document.querySelectorAll('video.trailer-video').forEach((v) => v.pause());
+  };
+  window.__kinoResumeTrailers = () => {
+    if (document.hidden) return;
+    document.querySelectorAll('video.trailer-video').forEach((v) => {
+      const m = v.dataset.kinoMuted !== '0';
+      v.defaultMuted = m;
+      v.muted = m;
+      if (m) v.setAttribute('muted', ''); else v.removeAttribute('muted');
+      if (v.dataset.kinoWantPlay === '1') {
+        v.play().catch(() => {});
+      }
+    });
+    if (window.__kinoHcSchedule) { window.__kinoHcSchedule(); }
+  };
+  window.__kinoSyncTrailer = (id, wantPlay, muted) => {
+    const v = document.getElementById(id);
+    if (!v) return;
+    v.dataset.kinoWantPlay = wantPlay ? '1' : '0';
+    v.dataset.kinoMuted = muted ? '1' : '0';
+    v.defaultMuted = !!muted;
+    v.muted = !!muted;
+    if (muted) v.setAttribute('muted', ''); else v.removeAttribute('muted');
+    if (wantPlay && !document.hidden) {
+      v.play().catch(() => {});
+    } else {
+      v.pause();
+    }
+  };
+  window.__kinoGuardTrailerPlaying = (id, wantPlay, muted) => {
+    const v = document.getElementById(id);
+    if (!v) return;
+    v.dataset.kinoWantPlay = wantPlay ? '1' : '0';
+    v.dataset.kinoMuted = muted ? '1' : '0';
+    v.defaultMuted = !!muted;
+    v.muted = !!muted;
+    if (muted) v.setAttribute('muted', ''); else v.removeAttribute('muted');
+    if (!wantPlay || document.hidden) {
+      v.pause();
+    }
+  };
+  const onVis = () => {
+    if (document.hidden) window.__kinoPauseTrailers();
+    else window.__kinoResumeTrailers();
+  };
+  document.addEventListener('visibilitychange', onVis);
+  window.addEventListener('pagehide', window.__kinoPauseTrailers);
+  document.addEventListener('freeze', window.__kinoPauseTrailers);
+}
+"#;
+
+fn install_trailer_lifecycle() {
+    let js = format!("{TRAILER_LIFECYCLE_JS} return 0;");
     spawn(async move {
         let _ = document::eval(&js).await;
     });
 }
 
-fn toggle_video_playback(video_id: &str, play: bool) {
-    let cmd = if play { "v.play().catch(()=>{})" } else { "v.pause()" };
-    let js = format!("const v = document.getElementById('{video_id}'); if (v) {{ {cmd}; }} return 0;");
+fn sync_trailer_video(video_id: &str, want_play: bool, muted: bool) {
+    let wp = if want_play { "true" } else { "false" };
+    let mu = if muted { "true" } else { "false" };
+    let js = format!("{TRAILER_LIFECYCLE_JS} window.__kinoSyncTrailer('{video_id}', {wp}, {mu}); return 0;");
+    spawn(async move {
+        let _ = document::eval(&js).await;
+    });
+}
+
+fn guard_trailer_playing(video_id: &str, want_play: bool, muted: bool) {
+    let wp = if want_play { "true" } else { "false" };
+    let mu = if muted { "true" } else { "false" };
+    let js = format!("{TRAILER_LIFECYCLE_JS} window.__kinoGuardTrailerPlaying('{video_id}', {wp}, {mu}); return 0;");
     spawn(async move {
         let _ = document::eval(&js).await;
     });
@@ -1746,31 +1811,48 @@ fn HomeCarousel(
         }
     }));
 
+    // Install visibility/background pause lifecycle once.
+    use_effect(|| {
+        install_trailer_lifecycle();
+    });
+
     // Reset swipe guard/video state and schedule a single cleared 18s auto-advance timer.
-    use_effect(use_reactive!(|cur_idx, phase, len| {
+    let active_trailer_for_fx = active_trailer.clone();
+    use_effect(use_reactive!(|cur_idx, phase, len, active_trailer_for_fx| {
         sw_reset.set(false);
         video_ready.set(false);
         let _ = (cur_idx, phase);
+        if active_trailer_for_fx.is_some() {
+            sync_trailer_video("hc-trailer-video", true, *muted.peek());
+        }
         if len <= 1 {
             spawn(async move {
-                let _ = document::eval("if (window.__kinoHcTimer) { clearTimeout(window.__kinoHcTimer); window.__kinoHcTimer = null; } return 0;").await;
+                let _ = document::eval("window.__kinoHcSchedule = null; if (window.__kinoHcTimer) { clearTimeout(window.__kinoHcTimer); window.__kinoHcTimer = null; } return 0;").await;
             });
             return;
         }
         spawn(async move {
             let _ = document::eval(
                 r#"
-                if (window.__kinoHcTimer) { clearTimeout(window.__kinoHcTimer); }
-                const bar = document.getElementById('hc-rail-fill');
-                if (bar) {
-                  bar.style.animation = 'none';
-                  void bar.offsetWidth;
-                  bar.style.animation = '';
-                }
-                window.__kinoHcTimer = setTimeout(() => {
+                window.__kinoHcSchedule = () => {
+                  if (window.__kinoHcTimer) { clearTimeout(window.__kinoHcTimer); window.__kinoHcTimer = null; }
+                  if (document.hidden) return;
                   const btn = document.getElementById('hc-auto-next');
-                  if (btn) btn.click();
-                }, 18000);
+                  if (!btn) { window.__kinoHcSchedule = null; return; }
+                  const bar = document.getElementById('hc-rail-fill');
+                  if (bar) {
+                    bar.style.animation = 'none';
+                    void bar.offsetWidth;
+                    bar.style.animation = '';
+                  }
+                  window.__kinoHcTimer = setTimeout(() => {
+                    window.__kinoHcTimer = null;
+                    if (document.hidden) return;
+                    const nextBtn = document.getElementById('hc-auto-next');
+                    if (nextBtn) nextBtn.click();
+                  }, 18000);
+                };
+                window.__kinoHcSchedule();
                 return 0;
                 "#,
             )
@@ -1915,12 +1997,18 @@ fn HomeCarousel(
                         id: "hc-trailer-video",
                         class: "trailer-video",
                         src: "{kino_core::trailer_url(yt_key)}",
-                        autoplay: true,
                         muted: muted(),
                         r#loop: true,
                         playsinline: true,
                         preload: "auto",
-                        onplaying: move |_| video_ready.set(true),
+                        "data-kino-want-play": "1",
+                        "data-kino-muted": if muted() { "1" } else { "0" },
+                        onloadedmetadata: move |_| sync_trailer_video("hc-trailer-video", true, *muted.peek()),
+                        oncanplay: move |_| sync_trailer_video("hc-trailer-video", true, *muted.peek()),
+                        onplaying: move |_| {
+                            guard_trailer_playing("hc-trailer-video", true, *muted.peek());
+                            video_ready.set(true);
+                        },
                         onpause: move |_| video_ready.set(false),
                         onerror: move |_| video_ready.set(false),
                     }
@@ -1946,7 +2034,7 @@ fn HomeCarousel(
                             e.stop_propagation();
                             let next_muted = !*muted.peek();
                             muted.set(next_muted);
-                            set_video_muted("hc-trailer-video", next_muted);
+                            sync_trailer_video("hc-trailer-video", true, next_muted);
                         },
                         Icon { svg: if muted() { icons::VOL_MUTE } else { icons::VOL }, class: "ic sm" }
                     }
@@ -2717,9 +2805,12 @@ pub fn TitleView(
         .map(str::to_owned);
     let key_for_reset = title_trailer_key.clone();
     use_effect(use_reactive!(|key_for_reset| {
-        let _ = key_for_reset;
+        install_trailer_lifecycle();
         title_video_ready.set(false);
         trailer_playing.set(true);
+        if key_for_reset.is_some() {
+            sync_trailer_video("title-trailer-video", true, *trailer_muted.peek());
+        }
     }));
     let rel_text = release_label.unwrap_or_else(|| "Выбрать раздачу".to_owned());
     let t_play = target.clone();
@@ -2767,7 +2858,7 @@ pub fn TitleView(
                 onclick: move |_| {
                     let next_playing = !*trailer_playing.peek();
                     trailer_playing.set(next_playing);
-                    toggle_video_playback("title-trailer-video", next_playing);
+                    sync_trailer_video("title-trailer-video", next_playing, *trailer_muted.peek());
                 },
                 if let Some(ref yt_key) = title_trailer_key {
                     video {
@@ -2775,12 +2866,25 @@ pub fn TitleView(
                         id: "title-trailer-video",
                         class: "trailer-video",
                         src: "{kino_core::trailer_url(yt_key)}",
-                        autoplay: true,
                         muted: trailer_muted(),
                         r#loop: true,
                         playsinline: true,
                         preload: "auto",
-                        onplaying: move |_| title_video_ready.set(true),
+                        "data-kino-want-play": if trailer_playing() { "1" } else { "0" },
+                        "data-kino-muted": if trailer_muted() { "1" } else { "0" },
+                        onloadedmetadata: move |_| {
+                            sync_trailer_video("title-trailer-video", *trailer_playing.peek(), *trailer_muted.peek());
+                        },
+                        oncanplay: move |_| {
+                            sync_trailer_video("title-trailer-video", *trailer_playing.peek(), *trailer_muted.peek());
+                        },
+                        onplaying: move |_| {
+                            let wp = *trailer_playing.peek();
+                            guard_trailer_playing("title-trailer-video", wp, *trailer_muted.peek());
+                            if wp {
+                                title_video_ready.set(true);
+                            }
+                        },
                         onpause: move |_| title_video_ready.set(false),
                         onerror: move |_| title_video_ready.set(false),
                     }
@@ -2795,7 +2899,7 @@ pub fn TitleView(
                             e.stop_propagation();
                             let next_muted = !*trailer_muted.peek();
                             trailer_muted.set(next_muted);
-                            set_video_muted("title-trailer-video", next_muted);
+                            sync_trailer_video("title-trailer-video", *trailer_playing.peek(), next_muted);
                         },
                         Icon { svg: if trailer_muted() { icons::VOL_MUTE } else { icons::VOL }, class: "ic sm" }
                     }

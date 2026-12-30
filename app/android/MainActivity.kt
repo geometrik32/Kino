@@ -218,6 +218,18 @@ class MainActivity : WryActivity() {
         }
     }
 
+    private fun pauseWebViewTrailers() {
+        mWebViewRef?.evaluateJavascript(
+            "if(window.__kinoPauseTrailers){window.__kinoPauseTrailers();}else{document.querySelectorAll('video.trailer-video').forEach(function(v){v.pause();});}",
+            null
+        )
+    }
+
+    override fun onPause() {
+        super.onPause()
+        pauseWebViewTrailers()
+    }
+
     override fun onResume() {
         super.onResume()
         if (awaitingInstallPermission) {
@@ -230,6 +242,9 @@ class MainActivity : WryActivity() {
         }
         applyLastCssInsets()
         findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
+        if (!isPlayerMode) {
+            mWebViewRef?.evaluateJavascript("if(window.__kinoResumeTrailers){window.__kinoResumeTrailers();}", null)
+        }
     }
 
     fun kinoCacheDir(): String = cacheDir.absolutePath
@@ -272,6 +287,7 @@ class MainActivity : WryActivity() {
 
     override fun onStart() {
         super.onStart()
+        mWebViewRef?.onResume()
         val idleMs = if (stoppedAtElapsedMs > 0L) {
             (SystemClock.elapsedRealtime() - stoppedAtElapsedMs).coerceAtLeast(0L)
         } else {
@@ -302,6 +318,8 @@ class MainActivity : WryActivity() {
 
     override fun onStop() {
         super.onStop()
+        pauseWebViewTrailers()
+        mWebViewRef?.onPause()
         stoppedAtElapsedMs = SystemClock.elapsedRealtime()
         tickerRunning = false
         mainHandler.removeCallbacks(tickRunnable)
@@ -341,6 +359,9 @@ class MainActivity : WryActivity() {
     fun kinoSetPlayerMode(on: Boolean) {
         isPlayerMode = on
         runOnUiThread {
+            if (on) {
+                pauseWebViewTrailers()
+            }
             requestedOrientation = if (on) {
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             } else {
