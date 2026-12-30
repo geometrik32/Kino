@@ -2270,16 +2270,14 @@ html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #
   bottom: 12px;
   z-index: 4;
 }
-/* Dedicated progress rail strictly between video frame and text (zero overlap) */
-.hc-rail,
-.title-trailer-rail {
+/* Dedicated progress rail for the 18s Home carousel auto-advance (zero overlap) */
+.hc-rail {
   height: 3.5px;
   width: 100%;
   background: var(--line-soft);
   overflow: hidden;
 }
-.hc-rail > div,
-.title-trailer-rail > div {
+.hc-rail > div {
   height: 100%;
   width: 0%;
   background: var(--accent);
@@ -2289,13 +2287,6 @@ html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #
 }
 .hc-rail-fill.is-auto-b {
   animation: kinoBarProgressB 18s linear forwards;
-}
-.title-rail-fill {
-  animation: kinoBarProgressA 18s linear infinite;
-  animation-play-state: paused;
-}
-.title-rail-fill.is-playing {
-  animation-play-state: running;
 }
 .hc-body {
   padding: 10px 14px 12px;
@@ -2373,7 +2364,6 @@ html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #
 /* Desktop keeps classic hero layout untouched */
 .hero-trailer-pill,
 .hero-trailer-mute,
-.title-trailer-rail,
 .series-sticky-tabs,
 .season-lbl-mob {
   display: none;
@@ -2633,9 +2623,6 @@ html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #
     right: calc(12px + var(--sar));
     bottom: 12px;
     z-index: 6;
-  }
-  .title-trailer-rail {
-    display: block;
   }
   .title-hero .title-grid {
     padding: 14px calc(16px + var(--sar)) 18px calc(16px + var(--sal));

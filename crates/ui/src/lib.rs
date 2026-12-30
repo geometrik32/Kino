@@ -2896,12 +2896,6 @@ pub fn TitleView(
                 }
                 div { class: "hero-bg", style: "{backdrop_style(s)}" }
             }
-            // Dedicated pure-CSS timeline rail strictly between video frame and text (zero IPC, zero overlap).
-            div { class: "title-trailer-rail",
-                div {
-                    class: if trailer_playing() { "title-rail-fill is-playing" } else { "title-rail-fill" },
-                }
-            }
             div { class: "title-grid",
                 div { class: "title-poster",
                     if let Some(p) = &s.poster_path {
