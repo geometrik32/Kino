@@ -670,6 +670,11 @@ pub fn image_url(path: &str, size: ImageSize) -> String {
     asset_url(&format!("/api/img/{}{}", size.tmdb(), path))
 }
 
+/// URL of a clean MP4 trailer stream proxied on the fly by the server (zero disk storage).
+pub fn trailer_url(key: &str) -> String {
+    asset_url(&format!("/api/trailer/{key}"))
+}
+
 /// "S02E06".
 pub fn episode_code(season: i32, episode: i32) -> String {
     format!("S{season:02}E{episode:02}")

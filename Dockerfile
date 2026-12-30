@@ -28,7 +28,15 @@ FROM debian:trixie-slim
 # Quick Sync / VA-API on the server's UHD 630 (pass /dev/dri to the container).
 RUN sed -i 's/Components: main/Components: main non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources \
  && apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates ffmpeg intel-media-va-driver-non-free \
+ && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg intel-media-va-driver-non-free python3 unzip \
+ && curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp" -o /usr/local/bin/yt-dlp \
+ && chmod 755 /usr/local/bin/yt-dlp \
+ && (case "$(dpkg --print-architecture)" in \
+       amd64) curl -fsSL "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip" -o /tmp/deno.zip ;; \
+       arm64) curl -fsSL "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-unknown-linux-gnu.zip" -o /tmp/deno.zip ;; \
+       *) exit 0 ;; \
+     esac && unzip -o /tmp/deno.zip -d /usr/local/bin && chmod 755 /usr/local/bin/deno && rm -f /tmp/deno.zip) \
+ && apt-get purge -y --auto-remove curl unzip \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/kino-server /src/target/release/kino-bot /usr/local/bin/
 COPY --from=build /out/web /srv/web

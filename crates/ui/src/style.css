@@ -2169,13 +2169,19 @@ html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #
 .hc-art {
   position: absolute;
   inset: -12px;
+  z-index: 2;
   background-size: cover;
   background-position: center 28%;
   transform: scale(1);
-  transition: transform 0.6s ease;
+  opacity: 1;
+  transition: opacity 0.65s ease, transform 0.6s ease;
+}
+.hc-art.is-video-ready {
+  opacity: 0;
+  pointer-events: none;
 }
 .hc-art.is-playing {
-  animation: kinoKenBurns 11s ease-in-out infinite alternate;
+  animation: kinoKenBurns 18s ease-in-out infinite alternate;
 }
 @keyframes kinoKenBurns {
   0% { transform: scale(1.0) translate(0, 0); }
@@ -2192,21 +2198,21 @@ html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #
 .hc-hidden-next {
   display: none;
 }
-.yt-trailer-frame {
+.trailer-video {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
+  object-fit: cover;
   border: 0;
   pointer-events: none;
   z-index: 1;
-  transform: scale(1.18);
-  background: transparent;
+  background: #0B121B;
 }
 .hc-scrim {
   position: absolute;
   inset: 0;
-  z-index: 2;
+  z-index: 3;
   background: linear-gradient(180deg, rgba(10, 16, 24, 0.42) 0%, transparent 45%, rgba(10, 16, 24, 0.34) 100%);
   pointer-events: none;
 }
@@ -2215,7 +2221,7 @@ html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #
   top: 12px;
   left: 12px;
   right: 12px;
-  z-index: 3;
+  z-index: 4;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2262,7 +2268,7 @@ html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #
   position: absolute;
   right: 12px;
   bottom: 12px;
-  z-index: 3;
+  z-index: 4;
 }
 /* Dedicated progress rail strictly between video frame and text (zero overlap) */
 .hc-rail,
@@ -2279,10 +2285,10 @@ html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #
   background: var(--accent);
 }
 .hc-rail-fill.is-auto-a {
-  animation: kinoBarProgressA 9s linear forwards;
+  animation: kinoBarProgressA 18s linear forwards;
 }
 .hc-rail-fill.is-auto-b {
-  animation: kinoBarProgressB 9s linear forwards;
+  animation: kinoBarProgressB 18s linear forwards;
 }
 .title-rail-fill {
   animation: kinoBarProgressA 18s linear infinite;
@@ -2418,14 +2424,21 @@ html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #
   }
   .hero-art.is-trailer-preview .hero-bg {
     inset: -14px;
+    z-index: 2;
+    opacity: 1;
+    transition: opacity 0.65s ease;
     transform: scale(1);
-    animation: kinoKenBurns 11s ease-in-out infinite alternate;
+    animation: kinoKenBurns 18s ease-in-out infinite alternate;
     animation-play-state: paused;
   }
   .hero-art.is-trailer-preview.is-playing .hero-bg {
     animation-play-state: running;
   }
+  .hero-art.is-trailer-preview.is-video-ready .hero-bg {
+    opacity: 0;
+  }
   .hero-art.is-trailer-preview::after {
+    z-index: 3;
     background: linear-gradient(180deg, rgba(10, 16, 24, 0.56) 0%, transparent 45%, rgba(10, 16, 24, 0.30) 100%);
   }
   .hero-trailer-pill {

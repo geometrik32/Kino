@@ -1685,16 +1685,17 @@ fn build_carousel_slides(release_alerts: &[ReleaseAlert], want_items: &[TitleSum
     slides
 }
 
-fn youtube_embed_url(key: &str) -> String {
-    format!(
-        "https://www.youtube-nocookie.com/embed/{key}?autoplay=1&mute=1&controls=0&rel=0&playsinline=1&loop=1&playlist={key}&enablejsapi=1&modestbranding=1"
-    )
+fn set_video_muted(video_id: &str, muted: bool) {
+    let flag = if muted { "true" } else { "false" };
+    let js = format!("const v = document.getElementById('{video_id}'); if (v) {{ v.muted = {flag}; }} return 0;");
+    spawn(async move {
+        let _ = document::eval(&js).await;
+    });
 }
 
-fn send_yt_cmd(iframe_id: &str, cmd: &'static str) {
-    let js = format!(
-        "const f = document.getElementById('{iframe_id}'); if (f && f.contentWindow) {{ f.contentWindow.postMessage(JSON.stringify({{event:'command',func:'{cmd}',args:[]}}), 'https://www.youtube-nocookie.com'); }} return 0;"
-    );
+fn toggle_video_playback(video_id: &str, play: bool) {
+    let cmd = if play { "v.play().catch(()=>{})" } else { "v.pause()" };
+    let js = format!("const v = document.getElementById('{video_id}'); if (v) {{ {cmd}; }} return 0;");
     spawn(async move {
         let _ = document::eval(&js).await;
     });
@@ -1714,6 +1715,7 @@ fn HomeCarousel(
     let mut active_idx = use_signal(|| 0usize);
     let mut anim_phase = use_signal(|| 0u64);
     let mut muted = use_signal(|| true);
+    let mut video_ready = use_signal(|| false);
     // Non-reactive gesture state: never triggers a re-render mid-tap or eats the next click.
     let pointer_x = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(None::<f64>)));
     let swiped = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(false)));
@@ -1744,9 +1746,10 @@ fn HomeCarousel(
         }
     }));
 
-    // Reset swipe guard and schedule a single cleared 9s auto-advance timer (no polling loops).
+    // Reset swipe guard/video state and schedule a single cleared 18s auto-advance timer.
     use_effect(use_reactive!(|cur_idx, phase, len| {
         sw_reset.set(false);
+        video_ready.set(false);
         let _ = (cur_idx, phase);
         if len <= 1 {
             spawn(async move {
@@ -1767,7 +1770,7 @@ fn HomeCarousel(
                 window.__kinoHcTimer = setTimeout(() => {
                   const btn = document.getElementById('hc-auto-next');
                   if (btn) btn.click();
-                }, 9000);
+                }, 18000);
                 return 0;
                 "#,
             )
@@ -1906,22 +1909,26 @@ fn HomeCarousel(
                     }
                     open_slide(slide_open.clone());
                 },
+                if let Some(ref yt_key) = active_trailer {
+                    video {
+                        key: "hc-vid-{yt_key}",
+                        id: "hc-trailer-video",
+                        class: "trailer-video",
+                        src: "{kino_core::trailer_url(yt_key)}",
+                        autoplay: true,
+                        muted: muted(),
+                        r#loop: true,
+                        playsinline: true,
+                        preload: "auto",
+                        onplaying: move |_| video_ready.set(true),
+                        onpause: move |_| video_ready.set(false),
+                        onerror: move |_| video_ready.set(false),
+                    }
+                }
                 div {
                     key: "hc-art-{cur_idx}",
-                    class: "hc-art is-playing",
+                    class: if video_ready() { "hc-art is-playing is-video-ready" } else { "hc-art is-playing" },
                     style: "{bg}",
-                }
-                if let Some(ref yt_key) = active_trailer {
-                    iframe {
-                        key: "hc-yt-{yt_key}",
-                        id: "hc-yt-trailer",
-                        class: "yt-trailer-frame",
-                        src: "{youtube_embed_url(yt_key)}",
-                        title: "{title_txt}",
-                        allow: "autoplay; encrypted-media",
-                        referrerpolicy: "strict-origin-when-cross-origin",
-                        tabindex: "-1",
-                    }
                 }
                 div { class: "hc-scrim" }
                 div { class: "hc-top-row",
@@ -1930,17 +1937,19 @@ fn HomeCarousel(
                         span { "{badge_txt}" }
                     }
                 }
-                button {
-                    class: "hc-mute-btn",
-                    r#type: "button",
-                    "aria-label": if muted() { "Включить звук" } else { "Выключить звук" },
-                    onclick: move |e: Event<MouseData>| {
-                        e.stop_propagation();
-                        let next_muted = !*muted.peek();
-                        muted.set(next_muted);
-                        send_yt_cmd("hc-yt-trailer", if next_muted { "mute" } else { "unMute" });
-                    },
-                    Icon { svg: if muted() { icons::VOL_MUTE } else { icons::VOL }, class: "ic sm" }
+                if video_ready() {
+                    button {
+                        class: "hc-mute-btn",
+                        r#type: "button",
+                        "aria-label": if muted() { "Включить звук" } else { "Выключить звук" },
+                        onclick: move |e: Event<MouseData>| {
+                            e.stop_propagation();
+                            let next_muted = !*muted.peek();
+                            muted.set(next_muted);
+                            set_video_muted("hc-trailer-video", next_muted);
+                        },
+                        Icon { svg: if muted() { icons::VOL_MUTE } else { icons::VOL }, class: "ic sm" }
+                    }
                 }
             }
             // Dedicated pure-CSS timeline rail strictly BETWEEN media frame and text (zero overlap).
@@ -2565,6 +2574,7 @@ pub fn TitleView(
     let mut overview_expanded = use_signal(|| false);
     let mut trailer_muted = use_signal(|| true);
     let mut trailer_playing = use_signal(|| true);
+    let mut title_video_ready = use_signal(|| false);
     let tip = use_tip();
     let s = &details.summary;
     let is_series = s.kind == MediaKind::Tv;
@@ -2705,6 +2715,12 @@ pub fn TitleView(
         .as_deref()
         .filter(|k| kino_core::is_valid_youtube_key(k))
         .map(str::to_owned);
+    let key_for_reset = title_trailer_key.clone();
+    use_effect(use_reactive!(|key_for_reset| {
+        let _ = key_for_reset;
+        title_video_ready.set(false);
+        trailer_playing.set(true);
+    }));
     let rel_text = release_label.unwrap_or_else(|| "Выбрать раздачу".to_owned());
     let t_play = target.clone();
     let t_rel = target.clone();
@@ -2740,36 +2756,49 @@ pub fn TitleView(
         }
         div { class: "title-hero",
             div {
-                class: if trailer_playing() { "hero-art is-trailer-preview is-playing" } else { "hero-art is-trailer-preview" },
+                class: {
+                    match (trailer_playing(), title_video_ready()) {
+                        (true, true) => "hero-art is-trailer-preview is-playing is-video-ready",
+                        (true, false) => "hero-art is-trailer-preview is-playing",
+                        (false, true) => "hero-art is-trailer-preview is-video-ready",
+                        (false, false) => "hero-art is-trailer-preview",
+                    }
+                },
                 onclick: move |_| {
                     let next_playing = !*trailer_playing.peek();
                     trailer_playing.set(next_playing);
-                    send_yt_cmd("title-yt-trailer", if next_playing { "playVideo" } else { "pauseVideo" });
+                    toggle_video_playback("title-trailer-video", next_playing);
                 },
-                div { class: "hero-bg", style: "{backdrop_style(s)}" }
                 if let Some(ref yt_key) = title_trailer_key {
-                    iframe {
-                        key: "title-yt-{yt_key}",
-                        id: "title-yt-trailer",
-                        class: "yt-trailer-frame",
-                        src: "{youtube_embed_url(yt_key)}",
-                        title: "{s.title}",
-                        allow: "autoplay; encrypted-media",
-                        referrerpolicy: "strict-origin-when-cross-origin",
-                        tabindex: "-1",
+                    video {
+                        key: "title-vid-{yt_key}",
+                        id: "title-trailer-video",
+                        class: "trailer-video",
+                        src: "{kino_core::trailer_url(yt_key)}",
+                        autoplay: true,
+                        muted: trailer_muted(),
+                        r#loop: true,
+                        playsinline: true,
+                        preload: "auto",
+                        onplaying: move |_| title_video_ready.set(true),
+                        onpause: move |_| title_video_ready.set(false),
+                        onerror: move |_| title_video_ready.set(false),
                     }
                 }
-                button {
-                    class: "hero-trailer-mute",
-                    r#type: "button",
-                    "aria-label": if trailer_muted() { "Включить звук" } else { "Выключить звук" },
-                    onclick: move |e: Event<MouseData>| {
-                        e.stop_propagation();
-                        let next_muted = !*trailer_muted.peek();
-                        trailer_muted.set(next_muted);
-                        send_yt_cmd("title-yt-trailer", if next_muted { "mute" } else { "unMute" });
-                    },
-                    Icon { svg: if trailer_muted() { icons::VOL_MUTE } else { icons::VOL }, class: "ic sm" }
+                div { class: "hero-bg", style: "{backdrop_style(s)}" }
+                if title_video_ready() {
+                    button {
+                        class: "hero-trailer-mute",
+                        r#type: "button",
+                        "aria-label": if trailer_muted() { "Включить звук" } else { "Выключить звук" },
+                        onclick: move |e: Event<MouseData>| {
+                            e.stop_propagation();
+                            let next_muted = !*trailer_muted.peek();
+                            trailer_muted.set(next_muted);
+                            set_video_muted("title-trailer-video", next_muted);
+                        },
+                        Icon { svg: if trailer_muted() { icons::VOL_MUTE } else { icons::VOL }, class: "ic sm" }
+                    }
                 }
             }
             // Dedicated pure-CSS timeline rail strictly between video frame and text (zero IPC, zero overlap).

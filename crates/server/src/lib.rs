@@ -17,6 +17,7 @@ pub mod social;
 pub mod sync;
 pub mod telegram_auth;
 pub mod torrent;
+pub mod trailer;
 pub mod userdata;
 mod viewing;
 
@@ -79,6 +80,7 @@ async fn response_headers(req: Request, next: Next, web_asset: Option<HeaderValu
                 if !path.starts_with("/api/stream/")
                     && !path.starts_with("/api/img/")
                     && !path.starts_with("/api/avatar/")
+                    && !path.starts_with("/api/trailer/")
                 {
                     headers.insert(HeaderName::from_static("x-kino-web-asset"), tag);
                 }

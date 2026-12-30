@@ -51,6 +51,7 @@ impl IpLimiter {
 
 static AUTH_LIMITER: LazyLock<IpLimiter> = LazyLock::new(|| IpLimiter::new(Duration::from_secs(60), 30));
 static IMG_LIMITER: LazyLock<IpLimiter> = LazyLock::new(|| IpLimiter::new(Duration::from_secs(60), 600));
+static TRAILER_LIMITER: LazyLock<IpLimiter> = LazyLock::new(|| IpLimiter::new(Duration::from_secs(60), 90));
 
 fn client_key(headers: &HeaderMap) -> String {
     headers
@@ -151,6 +152,7 @@ pub fn router() -> Router<AppState> {
         .route("/person/{id}", get(person))
         .route("/catalog/tv/{tmdb_id}/season/{number}", get(catalog_season))
         .route("/img/{size}/{file}", get(image))
+        .route("/trailer/{key}", get(trailer))
         .route("/avatar/{token}", get(crate::avatar::serve))
         .route("/sync/join", post(crate::sync::join))
         .route("/sync/parties", get(crate::sync::parties))
@@ -2414,4 +2416,20 @@ mod tests {
         assert_eq!(targets, vec![(1, 1), (1, 2), (2, 1), (2, 2)]);
         assert_eq!(done_seasons, vec![1, 2]);
     }
+}
+
+/// Zero-disk MP4 trailer stream proxy (`<video>` cannot send Authorization headers).
+async fn trailer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Result<axum::response::Response, AppError> {
+    if !TRAILER_LIMITER.check(&client_key(&headers)) {
+        return Err(AppError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many trailer requests",
+        ));
+    }
+    crate::trailer::serve(&key, state.config.tmdb_proxy.as_deref(), &headers).await
 }
