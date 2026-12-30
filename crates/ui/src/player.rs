@@ -490,6 +490,7 @@ pub fn PlayerView(
     #[props(default)] on_cancel_download: Option<EventHandler<i64>>,
     #[props(default)] on_switch_to_disk: Option<EventHandler<()>>,
     #[props(default)] lag_sec: Option<u32>,
+    #[props(default)] quiet_resume: bool,
     #[props(default)] on_dismiss_disk_prompt: Option<EventHandler<()>>,
     #[props(default)] on_jump_episode: Option<EventHandler<(i32, i32)>>,
     #[props(default)] on_lock: Option<EventHandler<bool>>,
@@ -986,7 +987,7 @@ pub fn PlayerView(
                         if s.sync_members.len() > 1 {
                             {
                                 let sync_count = s.sync_members.len();
-                                let sync_wait = !s.sync_waiting_for.is_empty();
+                                let sync_wait = !quiet_resume && !s.sync_waiting_for.is_empty();
                                 let sync_title = if sync_wait {
                                     format!("Синхронизация ({sync_count} устр.) · ждём: {}", s.sync_waiting_for.join(", "))
                                 } else {
@@ -1016,7 +1017,7 @@ pub fn PlayerView(
                     }
                 }
 
-                if busy {
+                if busy && !quiet_resume {
                     div { class: "p-center",
                         if let Some(pr) = &s.progress {
                             ConnectProgress { progress: pr.clone() }
@@ -1029,7 +1030,7 @@ pub fn PlayerView(
                             }
                         }
                     }
-                } else if (s.paused || s.touch_controls) && s.menu.is_none() && s.error.is_none() {
+                } else if !busy && (s.paused || s.touch_controls) && s.menu.is_none() && s.error.is_none() {
                     // On touch devices, tapping reveals the center Pause/Play button alongside the controls
                     // (hidden via CSS when controls fade out); desktop shows it only while paused.
                     button {

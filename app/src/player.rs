@@ -512,6 +512,16 @@ fn release_label(r: &ReleaseChoiceUpdate) -> String {
     }
 }
 
+const RESUME_NOTICE_DELAY_MS: u32 = 2_000;
+
+fn hide_resume_notice(preparing: Option<u64>, elapsed: Option<u64>, room: &SyncState, status: Option<&str>) -> bool {
+    preparing.is_some()
+        && preparing != elapsed
+        && room.waiting
+        && !room.paused
+        && status.is_none_or(|text| text == waiting_label(room))
+}
+
 fn waiting_label(st: &SyncState) -> String {
     if st.waiting_for.is_empty() {
         "Ждём синхронизацию с другим устройством…".into()
@@ -1109,6 +1119,7 @@ pub fn Player(
     // Synchronization state.
     let mut personal_audio = use_signal(|| false);
     let mut preparing_play = use_signal(|| None::<u64>);
+    let mut resume_notice_elapsed = use_signal(|| None::<u64>);
     let mut lag_sec = use_signal(|| None::<u32>);
     let mut sync_state = use_signal(|| None::<SyncState>);
     let mut sync_connected = use_signal(|| false);
@@ -2833,6 +2844,15 @@ pub fn Player(
                                                 if st.event == SyncEventKind::Play && st.waiting {
                                                     let preparing_revision = st.revision;
                                                     preparing_play.set(Some(preparing_revision));
+                                                    resume_notice_elapsed.set(None);
+                                                    spawn(async move {
+                                                        platform::sleep(RESUME_NOTICE_DELAY_MS).await;
+                                                        if !closing()
+                                                            && *preparing_play.peek() == Some(preparing_revision)
+                                                        {
+                                                            resume_notice_elapsed.set(Some(preparing_revision));
+                                                        }
+                                                    });
                                                     let target_pos = st.position_sec;
                                                     if let Some(v) = video() {
                                                         let diff = (offset() + v.current_time() - target_pos).abs();
@@ -5494,6 +5514,12 @@ pub fn Player(
     let start_fetch_qual = start_play_fetch.clone();
     let save_qual = save.clone();
 
+    let quiet_resume = shown.waiting
+        && shown.progress.is_none()
+        && shown.error.is_none()
+        && sync_state.peek().as_ref().is_some_and(|room| {
+            hide_resume_notice(preparing_play(), resume_notice_elapsed(), room, shown.status.as_deref())
+        });
     rsx! {
         native::BackButton {
             on_back: move |_| {
@@ -5510,6 +5536,7 @@ pub fn Player(
         }
         PlayerView {
             state: shown,
+            quiet_resume,
             window_chrome,
             on_tap: {
                 let mut toggle_play = toggle_play.clone();
@@ -6432,6 +6459,20 @@ mod tests {
         assert!(native_stall.contains("остановилось"));
         assert!(native_stall.contains("сервера"));
         assert!(native_stall.contains("7 с"));
+    }
+
+    #[test]
+    fn resume_notice_is_delayed_only_for_the_current_play() {
+        let mut room = sample_sync_state(false, 2, SyncEventKind::Play, None);
+        room.waiting = true;
+        let label = waiting_label(&room);
+        assert!(hide_resume_notice(Some(1), None, &room, Some(&label)));
+        assert!(!hide_resume_notice(Some(1), Some(1), &room, Some(&label)));
+        assert!(hide_resume_notice(Some(2), Some(1), &room, None));
+        assert!(!hide_resume_notice(None, None, &room, Some(&label)));
+        assert!(!hide_resume_notice(Some(1), None, &room, Some("Загрузка видео")));
+        room.waiting = false;
+        assert!(!hide_resume_notice(Some(1), None, &room, None));
     }
 
     #[test]
