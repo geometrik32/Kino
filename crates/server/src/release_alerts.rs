@@ -1085,6 +1085,7 @@ mod tests {
             release_date: Some("2025-07-11".into()),
             next_episode: None,
             alternative_titles: Vec::new(),
+            trailer_key: None,
         }
     }
 

@@ -1685,49 +1685,93 @@ fn build_carousel_slides(release_alerts: &[ReleaseAlert], want_items: &[TitleSum
     slides
 }
 
+fn youtube_embed_url(key: &str) -> String {
+    format!(
+        "https://www.youtube-nocookie.com/embed/{key}?autoplay=1&mute=1&controls=0&rel=0&playsinline=1&loop=1&playlist={key}&enablejsapi=1&modestbranding=1"
+    )
+}
+
+fn send_yt_cmd(iframe_id: &str, cmd: &'static str) {
+    let js = format!(
+        "const f = document.getElementById('{iframe_id}'); if (f && f.contentWindow) {{ f.contentWindow.postMessage(JSON.stringify({{event:'command',func:'{cmd}',args:[]}}), 'https://www.youtube-nocookie.com'); }} return 0;"
+    );
+    spawn(async move {
+        let _ = document::eval(&js).await;
+    });
+}
+
 #[component]
 fn HomeCarousel(
     release_alerts: Vec<ReleaseAlert>,
     want_items: Vec<TitleSummary>,
+    #[props(default)] trailer_keys: std::collections::HashMap<(MediaKind, i64), Option<String>>,
+    #[props(default)] on_need_trailer: Option<EventHandler<(MediaKind, i64)>>,
     on_open: EventHandler<TitleSummary>,
     on_play_alert: Option<EventHandler<ReleaseAlert>>,
 ) -> Element {
     let slides = build_carousel_slides(&release_alerts, &want_items);
     let len = slides.len();
     let mut active_idx = use_signal(|| 0usize);
+    let mut anim_phase = use_signal(|| 0u64);
     let mut muted = use_signal(|| true);
-    let mut preview_playing = use_signal(|| false);
-    let mut progress_pct = use_signal(|| 0.0f64);
-    let mut pointer_x = use_signal(|| None::<f64>);
+    // Non-reactive gesture state: never triggers a re-render mid-tap or eats the next click.
+    let pointer_x = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(None::<f64>)));
+    let swiped = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(false)));
+    let px_down = pointer_x.clone();
+    let sw_down = swiped.clone();
+    let px_up = pointer_x.clone();
+    let sw_up = swiped.clone();
+    let sw_media = swiped.clone();
+    let sw_body = swiped.clone();
+    let sw_reset = swiped.clone();
 
     let cur_idx = if len == 0 { 0 } else { active_idx() % len };
+    let phase = anim_phase();
+    let slide_key = slides.get(cur_idx).map(|s| match s {
+        CarouselSlide::Alert(a) => (a.kind, a.tmdb_id),
+        CarouselSlide::Want(t) => (t.kind, t.tmdb_id),
+    });
+    let active_trailer: Option<String> = slide_key
+        .and_then(|k| trailer_keys.get(&k))
+        .and_then(|v| v.clone())
+        .filter(|k| kino_core::is_valid_youtube_key(k));
+    let needs_fetch = slide_key.is_some_and(|k| !trailer_keys.contains_key(&k));
+    use_effect(use_reactive!(|slide_key, needs_fetch| {
+        if needs_fetch {
+            if let (Some(k), Some(cb)) = (slide_key, on_need_trailer) {
+                cb.call(k);
+            }
+        }
+    }));
 
-    // Smooth delayed preview motion + auto-advance rail strictly below media (never overlaps text).
-    use_effect(use_reactive!(|cur_idx, len| {
-        preview_playing.set(false);
-        progress_pct.set(0.0);
-        if len == 0 {
+    // Reset swipe guard and schedule a single cleared 9s auto-advance timer (no polling loops).
+    use_effect(use_reactive!(|cur_idx, phase, len| {
+        sw_reset.set(false);
+        let _ = (cur_idx, phase);
+        if len <= 1 {
+            spawn(async move {
+                let _ = document::eval("if (window.__kinoHcTimer) { clearTimeout(window.__kinoHcTimer); window.__kinoHcTimer = null; } return 0;").await;
+            });
             return;
         }
         spawn(async move {
-            // Brief settle pause before preview motion starts (~1s).
-            let _ = document::eval("await new Promise(r => setTimeout(r, 1000)); return 0;").await;
-            if *active_idx.peek() % len != cur_idx {
-                return;
-            }
-            preview_playing.set(true);
-            let mut pct = 0.0f64;
-            while pct < 100.0 {
-                let _ = document::eval("await new Promise(r => setTimeout(r, 250)); return 0;").await;
-                if *active_idx.peek() % len != cur_idx {
-                    return;
+            let _ = document::eval(
+                r#"
+                if (window.__kinoHcTimer) { clearTimeout(window.__kinoHcTimer); }
+                const bar = document.getElementById('hc-rail-fill');
+                if (bar) {
+                  bar.style.animation = 'none';
+                  void bar.offsetWidth;
+                  bar.style.animation = '';
                 }
-                pct = (pct + 3.2).min(100.0);
-                progress_pct.set(pct);
-            }
-            if len > 1 && *active_idx.peek() % len == cur_idx {
-                active_idx.set((cur_idx + 1) % len);
-            }
+                window.__kinoHcTimer = setTimeout(() => {
+                  const btn = document.getElementById('hc-auto-next');
+                  if (btn) btn.click();
+                }, 9000);
+                return 0;
+                "#,
+            )
+            .await;
         });
     }));
 
@@ -1736,7 +1780,7 @@ fn HomeCarousel(
     }
 
     let slide = slides[cur_idx].clone();
-    let (badge_cls, badge_txt, bg, title_txt, meta_txt, desc_txt, cta_txt) = match &slide {
+    let (badge_cls, badge_txt, bg, title_txt, meta_txt, cta_txt) = match &slide {
         CarouselSlide::Alert(a) => {
             let prefix = if a.is_early {
                 "В качестве"
@@ -1762,28 +1806,26 @@ fn HomeCarousel(
                 .as_ref()
                 .map(|t| t.title.clone())
                 .unwrap_or_else(|| kind_label(a.kind).to_owned());
-            let meta = a
-                .release_meta
-                .clone()
-                .or_else(|| {
-                    a.title
-                        .as_ref()
-                        .and_then(|t| t.year.map(|y| format!("{} · {y}", kind_label(t.kind))))
-                })
-                .unwrap_or_else(|| kind_label(a.kind).to_owned());
-            let desc = a.title.as_ref().and_then(|t| t.overview.clone()).unwrap_or_else(|| {
-                if a.is_early {
-                    "Доступен релиз в хорошем качестве — можно смотреть сразу.".to_owned()
-                } else {
-                    "Эта же карточка закреплена в «Продолжить просмотр» ниже.".to_owned()
+            let mut m = vec![kind_label(a.kind).to_owned()];
+            if let Some(t) = a.title.as_ref() {
+                if let Some(y) = t.year {
+                    m.push(y.to_string());
                 }
-            });
+                if let Some(r) = rating(t) {
+                    m.push(format!("★ {r}"));
+                }
+            }
+            let meta = if m.len() > 1 {
+                m.join(" · ")
+            } else {
+                a.release_meta.clone().unwrap_or_else(|| kind_label(a.kind).to_owned())
+            };
             let cta = if a.kind == MediaKind::Tv && a.season > 0 && a.episode > 0 {
                 format!("Смотреть {}", episode_code(a.season, a.episode))
             } else {
                 "Смотреть".to_owned()
             };
-            (cls, badge, bg, title, meta, desc, cta)
+            (cls, badge, bg, title, meta, cta)
         }
         CarouselSlide::Want(t) => {
             let mut m = vec![kind_label(t.kind).to_owned()];
@@ -1793,25 +1835,17 @@ fn HomeCarousel(
             if let Some(r) = rating(t) {
                 m.push(format!("★ {r}"));
             }
-            let desc = t
-                .overview
-                .clone()
-                .unwrap_or_else(|| "Из вашего списка «Хочу посмотреть».".to_owned());
             (
                 "ra-badge want",
                 "Хочу посмотреть".to_owned(),
                 backdrop_style(t),
                 t.title.clone(),
                 m.join(" · "),
-                desc,
                 "Смотреть".to_owned(),
             )
         }
     };
 
-    let is_playing = preview_playing();
-    let art_cls = if is_playing { "hc-art is-playing" } else { "hc-art" };
-    let prog = progress_pct();
     let slide_open = slide.clone();
     let slide_btn = slide.clone();
 
@@ -1830,35 +1864,70 @@ fn HomeCarousel(
         div {
             class: "home-carousel",
             onpointerdown: move |e: Event<PointerData>| {
-                pointer_x.set(Some(e.client_coordinates().x));
+                sw_down.set(false);
+                px_down.set(Some(e.client_coordinates().x));
             },
             onpointerup: move |e: Event<PointerData>| {
-                if let Some(start_x) = pointer_x.take() {
+                if let Some(start_x) = px_up.take() {
                     let dx = e.client_coordinates().x - start_x;
-                    if len > 1 && dx.abs() > 38.0 {
-                        if dx < 0.0 {
-                            active_idx.set((cur_idx + 1) % len);
+                    if len > 1 && dx.abs() > 42.0 {
+                        sw_up.set(true);
+                        let next = if dx < 0.0 {
+                            (cur_idx + 1) % len
                         } else {
-                            active_idx.set((cur_idx + len - 1) % len);
-                        }
+                            (cur_idx + len - 1) % len
+                        };
+                        active_idx.set(next);
+                        let next_phase = anim_phase.peek().wrapping_add(1);
+                        anim_phase.set(next_phase);
                     }
                 }
             },
+            button {
+                id: "hc-auto-next",
+                class: "hc-hidden-next",
+                r#type: "button",
+                "aria-hidden": "true",
+                tabindex: "-1",
+                onclick: move |_| {
+                    if len > 1 {
+                        let next_idx = active_idx.peek().wrapping_add(1) % len;
+                        let next_phase = anim_phase.peek().wrapping_add(1);
+                        active_idx.set(next_idx);
+                        anim_phase.set(next_phase);
+                    }
+                },
+            }
             div {
                 class: "hc-media",
-                onclick: move |_| open_slide(slide_open.clone()),
-                div { class: "{art_cls}", style: "{bg}" }
+                onclick: move |_| {
+                    if sw_media.replace(false) {
+                        return;
+                    }
+                    open_slide(slide_open.clone());
+                },
+                div {
+                    key: "hc-art-{cur_idx}",
+                    class: "hc-art is-playing",
+                    style: "{bg}",
+                }
+                if let Some(ref yt_key) = active_trailer {
+                    iframe {
+                        key: "hc-yt-{yt_key}",
+                        id: "hc-yt-trailer",
+                        class: "yt-trailer-frame",
+                        src: "{youtube_embed_url(yt_key)}",
+                        title: "{title_txt}",
+                        allow: "autoplay; encrypted-media",
+                        referrerpolicy: "strict-origin-when-cross-origin",
+                        tabindex: "-1",
+                    }
+                }
                 div { class: "hc-scrim" }
                 div { class: "hc-top-row",
                     span { class: "{badge_cls}",
                         span { class: "ra-dot" }
                         span { "{badge_txt}" }
-                    }
-                }
-                if is_playing {
-                    span { class: "hc-preview-pill",
-                        span { class: "live-dot" }
-                        "Заставка"
                     }
                 }
                 button {
@@ -1867,26 +1936,44 @@ fn HomeCarousel(
                     "aria-label": if muted() { "Включить звук" } else { "Выключить звук" },
                     onclick: move |e: Event<MouseData>| {
                         e.stop_propagation();
-                        muted.toggle();
+                        let next_muted = !*muted.peek();
+                        muted.set(next_muted);
+                        send_yt_cmd("hc-yt-trailer", if next_muted { "mute" } else { "unMute" });
                     },
                     Icon { svg: if muted() { icons::VOL_MUTE } else { icons::VOL }, class: "ic sm" }
                 }
             }
-            // Dedicated timeline rail strictly BETWEEN media frame and text (never over letters).
+            // Dedicated pure-CSS timeline rail strictly BETWEEN media frame and text (zero overlap).
             div { class: "hc-rail",
-                div { style: "width: {prog:.1}%" }
+                div {
+                    id: "hc-rail-fill",
+                    class: if len <= 1 {
+                        "hc-rail-fill"
+                    } else if phase % 2 == 0 {
+                        "hc-rail-fill is-auto-a"
+                    } else {
+                        "hc-rail-fill is-auto-b"
+                    },
+                }
             }
-            div { class: "hc-body",
+            div {
+                class: "hc-body",
+                onclick: move |_| {
+                    if sw_body.replace(false) {
+                        return;
+                    }
+                    open_slide(slide_btn.clone());
+                },
                 div { class: "hc-title", "{title_txt}" }
                 div { class: "hc-meta", "{meta_txt}" }
-                if !desc_txt.is_empty() {
-                    div { class: "hc-desc", "{desc_txt}" }
-                }
                 div { class: "hc-foot",
                     button {
                         class: "hc-cta",
                         r#type: "button",
-                        onclick: move |_| open_slide(slide_btn.clone()),
+                        onclick: move |e: Event<MouseData>| {
+                            e.stop_propagation();
+                            open_slide(slide.clone());
+                        },
                         Icon { svg: icons::PLAY, class: "ic xs" }
                         span { "{cta_txt}" }
                     }
@@ -1901,6 +1988,8 @@ fn HomeCarousel(
                                     onclick: move |e: Event<MouseData>| {
                                         e.stop_propagation();
                                         active_idx.set(i);
+                                        let next_phase = anim_phase.peek().wrapping_add(1);
+                                        anim_phase.set(next_phase);
                                     },
                                 }
                             }
@@ -1919,6 +2008,8 @@ pub fn HomeView(
     #[props(default)] release_alerts: Vec<ReleaseAlert>,
     #[props(default)] watch_parties: Vec<WatchParty>,
     #[props(default)] want_items: Vec<TitleSummary>,
+    #[props(default)] trailer_keys: std::collections::HashMap<(MediaKind, i64), Option<String>>,
+    #[props(default)] on_need_trailer: Option<EventHandler<(MediaKind, i64)>>,
     #[props(default)] catalog_loading: bool,
     #[props(default)] hide_error: bool,
     #[props(default = "for_you".to_owned())] active_category: String,
@@ -2024,6 +2115,8 @@ pub fn HomeView(
         HomeCarousel {
             release_alerts: alerts_for_carousel,
             want_items,
+            trailer_keys,
+            on_need_trailer,
             on_open,
             on_play_alert,
         }
@@ -2472,25 +2565,11 @@ pub fn TitleView(
     let mut overview_expanded = use_signal(|| false);
     let mut trailer_muted = use_signal(|| true);
     let mut trailer_playing = use_signal(|| true);
-    let mut trailer_pct = use_signal(|| 0.0f64);
     let tip = use_tip();
     let s = &details.summary;
     let is_series = s.kind == MediaKind::Tv;
     let sticky_title = s.title.clone();
     let has_seasons_section = is_series && (season.is_some() || !details.seasons.is_empty());
-
-    // Gentle animated preview progress rail strictly under the video frame on mobile.
-    use_future(move || async move {
-        let mut p = 0.0f64;
-        loop {
-            let _ = document::eval("await new Promise(r => setTimeout(r, 320)); return 0;").await;
-            if !*trailer_playing.peek() {
-                continue;
-            }
-            p = (p + 2.2) % 100.0;
-            trailer_pct.set(p);
-        }
-    });
 
     // Lightweight scroll spy for the sticky "О сериале / Сезоны" bar on mobile series pages.
     use_effect(use_reactive!(|has_seasons_section| {
@@ -2621,6 +2700,11 @@ pub fn TitleView(
         .original_title
         .as_deref()
         .filter(|orig| !orig.is_empty() && !orig.eq_ignore_ascii_case(&s.title));
+    let title_trailer_key = details
+        .trailer_key
+        .as_deref()
+        .filter(|k| kino_core::is_valid_youtube_key(k))
+        .map(str::to_owned);
     let rel_text = release_label.unwrap_or_else(|| "Выбрать раздачу".to_owned());
     let t_play = target.clone();
     let t_rel = target.clone();
@@ -2657,11 +2741,23 @@ pub fn TitleView(
         div { class: "title-hero",
             div {
                 class: if trailer_playing() { "hero-art is-trailer-preview is-playing" } else { "hero-art is-trailer-preview" },
-                onclick: move |_| trailer_playing.toggle(),
+                onclick: move |_| {
+                    let next_playing = !*trailer_playing.peek();
+                    trailer_playing.set(next_playing);
+                    send_yt_cmd("title-yt-trailer", if next_playing { "playVideo" } else { "pauseVideo" });
+                },
                 div { class: "hero-bg", style: "{backdrop_style(s)}" }
-                span { class: "hero-trailer-pill",
-                    span { class: "live-dot" }
-                    if trailer_playing() { "Заставка" } else { "Пауза" }
+                if let Some(ref yt_key) = title_trailer_key {
+                    iframe {
+                        key: "title-yt-{yt_key}",
+                        id: "title-yt-trailer",
+                        class: "yt-trailer-frame",
+                        src: "{youtube_embed_url(yt_key)}",
+                        title: "{s.title}",
+                        allow: "autoplay; encrypted-media",
+                        referrerpolicy: "strict-origin-when-cross-origin",
+                        tabindex: "-1",
+                    }
                 }
                 button {
                     class: "hero-trailer-mute",
@@ -2669,14 +2765,18 @@ pub fn TitleView(
                     "aria-label": if trailer_muted() { "Включить звук" } else { "Выключить звук" },
                     onclick: move |e: Event<MouseData>| {
                         e.stop_propagation();
-                        trailer_muted.toggle();
+                        let next_muted = !*trailer_muted.peek();
+                        trailer_muted.set(next_muted);
+                        send_yt_cmd("title-yt-trailer", if next_muted { "mute" } else { "unMute" });
                     },
                     Icon { svg: if trailer_muted() { icons::VOL_MUTE } else { icons::VOL }, class: "ic sm" }
                 }
             }
-            // Dedicated timeline rail strictly between video frame and text (mobile only).
+            // Dedicated pure-CSS timeline rail strictly between video frame and text (zero IPC, zero overlap).
             div { class: "title-trailer-rail",
-                div { style: "width: {trailer_pct():.1}%" }
+                div {
+                    class: if trailer_playing() { "title-rail-fill is-playing" } else { "title-rail-fill" },
+                }
             }
             div { class: "title-grid",
                 div { class: "title-poster",
@@ -2766,7 +2866,7 @@ pub fn TitleView(
                     }
                     if let Some(o) = s.overview.as_deref().filter(|o| !o.is_empty()) {
                         {
-                            let is_long = o.chars().count() > 140;
+                            let is_long = o.chars().count() > 80;
                             let expanded = overview_expanded();
                             let p_cls = if !is_long || expanded { "overview" } else { "overview clamped" };
                             rsx! {
@@ -4209,6 +4309,7 @@ mod tests {
             release_date: None,
             next_episode: None,
             alternative_titles: vec![],
+            trailer_key: None,
         };
         let ep = |season, episode, finished| Progress {
             kind: MediaKind::Tv,

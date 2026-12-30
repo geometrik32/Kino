@@ -653,6 +653,51 @@ struct Details {
     translations: Option<RawTranslations>,
     last_episode_to_air: Option<RawEpisodeRef>,
     next_episode_to_air: Option<RawEpisodeRef>,
+    videos: Option<RawVideos>,
+}
+
+#[derive(Deserialize)]
+struct RawVideos {
+    #[serde(default)]
+    results: Vec<RawVideo>,
+}
+
+#[derive(Deserialize)]
+struct RawVideo {
+    #[serde(default)]
+    site: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    iso_639_1: String,
+    #[serde(default)]
+    official: bool,
+}
+
+fn pick_youtube_trailer(videos: Option<RawVideos>) -> Option<String> {
+    let items = videos?.results;
+    let best = items
+        .into_iter()
+        .filter(|v| v.site.eq_ignore_ascii_case("YouTube"))
+        .filter(|v| kino_core::is_valid_youtube_key(v.key.trim()))
+        .filter_map(|v| {
+            let kind_rank = match v.kind.as_str() {
+                "Trailer" => 0u8,
+                "Teaser" => 1u8,
+                _ => return None,
+            };
+            let lang_rank = match v.iso_639_1.as_str() {
+                "ru" => 0u8,
+                "en" => 1u8,
+                _ => 2u8,
+            };
+            let off_rank = u8::from(!v.official);
+            Some(((kind_rank, lang_rank, off_rank), v.key.trim().to_owned()))
+        })
+        .min_by_key(|(rank, _)| *rank)?;
+    Some(best.1)
 }
 
 #[derive(Deserialize)]
@@ -1015,6 +1060,7 @@ pub(crate) fn details_from(raw: serde_json::Value, kind: MediaKind) -> Result<Ti
         .filter(|s| !s.is_empty());
     let summary = d.item.into_summary(Some(kind)).ok_or(CatalogError::NotFound)?;
     let alternative_titles = collect_alternative_titles(d.alternative_titles, d.translations, &summary);
+    let trailer_key = pick_youtube_trailer(d.videos);
     let mut seasons: Vec<SeasonSummary> = d
         .seasons
         .into_iter()
@@ -1047,6 +1093,7 @@ pub(crate) fn details_from(raw: serde_json::Value, kind: MediaKind) -> Result<Ti
             air_date: e.air_date.filter(|a| !a.is_empty()),
         }),
         alternative_titles,
+        trailer_key,
     })
 }
 
@@ -1700,6 +1747,7 @@ impl Catalog for TmdbCatalog {
                 release_date: None,
                 next_episode: None,
                 alternative_titles: Vec::new(),
+                trailer_key: None,
             },
         };
         Ok(RandomMoviePick { details, relaxed })
@@ -1710,7 +1758,13 @@ impl Catalog for TmdbCatalog {
         let raw: serde_json::Value = self
             .get(
                 &path,
-                &[("append_to_response", "external_ids,alternative_titles,translations")],
+                &[
+                    (
+                        "append_to_response",
+                        "external_ids,alternative_titles,translations,videos",
+                    ),
+                    ("include_video_language", "ru,en,null"),
+                ],
             )
             .await?;
         details_from(raw, kind)
@@ -2145,5 +2199,30 @@ mod tests {
             vec![10, 30, 40],
             "self and posterless items are excluded; dated items sort chronologically before undated"
         );
+    }
+
+    #[test]
+    fn picks_best_youtube_trailer_and_rejects_bad_keys() {
+        let raw: RawVideos = serde_json::from_value(json!({
+            "results": [
+                { "site": "Vimeo", "type": "Trailer", "key": "12345678901", "iso_639_1": "ru", "official": true },
+                { "site": "YouTube", "type": "Trailer", "key": "bad key!!", "iso_639_1": "ru", "official": true },
+                { "site": "YouTube", "type": "Teaser", "key": "aaaaaaaaaaa", "iso_639_1": "ru", "official": true },
+                { "site": "YouTube", "type": "Trailer", "key": "bbbbbbbbbbb", "iso_639_1": "en", "official": true },
+                { "site": "YouTube", "type": "Trailer", "key": "ccccccccccc", "iso_639_1": "ru", "official": false },
+                { "site": "YouTube", "type": "Trailer", "key": "ddddddddddd", "iso_639_1": "ru", "official": true }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(pick_youtube_trailer(Some(raw)).as_deref(), Some("ddddddddddd"));
+
+        let fallback: RawVideos = serde_json::from_value(json!({
+            "results": [
+                { "site": "YouTube", "type": "Teaser", "key": "eeeeeeeeeee", "iso_639_1": "en", "official": false }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(pick_youtube_trailer(Some(fallback)).as_deref(), Some("eeeeeeeeeee"));
+        assert_eq!(pick_youtube_trailer(None), None);
     }
 }

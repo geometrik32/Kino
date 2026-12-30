@@ -2417,6 +2417,7 @@ mod tests {
             release_date: None,
             next_episode: None,
             alternative_titles: Vec::new(),
+            trailer_key: None,
         };
         assert_eq!(next_episode(&d, (1, 6)), Some((1, 7)));
         assert_eq!(next_episode(&d, (1, 7)), Some((2, 1)));

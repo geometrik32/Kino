@@ -2078,6 +2078,7 @@ fn Home(
     let mut watch_parties = use_signal(Vec::<kino_core::WatchParty>::new);
     let mut release_alerts_state = use_signal(Vec::<ReleaseAlert>::new);
     let mut want_items_state = use_signal(Vec::<TitleSummary>::new);
+    let mut trailer_keys_state = use_signal(std::collections::HashMap::<(MediaKind, i64), Option<String>>::new);
     let token_alerts = token.clone();
     let mut alerts_res = use_resource(move || {
         let t = token_alerts.clone();
@@ -2404,6 +2405,8 @@ fn Home(
     let alerts_list = release_alerts_state();
     let want_list = want_items_state();
     let parties_list = watch_parties();
+    let trailer_keys_map = trailer_keys_state();
+    let token_trailer = token.clone();
     let mut lb_cat = load_batch.clone();
     let mut lb_more = load_batch;
     rsx! {
@@ -2414,6 +2417,25 @@ fn Home(
             release_alerts: alerts_list,
             watch_parties: parties_list,
             want_items: want_list,
+            trailer_keys: trailer_keys_map,
+            on_need_trailer: move |(kind, id): (MediaKind, i64)| {
+                if trailer_keys_state.peek().contains_key(&(kind, id)) {
+                    return;
+                }
+                trailer_keys_state.with_mut(|m| {
+                    m.insert((kind, id), None);
+                });
+                let t = token_trailer.clone();
+                spawn(async move {
+                    if let Ok(d) = api::details(&t, kind, id).await {
+                        if let Some(k) = d.trailer_key {
+                            trailer_keys_state.with_mut(|m| {
+                                m.insert((kind, id), Some(k));
+                            });
+                        }
+                    }
+                });
+            },
             hide_error: hide_error(),
             active_category: active_category(),
             loading_row_pages: loading_row_pages(),
@@ -5181,6 +5203,7 @@ mod tests {
             release_date: None,
             next_episode: None,
             alternative_titles: vec![],
+            trailer_key: None,
         }
     }
 

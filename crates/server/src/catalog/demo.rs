@@ -425,6 +425,7 @@ impl Catalog for DemoCatalog {
             release_date: Some(format!("{}-01-01", t.year)),
             next_episode: None,
             alternative_titles: Vec::new(),
+            trailer_key: None,
         })
     }
 

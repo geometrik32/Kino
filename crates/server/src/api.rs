@@ -2348,6 +2348,7 @@ mod tests {
             release_date: None,
             next_episode: None,
             alternative_titles: Vec::new(),
+            trailer_key: None,
         }
     }
 

@@ -1209,6 +1209,7 @@ mod tests {
                 release_date: None,
                 next_episode: None,
                 alternative_titles: Vec::new(),
+                trailer_key: None,
             },
             relaxed: true,
         };
@@ -1375,6 +1376,7 @@ mod tests {
             release_date: None,
             next_episode: None,
             alternative_titles: Vec::new(),
+            trailer_key: None,
         };
         let s = title_details_card(&base(), &d);
         assert!(s.text.contains("🎬 Фильм · ★ 8.2 · 136 мин"));

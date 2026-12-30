@@ -388,6 +388,14 @@ pub struct TitleDetails {
     /// Official regional/localized alternative titles (from TMDB, used for matching releases).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternative_titles: Vec<String>,
+    /// Verified YouTube trailer video key (11 ASCII chars), when TMDB has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailer_key: Option<String>,
+}
+
+/// Validates a YouTube video key so only safe 11-character IDs ever reach an embed URL.
+pub fn is_valid_youtube_key(key: &str) -> bool {
+    key.len() == 11 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 impl TitleDetails {
@@ -1680,6 +1688,7 @@ mod catalog_tests {
             release_date: Some("2027-01-01".into()),
             next_episode: None,
             alternative_titles: Vec::new(),
+            trailer_key: None,
         };
         assert!(future_tv.is_unreleased("2026-11-24"));
         let mut released_tv = future_tv;
