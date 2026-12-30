@@ -26,17 +26,17 @@ use url::Url;
 use crate::error::AppError;
 
 const MAX_CONCURRENT_RESOLVES: usize = 2;
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(12);
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(22);
 const MAX_CACHE_ENTRIES: usize = 200;
 const OK_TTL: Duration = Duration::from_secs(60 * 60);
-const MISS_TTL: Duration = Duration::from_secs(15 * 60);
+const MISS_TTL: Duration = Duration::from_secs(5 * 60);
 const FORMAT_SPEC: &str =
     "22/best[ext=mp4][vcodec!=none][acodec!=none][height<=720]/best[ext=mp4][vcodec!=none][acodec!=none]/18";
 
 #[derive(Clone)]
 struct ResolvedTrailer {
     url: String,
-    user_agent: Option<String>,
+    headers: Vec<(String, String)>,
 }
 
 struct CacheEntry {
@@ -111,8 +111,28 @@ async fn http_client_for(proxy: Option<&str>) -> Result<reqwest::Client, AppErro
     Ok(w.entry(cache_key).or_insert_with(|| client.clone()).clone())
 }
 
+fn parse_ytdlp_output(stdout: &str) -> Option<ResolvedTrailer> {
+    let mut lines = stdout.lines().map(str::trim);
+    let url = lines.next()?.to_owned();
+    if !is_allowed_video_url(&url) {
+        return None;
+    }
+    let mut headers = Vec::new();
+    if let Some(raw_hdrs) = lines.next().filter(|s| !s.is_empty() && *s != "NA") {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(raw_hdrs) {
+            for name in ["User-Agent", "Accept", "Accept-Language", "Sec-Fetch-Mode"] {
+                if let Some(val) = map.get(name).filter(|v| !v.is_empty()) {
+                    headers.push((name.to_owned(), val.clone()));
+                }
+            }
+        }
+    }
+    Some(ResolvedTrailer { url, headers })
+}
+
 async fn resolve_with_ytdlp(key: &str, proxy: Option<&str>) -> Option<ResolvedTrailer> {
-    let Ok(_permit) = tokio::time::timeout(Duration::from_secs(4), RESOLVE_GATE.acquire()).await else {
+    let Ok(_permit) = tokio::time::timeout(Duration::from_secs(6), RESOLVE_GATE.acquire()).await else {
+        tracing::warn!(key = key, "trailer resolve queue busy");
         return None;
     };
     let mut cmd = Command::new("yt-dlp");
@@ -126,7 +146,7 @@ async fn resolve_with_ytdlp(key: &str, proxy: Option<&str>) -> Option<ResolvedTr
         .arg("--print")
         .arg("%(url)s")
         .arg("--print")
-        .arg("%(http_headers.User-Agent)s")
+        .arg("%(http_headers)j")
         .arg("-f")
         .arg(FORMAT_SPEC);
     if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
@@ -134,9 +154,19 @@ async fn resolve_with_ytdlp(key: &str, proxy: Option<&str>) -> Option<ResolvedTr
     }
     cmd.arg(format!("https://www.youtube.com/watch?v={key}"));
 
-    let output = tokio::time::timeout(RESOLVE_TIMEOUT, cmd.output()).await.ok()?.ok()?;
+    let output = match tokio::time::timeout(RESOLVE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            tracing::warn!(key = key, error = %e, "failed to spawn yt-dlp");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(key = key, "yt-dlp timed out resolving trailer");
+            return None;
+        }
+    };
     if !output.status.success() {
-        tracing::debug!(
+        tracing::warn!(
             key = key,
             status = ?output.status.code(),
             stderr = %String::from_utf8_lossy(&output.stderr).trim(),
@@ -145,17 +175,11 @@ async fn resolve_with_ytdlp(key: &str, proxy: Option<&str>) -> Option<ResolvedTr
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut lines = text.lines().map(str::trim);
-    let url = lines.next()?.to_owned();
-    if !is_allowed_video_url(&url) {
-        tracing::warn!(key = key, "rejected non-googlevideo trailer URL");
-        return None;
+    let parsed = parse_ytdlp_output(&text);
+    if parsed.is_none() {
+        tracing::warn!(key = key, "yt-dlp output rejected or missing googlevideo URL");
     }
-    let user_agent = lines
-        .next()
-        .filter(|ua| !ua.is_empty() && *ua != "NA")
-        .map(str::to_owned);
-    Some(ResolvedTrailer { url, user_agent })
+    parsed
 }
 
 async fn cached_resolve(key: &str, proxy: Option<&str>, force_refresh: bool) -> Option<ResolvedTrailer> {
@@ -181,8 +205,8 @@ async fn fetch_upstream(
     range_header: Option<&HeaderValue>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let mut req = client.get(&trailer.url);
-    if let Some(ua) = &trailer.user_agent {
-        req = req.header(reqwest::header::USER_AGENT, ua);
+    for (name, val) in &trailer.headers {
+        req = req.header(name.as_str(), val.as_str());
     }
     if let Some(r) = range_header {
         if let Ok(s) = r.to_str() {
@@ -223,6 +247,7 @@ pub async fn serve(key: &str, proxy: Option<&str>, req_headers: &HeaderMap) -> R
 
     let status = upstream.status();
     if !status.is_success() {
+        tracing::warn!(key = key, status = %status, "upstream googlevideo rejected trailer request");
         return Err(AppError::new(
             StatusCode::NOT_FOUND,
             "trailer_unavailable",
@@ -292,5 +317,15 @@ mod tests {
         }
         assert_eq!(map.len(), MAX_CACHE_ENTRIES);
         assert!(map.contains_key(&format!("k{MAX_CACHE_ENTRIES}")));
+    }
+
+    #[test]
+    fn parses_ytdlp_url_and_headers_json() {
+        let out = "https://rr3---sn-test.googlevideo.com/videoplayback?id=1\n{\"User-Agent\":\"Mozilla/5.0\",\"Accept\":\"*/*\",\"Evil\":\"x\"}\n";
+        let t = parse_ytdlp_output(out).expect("should parse");
+        assert!(t.url.starts_with("https://rr3---sn-test.googlevideo.com/"));
+        assert_eq!(t.headers.len(), 2);
+        assert_eq!(t.headers[0], ("User-Agent".into(), "Mozilla/5.0".into()));
+        assert!(parse_ytdlp_output("https://evil.com/x\n{}\n").is_none());
     }
 }
