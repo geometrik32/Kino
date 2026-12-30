@@ -857,6 +857,21 @@ async fn series_rating_meta(
     (targets, season_aired, done_seasons)
 }
 
+/// Zero-disk MP4 trailer stream proxy (`<video>` cannot send Authorization headers).
+async fn trailer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Result<axum::response::Response, AppError> {
+    if !TRAILER_LIMITER.check(&client_key(&headers)) {
+        return Err(AppError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many trailer requests",
+        ));
+    }
+    crate::trailer::serve(&key, state.config.tmdb_proxy.as_deref(), &headers).await
+}
 #[cfg(test)]
 async fn series_episodes_to_mark(
     catalog: &dyn Catalog,
@@ -2416,20 +2431,4 @@ mod tests {
         assert_eq!(targets, vec![(1, 1), (1, 2), (2, 1), (2, 2)]);
         assert_eq!(done_seasons, vec![1, 2]);
     }
-}
-
-/// Zero-disk MP4 trailer stream proxy (`<video>` cannot send Authorization headers).
-async fn trailer(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(key): Path<String>,
-) -> Result<axum::response::Response, AppError> {
-    if !TRAILER_LIMITER.check(&client_key(&headers)) {
-        return Err(AppError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "Too many trailer requests",
-        ));
-    }
-    crate::trailer::serve(&key, state.config.tmdb_proxy.as_deref(), &headers).await
 }
