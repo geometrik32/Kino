@@ -1779,7 +1779,7 @@ fn HomeCarousel(
     let len = slides.len();
     let mut active_idx = use_signal(|| 0usize);
     let mut anim_phase = use_signal(|| 0u64);
-    let mut muted = use_signal(|| true);
+    let muted = use_signal(|| true);
     let mut video_ready = use_signal(|| false);
     // Non-reactive gesture state: never triggers a re-render mid-tap or eats the next click.
     let pointer_x = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(None::<f64>)));
@@ -1865,7 +1865,7 @@ fn HomeCarousel(
     }
 
     let slide = slides[cur_idx].clone();
-    let (badge_cls, badge_txt, bg, title_txt, meta_txt, cta_txt) = match &slide {
+    let (badge_cls, badge_txt, bg, poster_opt, poster_id, title_txt, meta_txt, cta_txt) = match &slide {
         CarouselSlide::Alert(a) => {
             let prefix = if a.is_early {
                 "В качестве"
@@ -1886,6 +1886,7 @@ fn HomeCarousel(
                 Some(t) => backdrop_style(t),
                 None => format!("background-image: {}", fallback_bg(a.tmdb_id)),
             };
+            let poster = a.title.as_ref().and_then(|t| t.poster_path.clone());
             let title = a
                 .title
                 .as_ref()
@@ -1910,7 +1911,7 @@ fn HomeCarousel(
             } else {
                 "Смотреть".to_owned()
             };
-            (cls, badge, bg, title, meta, cta)
+            (cls, badge, bg, poster, a.tmdb_id, title, meta, cta)
         }
         CarouselSlide::Want(t) => {
             let mut m = vec![kind_label(t.kind).to_owned()];
@@ -1924,6 +1925,8 @@ fn HomeCarousel(
                 "ra-badge want",
                 "Хочу посмотреть".to_owned(),
                 backdrop_style(t),
+                t.poster_path.clone(),
+                t.tmdb_id,
                 t.title.clone(),
                 m.join(" · "),
                 "Смотреть".to_owned(),
@@ -2025,22 +2028,9 @@ fn HomeCarousel(
                         span { "{badge_txt}" }
                     }
                 }
-                if video_ready() {
-                    button {
-                        class: "hc-mute-btn",
-                        r#type: "button",
-                        "aria-label": if muted() { "Включить звук" } else { "Выключить звук" },
-                        onclick: move |e: Event<MouseData>| {
-                            e.stop_propagation();
-                            let next_muted = !*muted.peek();
-                            muted.set(next_muted);
-                            sync_trailer_video("hc-trailer-video", true, next_muted);
-                        },
-                        Icon { svg: if muted() { icons::VOL_MUTE } else { icons::VOL }, class: "ic sm" }
-                    }
-                }
             }
-            // Dedicated pure-CSS timeline rail strictly BETWEEN media frame and text (zero overlap).
+            // Dedicated pure-CSS timeline rail strictly BETWEEN media frame and text on mobile,
+            // and along the bottom edge on desktop.
             div { class: "hc-rail",
                 div {
                     id: "hc-rail-fill",
@@ -2061,33 +2051,48 @@ fn HomeCarousel(
                     }
                     open_slide(slide_btn.clone());
                 },
-                div { class: "hc-title", "{title_txt}" }
-                div { class: "hc-meta", "{meta_txt}" }
-                div { class: "hc-foot",
-                    button {
-                        class: "hc-cta",
-                        r#type: "button",
-                        onclick: move |e: Event<MouseData>| {
-                            e.stop_propagation();
-                            open_slide(slide.clone());
-                        },
-                        Icon { svg: icons::PLAY, class: "ic xs" }
-                        span { "{cta_txt}" }
+                div { class: "hc-poster",
+                    if let Some(ref p) = poster_opt {
+                        img { src: image_url(p, ImageSize::Poster), alt: "{title_txt}" }
+                    } else {
+                        div { class: "placeholder", style: "background: {fallback_bg(poster_id)}", "{title_txt}" }
                     }
-                    if len > 1 {
-                        div { class: "hc-dots",
-                            for i in 0..len {
-                                button {
-                                    key: "hc-dot-{i}",
-                                    class: if i == cur_idx { "hc-dot active" } else { "hc-dot" },
-                                    r#type: "button",
-                                    "aria-label": "Карточка {i + 1}",
-                                    onclick: move |e: Event<MouseData>| {
-                                        e.stop_propagation();
-                                        active_idx.set(i);
-                                        let next_phase = anim_phase.peek().wrapping_add(1);
-                                        anim_phase.set(next_phase);
-                                    },
+                }
+                div { class: "hc-info",
+                    div { class: "hc-info-top",
+                        span { class: "{badge_cls} hc-desk-badge",
+                            span { class: "ra-dot" }
+                            span { "{badge_txt}" }
+                        }
+                        div { class: "hc-title", "{title_txt}" }
+                        div { class: "hc-meta", "{meta_txt}" }
+                    }
+                    div { class: "hc-foot",
+                        button {
+                            class: "hc-cta",
+                            r#type: "button",
+                            onclick: move |e: Event<MouseData>| {
+                                e.stop_propagation();
+                                open_slide(slide.clone());
+                            },
+                            Icon { svg: icons::PLAY, class: "ic xs" }
+                            span { "{cta_txt}" }
+                        }
+                        if len > 1 {
+                            div { class: "hc-dots",
+                                for i in 0..len {
+                                    button {
+                                        key: "hc-dot-{i}",
+                                        class: if i == cur_idx { "hc-dot active" } else { "hc-dot" },
+                                        r#type: "button",
+                                        "aria-label": "Карточка {i + 1}",
+                                        onclick: move |e: Event<MouseData>| {
+                                            e.stop_propagation();
+                                            active_idx.set(i);
+                                            let next_phase = anim_phase.peek().wrapping_add(1);
+                                            anim_phase.set(next_phase);
+                                        },
+                                    }
                                 }
                             }
                         }
@@ -2660,7 +2665,7 @@ pub fn TitleView(
 ) -> Element {
     let mut rewatch_open = use_signal(|| false);
     let mut overview_expanded = use_signal(|| false);
-    let mut trailer_muted = use_signal(|| true);
+    let trailer_muted = use_signal(|| true);
     let mut trailer_playing = use_signal(|| true);
     let mut title_video_ready = use_signal(|| false);
     let tip = use_tip();
@@ -2890,20 +2895,6 @@ pub fn TitleView(
                     }
                 }
                 div { class: "hero-bg", style: "{backdrop_style(s)}" }
-                if title_video_ready() {
-                    button {
-                        class: "hero-trailer-mute",
-                        r#type: "button",
-                        "aria-label": if trailer_muted() { "Включить звук" } else { "Выключить звук" },
-                        onclick: move |e: Event<MouseData>| {
-                            e.stop_propagation();
-                            let next_muted = !*trailer_muted.peek();
-                            trailer_muted.set(next_muted);
-                            sync_trailer_video("title-trailer-video", *trailer_playing.peek(), next_muted);
-                        },
-                        Icon { svg: if trailer_muted() { icons::VOL_MUTE } else { icons::VOL }, class: "ic sm" }
-                    }
-                }
             }
             // Dedicated pure-CSS timeline rail strictly between video frame and text (zero IPC, zero overlap).
             div { class: "title-trailer-rail",
