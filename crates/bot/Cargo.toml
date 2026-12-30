@@ -18,3 +18,5 @@ tracing-subscriber.workspace = true
 teloxide = { version = "0.17", default-features = false, features = ["macros", "ctrlc_handler", "rustls"] }
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
+qrcode = { version = "0.14", default-features = false }
+png = "0.18"

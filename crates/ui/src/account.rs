@@ -424,7 +424,7 @@ pub fn MyView(
                                     Icon { svg: icons::CHEV_D, class: "ic xs" }
                                 }
                                 if open_dd() == Some(MyDropdown::Kind) {
-                                    div { class: "dd-menu right",
+                                    div { class: "dd-menu left",
                                         for k in MyKindFilter::ALL {
                                             button {
                                                 class: if filters.kind == k { "st-item on" } else { "st-item" },

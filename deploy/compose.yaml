@@ -94,7 +94,7 @@ services:
   # Our own TorrServer, separate from Lampa's: streams torrents while they download.
   # Reachable only inside this stack; stream cache stays in RAM to keep HDDs quiet.
   torrserver:
-    image: ghcr.io/yourok/torrserver:MatriX.141.5
+    image: ghcr.io/yourok/torrserver:MatriX.153
     restart: unless-stopped
     # Put deploy/torrserver/settings.json into data/torrserver/config/ before starting.
     environment:

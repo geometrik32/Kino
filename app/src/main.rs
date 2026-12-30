@@ -34,7 +34,7 @@ use kino_ui::{
     icons, play_target, AppUpdateUi, DesktopDragStrip, GridSkeleton, HomeView, Icon, LoginView, MyFilters,
     MyKindFilter, MySection, MyView, PersonView, PickerPanel, PlayTarget, ProfileView, ReleaseFilter, ReleaseOption,
     ReleasePicker, ReleaseSort, SearchView, ShelfView, Shell, Tab, Theme, TitleExtrasView, TitleSkeleton, TitleView,
-    UpdateBanner, WatchPartyCard, WindowChrome, WindowControls, FAVICON_URI, STYLE,
+    UpdateBanner, WindowChrome, WindowControls, FAVICON_URI, STYLE,
 };
 
 const FONTS_URL: &str = "https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&display=swap";
@@ -2077,6 +2077,7 @@ fn Home(
     let mut cont_items_state = use_signal(|| initial_cont);
     let mut watch_parties = use_signal(Vec::<kino_core::WatchParty>::new);
     let mut release_alerts_state = use_signal(Vec::<ReleaseAlert>::new);
+    let mut want_items_state = use_signal(Vec::<TitleSummary>::new);
     let token_alerts = token.clone();
     let mut alerts_res = use_resource(move || {
         let t = token_alerts.clone();
@@ -2085,6 +2086,27 @@ fn Home(
     use_effect(move || {
         if let Some(Ok(items)) = &*alerts_res.read() {
             release_alerts_state.set(items.clone());
+        }
+    });
+    let token_want = token.clone();
+    let mut want_res = use_resource(move || {
+        let t = token_want.clone();
+        async move { api::my(&t).await }
+    });
+    use_effect(move || {
+        if let Some(Ok(items)) = &*want_res.read() {
+            let mut picks: Vec<TitleSummary> = items
+                .iter()
+                .filter(|st| st.status == Some(TitleStatus::Want))
+                .filter_map(|st| st.title.clone())
+                .collect();
+            // Stable light rotation by updated list size so cards feel varied without flickering.
+            if picks.len() > 1 {
+                let shift = picks.len() / 2;
+                picks.rotate_left(shift);
+            }
+            picks.truncate(6);
+            want_items_state.set(picks);
         }
     });
     use_future({
@@ -2141,6 +2163,7 @@ fn Home(
             cont_res.restart();
             preloaded_res.restart();
             alerts_res.restart();
+            want_res.restart();
         }
     }
 
@@ -2379,28 +2402,18 @@ fn Home(
     let t_hide = token.clone();
     let t_dismiss_alert = token.clone();
     let alerts_list = release_alerts_state();
+    let want_list = want_items_state();
+    let parties_list = watch_parties();
     let mut lb_cat = load_batch.clone();
     let mut lb_more = load_batch;
     rsx! {
-        if !watch_parties.read().is_empty() {
-            section { class: "section",
-                div { class: "sec-head", h2 { "Сейчас смотрят" } }
-                div { class: "watch-party-list",
-                    for party in watch_parties() {
-                        WatchPartyCard {
-                            key: "{party.target.room_id}",
-                            party,
-                            on_join: on_join_party,
-                        }
-                    }
-                }
-            }
-        }
         HomeView {
             feed: feed_for_view,
             catalog_loading,
             continue_items: cont_items,
             release_alerts: alerts_list,
+            watch_parties: parties_list,
+            want_items: want_list,
             hide_error: hide_error(),
             active_category: active_category(),
             loading_row_pages: loading_row_pages(),
@@ -2408,6 +2421,7 @@ fn Home(
             more_rows_error: more_rows_error.read().as_ref() == Some(&*active_category.read()),
             on_open,
             on_open_title,
+            on_join_party: Some(on_join_party),
             on_play_alert: move |a: ReleaseAlert| on_play_alert.call(a),
             on_dismiss_alert: {
                 let t = t_dismiss_alert.clone();

@@ -975,18 +975,60 @@ pub fn not_registered(base: &Url) -> Screen {
     )
 }
 
-pub fn login_link(site: &Url, code: &str) -> Screen {
+pub fn login_url(site: &Url, code: &str) -> Url {
     let mut url = site.clone();
     url.query_pairs_mut().append_pair("login", code);
+    url
+}
+
+pub fn login_link(site: &Url, code: &str) -> Screen {
+    let url = login_url(site, code);
     let host = site.host_str().unwrap_or("сайт");
     Screen::new(
         format!(
-            "Вход на {}.\nСсылка работает один раз и десять минут. Откройте её в браузере, где хотите смотреть, \
-             и сайт сразу узнает вас. Никому её не пересылайте.",
+            "Вход на {}.\nСсылка работает один раз и десять минут. Откройте её в браузере или отсканируйте QR-код \
+             камерой телефона — и сайт сразу узнает вас. Никому её не пересылайте.",
             esc(host)
         ),
         vec![vec![InlineKeyboardButton::url("Войти на сайт", url)]],
     )
+}
+
+/// Renders a crisp black-on-white PNG QR code with a standard 4-module quiet zone.
+pub fn login_qr_png(url: &Url) -> Option<Vec<u8>> {
+    use qrcode::{Color, EcLevel, QrCode};
+
+    let code = QrCode::with_error_correction_level(url.as_str().as_bytes(), EcLevel::M).ok()?;
+    let width = code.width();
+    let quiet = 4usize;
+    let scale = 10usize;
+    let modules = width + quiet * 2;
+    let img_px = modules * scale;
+
+    let mut pixels = vec![255u8; img_px * img_px];
+    for (idx, color) in code.to_colors().into_iter().enumerate() {
+        if color != Color::Dark {
+            continue;
+        }
+        let mx = (idx % width) + quiet;
+        let my = (idx / width) + quiet;
+        let y0 = my * scale;
+        let x0 = mx * scale;
+        for dy in 0..scale {
+            let row = (y0 + dy) * img_px + x0;
+            pixels[row..row + scale].fill(0);
+        }
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, img_px as u32, img_px as u32);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&pixels).ok()?;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1364,5 +1406,25 @@ mod tests {
             web_app_url(&kb.inline_keyboard[0][0]),
             "https://kino.example.com/?open=movie_603"
         );
+    }
+
+    #[test]
+    fn login_qr_png_renders_valid_png_with_quiet_zone() {
+        let url = login_url(&base(), "abc123token");
+        assert_eq!(url.as_str(), "https://kino.example.com/?login=abc123token");
+        let bytes = login_qr_png(&url).expect("QR PNG should render");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+        let mut reader = decoder.read_info().expect("valid PNG header");
+        let mut buf = vec![0; reader.output_buffer_size().expect("PNG buffer size")];
+        let info = reader.next_frame(&mut buf).expect("PNG frame");
+        assert_eq!(info.width, info.height);
+        assert!(info.width >= 290);
+        let data = &buf[..info.buffer_size()];
+        // Top-left corner inside the 4-module quiet zone must be pure white.
+        assert_eq!(data[0], 255);
+        // Must contain dark QR modules as well.
+        assert!(data.contains(&0));
     }
 }

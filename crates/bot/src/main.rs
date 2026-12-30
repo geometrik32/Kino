@@ -622,7 +622,25 @@ async fn site_login(
     }
     .await;
     match made {
-        Ok(code) => send_screen(bot, chat, is_private, screens::login_link(&state.public_url, &code)).await,
+        Ok(code) => {
+            let url = screens::login_url(&state.public_url, &code);
+            let screen = screens::login_link(&state.public_url, &code).for_chat(is_private);
+            if let Some(png_bytes) = screens::login_qr_png(&url) {
+                let sent = bot
+                    .send_photo(chat, InputFile::memory(png_bytes).file_name("login-qr.png"))
+                    .caption(screen.text.clone())
+                    .parse_mode(ParseMode::Html)
+                    .reply_markup(screen.keyboard.clone())
+                    .await;
+                match sent {
+                    Ok(_) => return Ok(()),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "sending login QR photo failed, falling back to text");
+                    }
+                }
+            }
+            send_screen(bot, chat, is_private, screen).await
+        }
         Err(e) => db_failed(bot, chat, e).await,
     }
 }

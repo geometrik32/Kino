@@ -1661,11 +1661,264 @@ fn ShelfSkeleton() -> Element {
 // Screens
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, PartialEq)]
+enum CarouselSlide {
+    Alert(ReleaseAlert),
+    Want(TitleSummary),
+}
+
+fn build_carousel_slides(release_alerts: &[ReleaseAlert], want_items: &[TitleSummary]) -> Vec<CarouselSlide> {
+    let mut slides: Vec<CarouselSlide> = Vec::new();
+    let mut seen: std::collections::HashSet<(MediaKind, i64)> = std::collections::HashSet::new();
+    for a in release_alerts.iter().take(4) {
+        seen.insert((a.kind, a.tmdb_id));
+        slides.push(CarouselSlide::Alert(a.clone()));
+    }
+    for t in want_items.iter() {
+        if slides.len() >= 6 {
+            break;
+        }
+        if seen.insert((t.kind, t.tmdb_id)) {
+            slides.push(CarouselSlide::Want(t.clone()));
+        }
+    }
+    slides
+}
+
+#[component]
+fn HomeCarousel(
+    release_alerts: Vec<ReleaseAlert>,
+    want_items: Vec<TitleSummary>,
+    on_open: EventHandler<TitleSummary>,
+    on_play_alert: Option<EventHandler<ReleaseAlert>>,
+) -> Element {
+    let slides = build_carousel_slides(&release_alerts, &want_items);
+    let len = slides.len();
+    let mut active_idx = use_signal(|| 0usize);
+    let mut muted = use_signal(|| true);
+    let mut preview_playing = use_signal(|| false);
+    let mut progress_pct = use_signal(|| 0.0f64);
+    let mut pointer_x = use_signal(|| None::<f64>);
+
+    let cur_idx = if len == 0 { 0 } else { active_idx() % len };
+
+    // Smooth delayed preview motion + auto-advance rail strictly below media (never overlaps text).
+    use_effect(use_reactive!(|cur_idx, len| {
+        preview_playing.set(false);
+        progress_pct.set(0.0);
+        if len == 0 {
+            return;
+        }
+        spawn(async move {
+            // Brief settle pause before preview motion starts (~1s).
+            let _ = document::eval("await new Promise(r => setTimeout(r, 1000)); return 0;").await;
+            if *active_idx.peek() % len != cur_idx {
+                return;
+            }
+            preview_playing.set(true);
+            let mut pct = 0.0f64;
+            while pct < 100.0 {
+                let _ = document::eval("await new Promise(r => setTimeout(r, 250)); return 0;").await;
+                if *active_idx.peek() % len != cur_idx {
+                    return;
+                }
+                pct = (pct + 3.2).min(100.0);
+                progress_pct.set(pct);
+            }
+            if len > 1 && *active_idx.peek() % len == cur_idx {
+                active_idx.set((cur_idx + 1) % len);
+            }
+        });
+    }));
+
+    if len == 0 {
+        return rsx! {};
+    }
+
+    let slide = slides[cur_idx].clone();
+    let (badge_cls, badge_txt, bg, title_txt, meta_txt, desc_txt, cta_txt) = match &slide {
+        CarouselSlide::Alert(a) => {
+            let prefix = if a.is_early {
+                "В качестве"
+            } else {
+                "Новая серия"
+            };
+            let badge = if !a.badge.trim().is_empty() {
+                a.badge.clone()
+            } else if a.kind == MediaKind::Tv && a.season > 0 && a.episode > 0 {
+                format!("{prefix} · {}", episode_code(a.season, a.episode))
+            } else if a.is_early {
+                "В хорошем качестве".to_owned()
+            } else {
+                "Новый релиз".to_owned()
+            };
+            let cls = if a.is_early { "ra-badge early" } else { "ra-badge" };
+            let bg = match a.title.as_ref() {
+                Some(t) => backdrop_style(t),
+                None => format!("background-image: {}", fallback_bg(a.tmdb_id)),
+            };
+            let title = a
+                .title
+                .as_ref()
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| kind_label(a.kind).to_owned());
+            let meta = a
+                .release_meta
+                .clone()
+                .or_else(|| {
+                    a.title
+                        .as_ref()
+                        .and_then(|t| t.year.map(|y| format!("{} · {y}", kind_label(t.kind))))
+                })
+                .unwrap_or_else(|| kind_label(a.kind).to_owned());
+            let desc = a.title.as_ref().and_then(|t| t.overview.clone()).unwrap_or_else(|| {
+                if a.is_early {
+                    "Доступен релиз в хорошем качестве — можно смотреть сразу.".to_owned()
+                } else {
+                    "Эта же карточка закреплена в «Продолжить просмотр» ниже.".to_owned()
+                }
+            });
+            let cta = if a.kind == MediaKind::Tv && a.season > 0 && a.episode > 0 {
+                format!("Смотреть {}", episode_code(a.season, a.episode))
+            } else {
+                "Смотреть".to_owned()
+            };
+            (cls, badge, bg, title, meta, desc, cta)
+        }
+        CarouselSlide::Want(t) => {
+            let mut m = vec![kind_label(t.kind).to_owned()];
+            if let Some(y) = t.year {
+                m.push(y.to_string());
+            }
+            if let Some(r) = rating(t) {
+                m.push(format!("★ {r}"));
+            }
+            let desc = t
+                .overview
+                .clone()
+                .unwrap_or_else(|| "Из вашего списка «Хочу посмотреть».".to_owned());
+            (
+                "ra-badge want",
+                "Хочу посмотреть".to_owned(),
+                backdrop_style(t),
+                t.title.clone(),
+                m.join(" · "),
+                desc,
+                "Смотреть".to_owned(),
+            )
+        }
+    };
+
+    let is_playing = preview_playing();
+    let art_cls = if is_playing { "hc-art is-playing" } else { "hc-art" };
+    let prog = progress_pct();
+    let slide_open = slide.clone();
+    let slide_btn = slide.clone();
+
+    let open_slide = move |sl: CarouselSlide| match sl {
+        CarouselSlide::Alert(a) => {
+            if let Some(cb) = on_play_alert {
+                cb.call(a);
+            } else if let Some(t) = a.title {
+                on_open.call(t);
+            }
+        }
+        CarouselSlide::Want(t) => on_open.call(t),
+    };
+
+    rsx! {
+        div {
+            class: "home-carousel",
+            onpointerdown: move |e: Event<PointerData>| {
+                pointer_x.set(Some(e.client_coordinates().x));
+            },
+            onpointerup: move |e: Event<PointerData>| {
+                if let Some(start_x) = pointer_x.take() {
+                    let dx = e.client_coordinates().x - start_x;
+                    if len > 1 && dx.abs() > 38.0 {
+                        if dx < 0.0 {
+                            active_idx.set((cur_idx + 1) % len);
+                        } else {
+                            active_idx.set((cur_idx + len - 1) % len);
+                        }
+                    }
+                }
+            },
+            div {
+                class: "hc-media",
+                onclick: move |_| open_slide(slide_open.clone()),
+                div { class: "{art_cls}", style: "{bg}" }
+                div { class: "hc-scrim" }
+                div { class: "hc-top-row",
+                    span { class: "{badge_cls}",
+                        span { class: "ra-dot" }
+                        span { "{badge_txt}" }
+                    }
+                }
+                if is_playing {
+                    span { class: "hc-preview-pill",
+                        span { class: "live-dot" }
+                        "Заставка"
+                    }
+                }
+                button {
+                    class: "hc-mute-btn",
+                    r#type: "button",
+                    "aria-label": if muted() { "Включить звук" } else { "Выключить звук" },
+                    onclick: move |e: Event<MouseData>| {
+                        e.stop_propagation();
+                        muted.toggle();
+                    },
+                    Icon { svg: if muted() { icons::VOL_MUTE } else { icons::VOL }, class: "ic sm" }
+                }
+            }
+            // Dedicated timeline rail strictly BETWEEN media frame and text (never over letters).
+            div { class: "hc-rail",
+                div { style: "width: {prog:.1}%" }
+            }
+            div { class: "hc-body",
+                div { class: "hc-title", "{title_txt}" }
+                div { class: "hc-meta", "{meta_txt}" }
+                if !desc_txt.is_empty() {
+                    div { class: "hc-desc", "{desc_txt}" }
+                }
+                div { class: "hc-foot",
+                    button {
+                        class: "hc-cta",
+                        r#type: "button",
+                        onclick: move |_| open_slide(slide_btn.clone()),
+                        Icon { svg: icons::PLAY, class: "ic xs" }
+                        span { "{cta_txt}" }
+                    }
+                    if len > 1 {
+                        div { class: "hc-dots",
+                            for i in 0..len {
+                                button {
+                                    key: "hc-dot-{i}",
+                                    class: if i == cur_idx { "hc-dot active" } else { "hc-dot" },
+                                    r#type: "button",
+                                    "aria-label": "Карточка {i + 1}",
+                                    onclick: move |e: Event<MouseData>| {
+                                        e.stop_propagation();
+                                        active_idx.set(i);
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn HomeView(
     feed: Option<HomeFeed>,
     continue_items: Vec<ContinueItem>,
     #[props(default)] release_alerts: Vec<ReleaseAlert>,
+    #[props(default)] watch_parties: Vec<WatchParty>,
+    #[props(default)] want_items: Vec<TitleSummary>,
     #[props(default)] catalog_loading: bool,
     #[props(default)] hide_error: bool,
     #[props(default = "for_you".to_owned())] active_category: String,
@@ -1675,6 +1928,7 @@ pub fn HomeView(
     on_open: EventHandler<TitleSummary>,
     on_play: EventHandler<ContinueItem>,
     on_drop: EventHandler<ContinueItem>,
+    #[props(default)] on_join_party: Option<EventHandler<WatchParty>>,
     #[props(default)] on_play_alert: Option<EventHandler<ReleaseAlert>>,
     #[props(default)] on_dismiss_alert: Option<EventHandler<ReleaseAlert>>,
     #[props(default)] on_open_title: Option<EventHandler<(MediaKind, i64)>>,
@@ -1722,9 +1976,56 @@ pub fn HomeView(
             cb.call(("__continue__".to_owned(), left));
         })
     });
+    let cats_for_bar = feed.as_ref().map(|f| f.categories.clone()).unwrap_or_default();
+    let alerts_for_carousel = release_alerts.clone();
     rsx! {
+        if cats_for_bar.len() > 1 {
+            div { class: "home-cats-sticky",
+                div {
+                    class: "chips home-cats",
+                    onmounted: move |e| {
+                        if !*cats_restored.peek() && initial_cats_scroll > 1.0 {
+                            cats_restored.set(true);
+                            let data = e.data();
+                            let x = initial_cats_scroll;
+                            spawn(async move {
+                                let _ = data.scroll(PixelsVector2D::new(x, 0.0), ScrollBehavior::Instant).await;
+                            });
+                        }
+                    },
+                    onscroll: move |e| {
+                        if let Some(cb) = on_cats_scroll {
+                            cb.call(e.scroll_left());
+                        }
+                    },
+                    for cat in cats_for_bar {
+                        {
+                            let cid = cat.id.clone();
+                            rsx! {
+                                button {
+                                    key: "{cat.id}",
+                                    class: if active_category == cat.id { "chip active" } else { "chip" },
+                                    onclick: move |_| {
+                                        if let Some(cb) = on_category {
+                                            cb.call(cid.clone());
+                                        }
+                                    },
+                                    "{cat.label}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if feed.as_ref().is_some_and(|f| f.demo) {
             p { class: "demo-note", "Демо-каталог: без ключа TMDB показываются встроенные примеры без постеров." }
+        }
+        HomeCarousel {
+            release_alerts: alerts_for_carousel,
+            want_items,
+            on_open,
+            on_play_alert,
         }
         if cont_len > 0 || hide_error {
             section { class: "section continue-section",
@@ -1768,6 +2069,27 @@ pub fn HomeView(
                 }
             }
         }
+        if !watch_parties.is_empty() {
+            if let Some(join_cb) = on_join_party {
+                section { class: "section live-rooms-section",
+                    div { class: "sec-head",
+                        h2 {
+                            span { class: "live-dot" }
+                            "Сейчас в эфире"
+                        }
+                    }
+                    div { class: "watch-party-list",
+                        for party in watch_parties {
+                            WatchPartyCard {
+                                key: "{party.target.room_id}",
+                                party,
+                                on_join: join_cb,
+                            }
+                        }
+                    }
+                }
+            }
+        }
         match feed {
             None => rsx! {
                 ShelfSkeleton {}
@@ -1798,43 +2120,6 @@ pub fn HomeView(
                     format!("Дальше: {}…", hidden_titles.join(" · "))
                 };
                 rsx! {
-                    if feed.categories.len() > 1 {
-                        div {
-                            class: "chips home-cats",
-                            onmounted: move |e| {
-                                if !*cats_restored.peek() && initial_cats_scroll > 1.0 {
-                                    cats_restored.set(true);
-                                    let data = e.data();
-                                    let x = initial_cats_scroll;
-                                    spawn(async move {
-                                        let _ = data.scroll(PixelsVector2D::new(x, 0.0), ScrollBehavior::Instant).await;
-                                    });
-                                }
-                            },
-                            onscroll: move |e| {
-                                if let Some(cb) = on_cats_scroll {
-                                    cb.call(e.scroll_left());
-                                }
-                            },
-                            for cat in feed.categories {
-                                {
-                                    let cid = cat.id.clone();
-                                    rsx! {
-                                        button {
-                                            key: "{cat.id}",
-                                            class: if active_category == cat.id { "chip active" } else { "chip" },
-                                            onclick: move |_| {
-                                                if let Some(cb) = on_category {
-                                                    cb.call(cid.clone());
-                                                }
-                                            },
-                                            "{cat.label}"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                     if loaded_rows.is_empty() && hidden_count > 0 {
                         ShelfSkeleton {}
                         ShelfSkeleton {}
@@ -2185,8 +2470,58 @@ pub fn TitleView(
 ) -> Element {
     let mut rewatch_open = use_signal(|| false);
     let mut overview_expanded = use_signal(|| false);
+    let mut trailer_muted = use_signal(|| true);
+    let mut trailer_playing = use_signal(|| true);
+    let mut trailer_pct = use_signal(|| 0.0f64);
     let tip = use_tip();
     let s = &details.summary;
+    let is_series = s.kind == MediaKind::Tv;
+    let sticky_title = s.title.clone();
+    let has_seasons_section = is_series && (season.is_some() || !details.seasons.is_empty());
+
+    // Gentle animated preview progress rail strictly under the video frame on mobile.
+    use_future(move || async move {
+        let mut p = 0.0f64;
+        loop {
+            let _ = document::eval("await new Promise(r => setTimeout(r, 320)); return 0;").await;
+            if !*trailer_playing.peek() {
+                continue;
+            }
+            p = (p + 2.2) % 100.0;
+            trailer_pct.set(p);
+        }
+    });
+
+    // Lightweight scroll spy for the sticky "О сериале / Сезоны" bar on mobile series pages.
+    use_effect(use_reactive!(|has_seasons_section| {
+        if !has_seasons_section {
+            return;
+        }
+        spawn(async move {
+            let _ = document::eval(
+                r#"
+                if (window.__kinoSeriesScrollCleanup) { window.__kinoSeriesScrollCleanup(); }
+                const onScroll = () => {
+                  const bar = document.getElementById('series-sticky-tabs');
+                  const anchor = document.getElementById('series-seasons-anchor');
+                  if (!bar) return;
+                  const stuck = window.scrollY > 180;
+                  bar.classList.toggle('is-stuck', stuck);
+                  if (anchor) {
+                    const top = anchor.getBoundingClientRect().top;
+                    const inSeasons = top <= 120;
+                    bar.classList.toggle('in-seasons', inSeasons);
+                  }
+                };
+                window.addEventListener('scroll', onScroll, { passive: true });
+                onScroll();
+                window.__kinoSeriesScrollCleanup = () => window.removeEventListener('scroll', onScroll);
+                return 0;
+                "#,
+            )
+            .await;
+        });
+    }));
     let movie_views_label = (s.kind == MediaKind::Movie && completed_movie_views > 0).then(|| {
         if status == Some(TitleStatus::Watching) {
             format!("{}-й просмотр", i64::from(completed_movie_views) + 1)
@@ -2290,9 +2625,58 @@ pub fn TitleView(
     let t_play = target.clone();
     let t_rel = target.clone();
     rsx! {
+        if has_seasons_section {
+            div { id: "series-sticky-tabs", class: "series-sticky-tabs",
+                div { class: "series-sticky-title", "{sticky_title}" }
+                div { class: "series-tabs-row",
+                    button {
+                        class: "series-tab-btn about",
+                        r#type: "button",
+                        onclick: move |_| {
+                            spawn(async move {
+                                let _ = document::eval("window.scrollTo({ top: 0, behavior: 'smooth' }); return 0;").await;
+                            });
+                        },
+                        "О сериале"
+                    }
+                    button {
+                        class: "series-tab-btn seasons",
+                        r#type: "button",
+                        onclick: move |_| {
+                            spawn(async move {
+                                let _ = document::eval(
+                                    "const el = document.getElementById('series-seasons-anchor'); if (el) { const y = el.getBoundingClientRect().top + window.scrollY - 96; window.scrollTo({ top: Math.max(0, y), behavior: 'smooth' }); } return 0;"
+                                ).await;
+                            });
+                        },
+                        "Сезоны"
+                    }
+                }
+            }
+        }
         div { class: "title-hero",
-            div { class: "hero-art",
+            div {
+                class: if trailer_playing() { "hero-art is-trailer-preview is-playing" } else { "hero-art is-trailer-preview" },
+                onclick: move |_| trailer_playing.toggle(),
                 div { class: "hero-bg", style: "{backdrop_style(s)}" }
+                span { class: "hero-trailer-pill",
+                    span { class: "live-dot" }
+                    if trailer_playing() { "Заставка" } else { "Пауза" }
+                }
+                button {
+                    class: "hero-trailer-mute",
+                    r#type: "button",
+                    "aria-label": if trailer_muted() { "Включить звук" } else { "Выключить звук" },
+                    onclick: move |e: Event<MouseData>| {
+                        e.stop_propagation();
+                        trailer_muted.toggle();
+                    },
+                    Icon { svg: if trailer_muted() { icons::VOL_MUTE } else { icons::VOL }, class: "ic sm" }
+                }
+            }
+            // Dedicated timeline rail strictly between video frame and text (mobile only).
+            div { class: "title-trailer-rail",
+                div { style: "width: {trailer_pct():.1}%" }
             }
             div { class: "title-grid",
                 div { class: "title-poster",
@@ -2665,7 +3049,7 @@ pub fn TitleView(
                 let sr_manual = sr.and_then(|r| r.manual_rating);
                 let sr_eff = sr.and_then(|r| r.effective_rating);
                 rsx! {
-                    section { class: "section",
+                    section { id: "series-seasons-anchor", class: "section",
                         div { class: "sec-head",
                             h2 { "Сезоны и серии" }
                             if total_in_s > 0 {
@@ -2784,7 +3168,7 @@ pub fn TitleView(
                 }
             }
         } else if !details.seasons.is_empty() {
-            section { class: "section",
+            section { id: "series-seasons-anchor", class: "section",
                 h2 { "Сезоны и серии" }
                 SeasonTabs { details: details.seasons.clone(), active: selected_season, on_season }
                 if season_failed {
@@ -2812,14 +3196,21 @@ fn EpisodeEditFeedback(issue: EpisodeEditNotice) -> Element {
 
 #[component]
 fn SeasonTabs(details: Vec<kino_core::SeasonSummary>, active: Option<i32>, on_season: EventHandler<i32>) -> Element {
+    let use_nums = details.len() > 1 && details.iter().all(|s| s.number >= 0);
     rsx! {
         div { class: "chips season-chips",
             for ss in details {
                 button {
                     class: if Some(ss.number) == active { "chip active" } else { "chip" },
                     "aria-pressed": "{Some(ss.number) == active}",
+                    "aria-label": "{ss.name}",
                     onclick: move |_| on_season.call(ss.number),
-                    "{ss.name}"
+                    if use_nums && ss.number > 0 {
+                        span { class: "season-lbl-desk", "{ss.name}" }
+                        span { class: "season-lbl-mob", "{ss.number}" }
+                    } else {
+                        "{ss.name}"
+                    }
                 }
             }
         }

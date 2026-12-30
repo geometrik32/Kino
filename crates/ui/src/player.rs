@@ -506,6 +506,7 @@ pub fn PlayerView(
     let mut drag_active = use_signal(|| false);
     let mut drag_end_pos = use_signal(|| None::<(f64, f64)>);
     let mut dismissed_next = use_signal(|| None::<String>);
+    let mut dismissed_skip = use_signal(|| None::<((i32, i32), f64, f64)>);
     let mut dismissed_rate = use_signal(|| None::<(i32, i32)>);
     let mut rate_just_saved = use_signal(|| None::<(i32, i32)>);
     let mut rate_hover = use_signal(|| None::<i16>);
@@ -571,7 +572,9 @@ pub fn PlayerView(
         && dismissed_rate() != Some(rate_ep_key)
         && (s.my_rating.is_none() || rate_just_saved() == Some(rate_ep_key));
     let active_skip = if !locked() && !show_disk_prompt && !s.waiting && s.error.is_none() {
-        active_skip_segment(pos, dur, &s.segments, s.next.is_some()).cloned()
+        active_skip_segment(pos, dur, &s.segments, s.next.is_some())
+            .filter(|seg| dismissed_skip() != Some((rate_ep_key, seg.start_sec, seg.end_sec)))
+            .cloned()
     } else {
         None
     };
@@ -682,7 +685,10 @@ pub fn PlayerView(
     rsx! {
         div {
             class: "{player_cls}",
-            onmounted: move |e| tip_host.mount_root(e.data()),
+            onmounted: move |e| {
+                tip_host.mount_root(e.data());
+                let _ = dioxus::document::eval(include_str!("player_swipe.js"));
+            },
             onpointermove: move |e| {
                 let active_rect = *drag_rect.peek();
                 if let Some((vert, start, len)) = active_rect {
@@ -1102,12 +1108,14 @@ pub fn PlayerView(
                 if let Some(skip) = active_skip {
                     {
                         let target_sec = skip.end_sec.min((dur - 1.0).max(0.0));
-                        let cls = if show_next { "p-glass-btn p-skip-btn with-next" } else { "p-glass-btn p-skip-btn" };
+                        let cls = if show_next { "p-skip-btn with-next" } else { "p-skip-btn" };
+                        let skip_key = (rate_ep_key, skip.start_sec, skip.end_sec);
                         let label = skip.kind.skip_label();
                         let skip_tip = format!("{label} (до {})", clock(target_sec));
                         rsx! {
-                            button {
-                                class: "{cls}",
+                            div { class: "{cls}",
+                              button {
+                                class: "p-glass-btn",
                                 onmounted: move |e| tip.mount(6, e.data()),
                                 onmouseenter: move |_| tip.show(6, skip_tip.clone()),
                                 onmouseleave: move |_| tip.hide(6),
@@ -1115,6 +1123,16 @@ pub fn PlayerView(
                                 onclick: move |_| on_seek.call(target_sec),
                                 Icon { svg: icons::FWD10, class: "ic sm" }
                                 span { "{label}" }
+                              }
+                              button {
+                                class: "p-glass-btn icon p-next-close",
+                                "aria-label": "Скрыть",
+                                onclick: move |_| {
+                                    tip.hide(6);
+                                    dismissed_skip.set(Some(skip_key));
+                                },
+                                Icon { svg: icons::CLOSE, class: "ic sm" }
+                              }
                             }
                         }
                     }
