@@ -44,6 +44,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.SubtitleView
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import java.io.File
 import java.util.Locale
 
@@ -76,6 +78,19 @@ class MainActivity : WryActivity() {
     private var lastCssInsets: Array<String>? = null
     private var pendingInstallApkPath: String? = null
     private var awaitingInstallPermission = false
+
+    @Volatile private var qrScanState: String = "idle"
+    @Volatile private var qrScanValue: String = ""
+    private val qrLauncher = registerForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (contents != null) {
+            qrScanValue = contents
+            qrScanState = "done"
+        } else {
+            qrScanValue = ""
+            qrScanState = "cancelled"
+        }
+    }
 
     @Volatile private var openSeq: Long = 0L
     @Volatile private var seekSeq: Long = 0L
@@ -964,5 +979,35 @@ class MainActivity : WryActivity() {
     fun kinoNativePoll(): String {
         val b = { v: Boolean -> if (v) 1 else 0 }
         return "$openSeq|$seekSeq|$currentPosSec|$durationSec|${b(isPaused)}|${b(isBuffering)}|${b(isReady)}|${b(isEnded)}|${b(hasError)}|$cachedEffectiveScale|$bufferedEndSec"
+    }
+
+    fun kinoStartQrScan() {
+        qrScanValue = ""
+        qrScanState = "scanning"
+        runOnUiThread {
+            runCatching {
+                val options = ScanOptions().apply {
+                    setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                    setPrompt("Наведите камеру на QR-код из Telegram-бота")
+                    setBeepEnabled(false)
+                    setOrientationLocked(true)
+                }
+                qrLauncher.launch(options)
+            }.onFailure { err ->
+                Log.e(TAG, "Failed to launch QR scanner", err)
+                qrScanValue = ""
+                qrScanState = "error"
+            }
+        }
+    }
+
+    fun kinoPollQrScan(): String {
+        val st = qrScanState
+        val valStr = qrScanValue
+        if (st == "done" || st == "cancelled" || st == "error") {
+            qrScanState = "idle"
+            qrScanValue = ""
+        }
+        return "$st\n$valStr"
     }
 }

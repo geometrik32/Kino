@@ -398,6 +398,51 @@ fn open_link(e: &Event<MouseData>, url: &str) {
     }
 }
 
+#[cfg(target_os = "android")]
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.split('@').next_back()?;
+    let host = host.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+#[cfg(target_os = "android")]
+fn extract_qr_login_code(scanned: &str, current_server: &str) -> Result<String, String> {
+    let raw = scanned.trim();
+    if raw.is_empty() {
+        return Err("QR-код пустой. Запросите новый в Telegram-боте.".into());
+    }
+    let Some(query_start) = raw.find('?') else {
+        return Err("Это не ссылка для входа. Отсканируйте QR-код из Telegram-бота.".into());
+    };
+    if let (Some(qr_host), Some(srv_host)) = (url_host(raw), url_host(current_server)) {
+        if !qr_host.eq_ignore_ascii_case(srv_host) {
+            return Err(format!(
+                "Этот QR-код от другого адреса ({qr_host}). Смените адрес сервера на экране входа или запросите код здесь."
+            ));
+        }
+    } else {
+        return Err("Не удалось распознать адрес сервера в QR-коде.".into());
+    }
+    let query = raw[query_start + 1..].split('#').next().unwrap_or("");
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "login" {
+                let decoded = urlencoding::decode(v).map(|c| c.into_owned()).unwrap_or_default();
+                let valid = (16..=128).contains(&decoded.len())
+                    && decoded
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                if valid {
+                    return Ok(decoded);
+                }
+            }
+        }
+    }
+    Err("В QR-коде нет кода входа. Запросите новый в Telegram-боте.".into())
+}
+
 #[component]
 fn Login(
     error: Option<String>,
@@ -414,6 +459,8 @@ fn Login(
     let mut edit_server = use_signal(|| false);
     let mut server_input = use_signal(platform::server_base);
     let mut server_err = use_signal(|| None::<String>);
+    #[cfg(target_os = "android")]
+    let mut qr_scanning = use_signal(|| false);
     let mut wait = move |token: String| {
         state.set(LinkLogin::Waiting);
         spawn(async move {
@@ -513,6 +560,88 @@ fn Login(
                         },
                         Icon { svg: icons::TG, class: "ic sm" }
                         "Войти через Telegram"
+                    }
+                    if cfg!(target_os = "android") {
+                        button {
+                            class: "btn glass",
+                            disabled: {
+                                #[cfg(target_os = "android")]
+                                { qr_scanning() }
+                                #[cfg(not(target_os = "android"))]
+                                { false }
+                            },
+                            onclick: move |_| {
+                                #[cfg(target_os = "android")]
+                                {
+                                    if *qr_scanning.peek() {
+                                        return;
+                                    }
+                                    state.set(LinkLogin::Idle);
+                                    qr_scanning.set(true);
+                                    platform::android::start_qr_scan();
+                                    spawn(async move {
+                                        let mut started = false;
+                                        for _ in 0..480 {
+                                            platform::sleep(250).await;
+                                            let Some((st, val)) = platform::android::poll_qr_scan() else {
+                                                continue;
+                                            };
+                                            match st.as_str() {
+                                                "scanning" => started = true,
+                                                "done" => {
+                                                    qr_scanning.set(false);
+                                                    let code = match extract_qr_login_code(&val, &platform::server_base()) {
+                                                        Ok(c) => c,
+                                                        Err(msg) => {
+                                                            state.set(LinkLogin::Failed(msg));
+                                                            return;
+                                                        }
+                                                    };
+                                                    match api::poll_login_link(&code).await {
+                                                        Ok(kino_core::LoginLinkStatus::Done { auth }) => {
+                                                            api::save_token(&auth.token);
+                                                            on_login.call(Session::LoggedIn {
+                                                                token: auth.token,
+                                                                name: auth.me.first_name.unwrap_or_default(),
+                                                                avatar_url: auth.me.avatar_url,
+                                                            });
+                                                        }
+                                                        Ok(kino_core::LoginLinkStatus::Pending | kino_core::LoginLinkStatus::Expired) => {
+                                                            state.set(LinkLogin::Failed(
+                                                                "Этот QR-код уже использован или устарел. Запросите новый в Telegram-боте.".into(),
+                                                            ));
+                                                        }
+                                                        Err(f) => {
+                                                            state.set(LinkLogin::Failed(f.message));
+                                                        }
+                                                    }
+                                                    return;
+                                                }
+                                                "cancelled" => {
+                                                    qr_scanning.set(false);
+                                                    return;
+                                                }
+                                                "error" => {
+                                                    qr_scanning.set(false);
+                                                    state.set(LinkLogin::Failed(
+                                                        "Не удалось открыть камеру для сканирования QR-кода.".into(),
+                                                    ));
+                                                    return;
+                                                }
+                                                "idle" if started => {
+                                                    qr_scanning.set(false);
+                                                    return;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        qr_scanning.set(false);
+                                    });
+                                }
+                            },
+                            Icon { svg: icons::FULL, class: "ic sm" }
+                            "Войти по QR-коду"
+                        }
                     }
                 },
                 (_, None) if link_failed => rsx! {

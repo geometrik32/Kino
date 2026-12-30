@@ -1,3 +1,5 @@
 -keep class dev.dioxus.main.MainActivity { *; }
 -keep class androidx.media3.** { *; }
 -keep class org.jellyfin.media3.** { *; }
+-keep class com.journeyapps.barcodescanner.** { *; }
+-keep class com.google.zxing.** { *; }

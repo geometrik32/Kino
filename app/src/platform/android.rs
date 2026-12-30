@@ -329,3 +329,38 @@ pub fn install_apk(path: &str) {
         Ok(())
     });
 }
+
+pub fn start_qr_scan() {
+    on_activity("start qr scan", |env, activity| {
+        env.call_method(activity, "kinoStartQrScan", "()V", &[])?;
+        Ok(())
+    });
+}
+
+/// Returns `(state, value)` from `MainActivity.kinoPollQrScan()`.
+/// Terminal states (`"done"`, `"cancelled"`, `"error"`) are consumed once.
+pub fn poll_qr_scan() -> Option<(String, String)> {
+    let vm = JAVA_VM.get()?;
+    let activity = ACTIVITY.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let mut env = vm.attach_current_thread_as_daemon().ok()?;
+    let raw: String = match env.with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+        let obj = env
+            .call_method(activity.as_obj(), "kinoPollQrScan", "()Ljava/lang/String;", &[])?
+            .l()?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let jstr = JString::from(obj);
+        let text: String = env.get_string(&jstr)?.into();
+        Ok(Some(text))
+    }) {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(_) => {
+            let _ = env.exception_clear();
+            return None;
+        }
+    };
+    let (st, val) = raw.split_once('\n').unwrap_or((raw.as_str(), ""));
+    Some((st.to_owned(), val.to_owned()))
+}
