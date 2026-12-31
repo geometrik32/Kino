@@ -2038,6 +2038,7 @@ fn HomeCarousel(
                     }
                 }
             }
+            }
             if let (Some(next_sl), Some((n_badge_cls, n_badge_txt, n_bg, n_poster_opt, n_poster_id, n_title_txt, n_meta_txt, n_cta_txt))) = (next_slide_opt, next_meta_opt) {
                 div {
                     class: "hc-next-card",
@@ -2085,7 +2086,6 @@ fn HomeCarousel(
                         }
                     }
                 }
-            }
             }
         }
     }
