@@ -1827,8 +1827,7 @@ fn HomeCarousel(
         return rsx! {};
     }
 
-    let slide = slides[cur_idx].clone();
-    let (badge_cls, badge_txt, bg, poster_opt, poster_id, title_txt, meta_txt, cta_txt) = match &slide {
+    let carousel_slide_meta = |sl: &CarouselSlide| match sl {
         CarouselSlide::Alert(a) => {
             let prefix = if a.is_early {
                 "В качестве"
@@ -1897,6 +1896,12 @@ fn HomeCarousel(
         }
     };
 
+    let slide = slides[cur_idx].clone();
+    let (badge_cls, badge_txt, bg, poster_opt, poster_id, title_txt, meta_txt, cta_txt) = carousel_slide_meta(&slide);
+    let next_idx = if len > 1 { (cur_idx + 1) % len } else { cur_idx };
+    let next_slide_opt = (len > 1).then(|| slides[next_idx].clone());
+    let next_meta_opt = next_slide_opt.as_ref().map(carousel_slide_meta);
+
     let slide_open = slide.clone();
     let slide_btn = slide.clone();
 
@@ -1913,8 +1918,10 @@ fn HomeCarousel(
 
     rsx! {
         div {
-            class: "home-carousel",
-            onpointerdown: move |e: Event<PointerData>| {
+            class: if len > 1 { "home-carousel-wrap has-next" } else { "home-carousel-wrap" },
+            div {
+                class: "home-carousel",
+                onpointerdown: move |e: Event<PointerData>| {
                 sw_down.set(false);
                 px_down.set(Some(e.client_coordinates().x));
             },
@@ -2030,6 +2037,55 @@ fn HomeCarousel(
                         }
                     }
                 }
+            }
+            if let (Some(next_sl), Some((n_badge_cls, n_badge_txt, n_bg, n_poster_opt, n_poster_id, n_title_txt, n_meta_txt, n_cta_txt))) = (next_slide_opt, next_meta_opt) {
+                div {
+                    class: "hc-next-card",
+                    role: "button",
+                    tabindex: "0",
+                    "aria-label": "Показать трейлер: {n_title_txt}",
+                    onclick: move |_| active_idx.set(next_idx),
+                    div { class: "hc-media",
+                        div {
+                            key: "hc-next-art-{next_idx}",
+                            class: "hc-art is-playing",
+                            style: "{n_bg}",
+                        }
+                        div { class: "hc-scrim" }
+                    }
+                    div { class: "hc-body",
+                        div { class: "hc-poster",
+                            if let Some(ref p) = n_poster_opt {
+                                img { src: image_url(p, ImageSize::Poster), alt: "{n_title_txt}" }
+                            } else {
+                                div { class: "placeholder", style: "background: {fallback_bg(n_poster_id)}", "{n_title_txt}" }
+                            }
+                        }
+                        div { class: "hc-info",
+                            div { class: "hc-info-top",
+                                span { class: "{n_badge_cls} hc-desk-badge",
+                                    span { class: "ra-dot" }
+                                    span { "{n_badge_txt}" }
+                                }
+                                div { class: "hc-title", "{n_title_txt}" }
+                                div { class: "hc-meta", "{n_meta_txt}" }
+                            }
+                            div { class: "hc-foot",
+                                button {
+                                    class: "hc-cta",
+                                    r#type: "button",
+                                    onclick: move |e: Event<MouseData>| {
+                                        e.stop_propagation();
+                                        open_slide(next_sl.clone());
+                                    },
+                                    Icon { svg: icons::PLAY, class: "ic xs" }
+                                    span { "{n_cta_txt}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             }
         }
     }
