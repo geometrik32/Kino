@@ -1689,7 +1689,6 @@ const TRAILER_LIFECYCLE_JS: &str = r#"
 if (!window.__kinoTrailerLifecycle) {
   window.__kinoTrailerLifecycle = true;
   window.__kinoPauseTrailers = () => {
-    if (window.__kinoHcTimer) { clearTimeout(window.__kinoHcTimer); window.__kinoHcTimer = null; }
     document.querySelectorAll('video.trailer-video').forEach((v) => v.pause());
   };
   window.__kinoResumeTrailers = () => {
@@ -1703,7 +1702,6 @@ if (!window.__kinoTrailerLifecycle) {
         v.play().catch(() => {});
       }
     });
-    if (window.__kinoHcSchedule) { window.__kinoHcSchedule(); }
   };
   window.__kinoSyncTrailer = (id, wantPlay, muted) => {
     const v = document.getElementById(id);
@@ -1778,7 +1776,6 @@ fn HomeCarousel(
     let slides = build_carousel_slides(&release_alerts, &want_items);
     let len = slides.len();
     let mut active_idx = use_signal(|| 0usize);
-    let mut anim_phase = use_signal(|| 0u64);
     let muted = use_signal(|| true);
     let mut video_ready = use_signal(|| false);
     // Non-reactive gesture state: never triggers a re-render mid-tap or eats the next click.
@@ -1793,7 +1790,6 @@ fn HomeCarousel(
     let sw_reset = swiped.clone();
 
     let cur_idx = if len == 0 { 0 } else { active_idx() % len };
-    let phase = anim_phase();
     let slide_key = slides.get(cur_idx).map(|s| match s {
         CarouselSlide::Alert(a) => (a.kind, a.tmdb_id),
         CarouselSlide::Want(t) => (t.kind, t.tmdb_id),
@@ -1816,48 +1812,15 @@ fn HomeCarousel(
         install_trailer_lifecycle();
     });
 
-    // Reset swipe guard/video state and schedule a single cleared 18s auto-advance timer.
+    // Reset swipe guard and video state on slide change (no auto-advance timer).
     let active_trailer_for_fx = active_trailer.clone();
-    use_effect(use_reactive!(|cur_idx, phase, len, active_trailer_for_fx| {
+    use_effect(use_reactive!(|cur_idx, active_trailer_for_fx| {
+        let _ = cur_idx;
         sw_reset.set(false);
         video_ready.set(false);
-        let _ = (cur_idx, phase);
         if active_trailer_for_fx.is_some() {
             sync_trailer_video("hc-trailer-video", true, *muted.peek());
         }
-        if len <= 1 {
-            spawn(async move {
-                let _ = document::eval("window.__kinoHcSchedule = null; if (window.__kinoHcTimer) { clearTimeout(window.__kinoHcTimer); window.__kinoHcTimer = null; } return 0;").await;
-            });
-            return;
-        }
-        spawn(async move {
-            let _ = document::eval(
-                r#"
-                window.__kinoHcSchedule = () => {
-                  if (window.__kinoHcTimer) { clearTimeout(window.__kinoHcTimer); window.__kinoHcTimer = null; }
-                  if (document.hidden) return;
-                  const btn = document.getElementById('hc-auto-next');
-                  if (!btn) { window.__kinoHcSchedule = null; return; }
-                  const bar = document.getElementById('hc-rail-fill');
-                  if (bar) {
-                    bar.style.animation = 'none';
-                    void bar.offsetWidth;
-                    bar.style.animation = '';
-                  }
-                  window.__kinoHcTimer = setTimeout(() => {
-                    window.__kinoHcTimer = null;
-                    if (document.hidden) return;
-                    const nextBtn = document.getElementById('hc-auto-next');
-                    if (nextBtn) nextBtn.click();
-                  }, 18000);
-                };
-                window.__kinoHcSchedule();
-                return 0;
-                "#,
-            )
-            .await;
-        });
     }));
 
     if len == 0 {
@@ -1966,26 +1929,9 @@ fn HomeCarousel(
                             (cur_idx + len - 1) % len
                         };
                         active_idx.set(next);
-                        let next_phase = anim_phase.peek().wrapping_add(1);
-                        anim_phase.set(next_phase);
                     }
                 }
             },
-            button {
-                id: "hc-auto-next",
-                class: "hc-hidden-next",
-                r#type: "button",
-                "aria-hidden": "true",
-                tabindex: "-1",
-                onclick: move |_| {
-                    if len > 1 {
-                        let next_idx = active_idx.peek().wrapping_add(1) % len;
-                        let next_phase = anim_phase.peek().wrapping_add(1);
-                        active_idx.set(next_idx);
-                        anim_phase.set(next_phase);
-                    }
-                },
-            }
             div {
                 class: "hc-media",
                 onclick: move |_| {
@@ -2027,20 +1973,6 @@ fn HomeCarousel(
                         span { class: "ra-dot" }
                         span { "{badge_txt}" }
                     }
-                }
-            }
-            // Dedicated pure-CSS timeline rail strictly BETWEEN media frame and text on mobile,
-            // and along the bottom edge on desktop.
-            div { class: "hc-rail",
-                div {
-                    id: "hc-rail-fill",
-                    class: if len <= 1 {
-                        "hc-rail-fill"
-                    } else if phase % 2 == 0 {
-                        "hc-rail-fill is-auto-a"
-                    } else {
-                        "hc-rail-fill is-auto-b"
-                    },
                 }
             }
             div {
@@ -2086,11 +2018,11 @@ fn HomeCarousel(
                                         class: if i == cur_idx { "hc-dot active" } else { "hc-dot" },
                                         r#type: "button",
                                         "aria-label": "Карточка {i + 1}",
+                                        onpointerdown: move |e: Event<PointerData>| e.stop_propagation(),
+                                        onpointerup: move |e: Event<PointerData>| e.stop_propagation(),
                                         onclick: move |e: Event<MouseData>| {
                                             e.stop_propagation();
                                             active_idx.set(i);
-                                            let next_phase = anim_phase.peek().wrapping_add(1);
-                                            anim_phase.set(next_phase);
                                         },
                                     }
                                 }
