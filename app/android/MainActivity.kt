@@ -378,7 +378,11 @@ class MainActivity : WryActivity() {
             if (on) {
                 pauseWebViewTrailers()
             }
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            requestedOrientation = if (on) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
             if (Build.VERSION.SDK_INT >= 28) {
                 val attrs = window.attributes
                 attrs.layoutInDisplayCutoutMode = if (on) {

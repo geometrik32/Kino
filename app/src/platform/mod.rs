@@ -167,11 +167,13 @@ pub fn toggle_fullscreen() {
               vid.webkitExitFullscreen(); \
             } else if (root.requestFullscreen && document.fullscreenEnabled !== false) { \
               window.__kinoFsUserExit = false; \
-              try { root.requestFullscreen({ navigationUI: 'hide' }).catch(function () { try { root.requestFullscreen().catch(function () {}); } catch (e) {} }); } \
-              catch (e) { try { root.requestFullscreen().catch(function () {}); } catch (e2) {} } \
+              var go = function () { if (window.matchMedia('(pointer: coarse)').matches && screen.orientation && screen.orientation.lock) { screen.orientation.lock('landscape').catch(function () {}); } }; \
+              try { root.requestFullscreen({ navigationUI: 'hide' }).then(go, function () { try { root.requestFullscreen().then(go, go); } catch (e) { go(); } }); } \
+              catch (e) { try { root.requestFullscreen().then(go, go); } catch (e2) { go(); } } \
             } else if (root.webkitRequestFullscreen) { \
               window.__kinoFsUserExit = false; \
               root.webkitRequestFullscreen(); \
+              if (window.matchMedia('(pointer: coarse)').matches && screen.orientation && screen.orientation.lock) { screen.orientation.lock('landscape').catch(function () {}); } \
             } else if (vid && vid.webkitEnterFullscreen) { \
               window.__kinoFsUserExit = false; \
               vid.webkitEnterFullscreen(); \
@@ -182,8 +184,9 @@ pub fn toggle_fullscreen() {
 }
 
 /// The player takes the screen: hides the underlying page scrollbar everywhere,
-/// and on a phone hides system bars without forcing landscape rotation (staying
-/// portrait in Android, Telegram Mini App, and mobile browsers); `false` restores everything.
+/// and on a phone hides system bars / turns to landscape (using Telegram's own
+/// fullscreen + CSS rotation fallback inside Telegram Mini App without triggering
+/// Android WebView DOM fullscreen); `false` restores everything.
 pub fn player_mode(on: bool) {
     let root_js = if on {
         "document.documentElement.classList.add('kino-playing'); window.__kinoFsUserExit = false;"
@@ -218,10 +221,12 @@ pub fn player_mode(on: bool) {
     }
     #[cfg(not(target_os = "android"))]
     {
-        // Keep the player in portrait on phones: do not rotate via CSS (`tg-player-rot`)
-        // or call `screen.orientation.lock('landscape')`. Inside Telegram Mini App, never
-        // call DOM `root.requestFullscreen()` or hook tap retries because Android WebView's
-        // CustomView fullscreen hides Telegram's BackButton and swallows taps.
+        // Never call `tg.lockOrientation()` in portrait: in Bot API 8.0+ it locks
+        // the *current* orientation (portrait). Always keep it unlocked in the player
+        // and use `tg-player-rot` CSS landscape fallback when Telegram stays portrait.
+        // Inside Telegram Mini App, never call DOM `root.requestFullscreen()` or hook
+        // tap retries: Android WebView's CustomView fullscreen hides Telegram's BackButton,
+        // intercepts system Back, and swallows taps on the player UI.
         let js = if on {
             "try { \
                if (window.__kinoFsRetry) { \
@@ -232,18 +237,22 @@ pub fn player_mode(on: bool) {
                  var root = document.documentElement; \
                  var tg = window.Telegram && window.Telegram.WebApp; \
                  var inTg = root.classList.contains('tg') || !!(tg && tg.initData); \
+                 var lock = function () { if (screen.orientation && screen.orientation.lock) { screen.orientation.lock('landscape').catch(function () {}); } }; \
                  var isFs = function () { return !!(document.fullscreenElement || document.webkitFullscreenElement); }; \
                  if (inTg) { \
-                   root.classList.remove('tg-player-rot'); \
+                   if (tg && tg.unlockOrientation) { tg.unlockOrientation(); } \
+                   root.classList.add('tg-player-rot'); \
                    if (document.fullscreenElement && document.exitFullscreen) { document.exitFullscreen().catch(function () {}); } \
                    else if (document.webkitFullscreenElement && document.webkitExitFullscreen) { document.webkitExitFullscreen(); } \
+                   lock(); \
                  } else { \
                    var fsBusy = false; \
                    var enterFs = function () { \
-                     if (fsBusy || isFs()) return; \
+                     if (fsBusy) return; \
+                     if (isFs()) { lock(); return; } \
                      if (root.requestFullscreen && document.fullscreenEnabled !== false) { \
                        fsBusy = true; \
-                       var done = function () { fsBusy = false; }; \
+                       var done = function () { fsBusy = false; lock(); }; \
                        try { \
                          root.requestFullscreen({ navigationUI: 'hide' }).then(done, function () { \
                            try { root.requestFullscreen().then(done, done); } catch (e) { done(); } \
@@ -253,7 +262,8 @@ pub fn player_mode(on: bool) {
                        } \
                      } else if (root.webkitRequestFullscreen) { \
                        try { root.webkitRequestFullscreen(); } catch (e) {} \
-                     } \
+                       lock(); \
+                     } else { lock(); } \
                    }; \
                    enterFs(); \
                    window.__kinoFsRetry = function (ev) { \
@@ -261,6 +271,7 @@ pub fn player_mode(on: bool) {
                      if (window.__kinoFsUserExit) return; \
                      if (ev && ev.target && ev.target.closest && ev.target.closest('.p-fs-btn, button[aria-label=\"Назад\"]')) return; \
                      if (!isFs()) { enterFs(); } \
+                     else { lock(); } \
                    }; \
                    ['pointerup', 'touchend', 'click'].forEach(function (t) { document.addEventListener(t, window.__kinoFsRetry, true); }); \
                  } \

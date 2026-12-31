@@ -118,7 +118,7 @@ pub fn set_back_enabled(enabled: bool) {
     });
 }
 
-/// Hides system bars while a film plays and restores them afterwards, keeping portrait orientation.
+/// Landscape and hidden system bars while a film plays; back to portrait afterwards.
 pub fn player_mode(on: bool) {
     on_activity("player mode", move |env, activity| {
         env.call_method(activity, "kinoSetPlayerMode", "(Z)V", &[JValue::Bool(u8::from(on))])?;
