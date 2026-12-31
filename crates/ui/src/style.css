@@ -2463,7 +2463,7 @@ html.tg.tg-light:not([data-theme]) .p-chip.norelease .p-chip-dot { background: #
     align-items: stretch;
     padding: 0;
     min-height: 430px;
-    overflow: hidden;
+    overflow: visible;
     border-bottom: 1px solid var(--line-soft);
   }
   .title-grid {
