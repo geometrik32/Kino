@@ -146,6 +146,7 @@ class MainActivity : WryActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         volumeControlStream = AudioManager.STREAM_MUSIC
         runCatching {
             File(cacheDir, "updates").listFiles()?.forEach { it.delete() }
@@ -377,11 +378,7 @@ class MainActivity : WryActivity() {
             if (on) {
                 pauseWebViewTrailers()
             }
-            requestedOrientation = if (on) {
-                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            } else {
-                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            }
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             if (Build.VERSION.SDK_INT >= 28) {
                 val attrs = window.attributes
                 attrs.layoutInDisplayCutoutMode = if (on) {

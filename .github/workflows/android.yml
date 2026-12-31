@@ -193,6 +193,12 @@ jobs:
               return re.sub(r'(<application\b)', rf'\1 android:{attr}="{value}"', text, count=1)
           xml = set_app_attr(xml, "allowBackup", "false")
           xml = set_app_attr(xml, "usesCleartextTraffic", "false")
+          def set_activity_attr(text, attr, value):
+              pat = rf'(<activity\b[^>]*\bandroid:{attr}=")[^"]*(")'
+              if re.search(pat, text):
+                  return re.sub(pat, rf'\g<1>{value}\g<2>', text, count=1)
+              return re.sub(r'(<activity\b)', rf'\1 android:{attr}="{value}"', text, count=1)
+          xml = set_activity_attr(xml, "screenOrientation", "portrait")
           if "REQUEST_INSTALL_PACKAGES" not in xml:
               xml = re.sub(
                   r'(<manifest\b[^>]*>)',
