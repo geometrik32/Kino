@@ -1632,7 +1632,7 @@ mod imp {
         use_hook(|| {
             spawn(async move {
                 loop {
-                    let ms = if is_native_active() { 200 } else { 400 };
+                    let ms = if is_native_active() { 80 } else { 400 };
                     super::super::sleep(ms).await;
                     if !is_native_active() {
                         continue;

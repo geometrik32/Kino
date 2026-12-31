@@ -139,7 +139,7 @@ class MainActivity : WryActivity() {
                         triggerNativeFailure(exo)
                     }
                 }
-                mainHandler.postDelayed(this, 200L)
+                mainHandler.postDelayed(this, if (exo.isPlaying) 80L else 200L)
             }
         }
     }
@@ -542,7 +542,7 @@ class MainActivity : WryActivity() {
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(5_000, 60_000, 1_000, 2_000)
+            .setBufferDurationsMs(30_000, 60_000, 1_000, 2_000)
             .setBackBuffer(10_000, true)
             .build()
         val httpFactory = DefaultHttpDataSource.Factory()
@@ -727,7 +727,7 @@ class MainActivity : WryActivity() {
             lastKnownPosMs
         }
         currentPosSec = posMs / 1000.0
-        bufferedEndSec = if (exo.isPlayingAd || exo.bufferedPosition < posMs) Double.NaN else exo.bufferedPosition / 1000.0
+        bufferedEndSec = if (exo.playbackState != Player.STATE_READY || exo.isPlayingAd || exo.bufferedPosition < posMs) Double.NaN else exo.bufferedPosition / 1000.0
         val durMs = exo.duration
         durationSec = if (durMs != C.TIME_UNSET && durMs > 0L) durMs / 1000.0 else Double.NaN
         isPaused = !exo.playWhenReady
@@ -895,6 +895,7 @@ class MainActivity : WryActivity() {
                 currentPosSec = sec.coerceAtLeast(0.0)
                 lastKnownPosMs = ms
                 exo.seekTo(ms)
+                updateSnapshot(exo)
             }
         }
     }

@@ -1918,9 +1918,12 @@ impl SyncHub {
                     room.members[member_idx].measured.drift =
                         (!paused && !room.paused && !room.waiting && drift.is_finite()).then_some((now_ms, drift));
                     let since_log = now_ms - room.members[member_idx].last_drift_log_ms;
-                    if since_log >= DRIFT_LOG_INTERVAL_MS || drift.abs() >= 2.0 {
+                    if since_log >= DRIFT_LOG_INTERVAL_MS || (!room.paused && !room.waiting && drift.abs() >= 2.0) {
                         room.members[member_idx].last_drift_log_ms = now_ms;
                         let weakest = room.weakest_member_index() == Some(member_idx);
+                        let member = &room.members[member_idx];
+                        let fresh = member.measured.sampled.is_some_and(|at| now_ms - at < 10_000);
+                        let (back, bytes) = member.measured.cache.filter(|_| fresh).unwrap_or_default();
                         tracing::info!(
                             room_id = %room.id,
                             user_id,
@@ -1933,7 +1936,11 @@ impl SyncHub {
                             room_paused = room.paused,
                             room_waiting = room.waiting,
                             rtt_ms = ?room.members[member_idx].rtt_ms,
-                            buffered_sec = ?room.members[member_idx].buffered_sec,
+                            buffered_sec = ?member.buffered_sec.filter(|_| fresh),
+                            buffered_back_sec = ?back,
+                            cache_bytes = ?bytes,
+                            stalls = member.measured.stalls,
+                            transcoded = member.transcoded,
                             weakest_link = weakest,
                             "watch party member playback report"
                         );

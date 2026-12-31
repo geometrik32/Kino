@@ -542,6 +542,11 @@ fn should_ignore_external_pause(now_ms: i64, last_play_cmd_ms: i64, waiting: boo
     tab_hidden || waiting || (last_play_cmd_ms > 0 && now_ms - last_play_cmd_ms < EXTERNAL_PAUSE_GRACE_MS)
 }
 
+fn can_align_join(pos: f64, target: f64, ahead: Option<f64>) -> bool {
+    let gap = target - pos;
+    gap > 0.35 && ahead.is_some_and(|s| s.is_finite() && s >= gap + 1.0)
+}
+
 fn ready_for_room_start(pos: f64, target: f64, duration: Option<f64>, state: u16, ahead: Option<f64>) -> bool {
     let need = duration
         .filter(|d| d.is_finite() && *d > 0.0)
@@ -1103,6 +1108,7 @@ pub fn Player(
     let mut stall_secs = use_signal(|| 0u32);
     let mut connecting = use_signal(|| true);
     let mut played = use_signal(|| false);
+    let mut first_join = use_signal(move || joining_party);
     let mut rate = use_signal(|| 1.0_f32);
     let mut volume = use_signal(|| 1.0_f32);
     let mut muted = use_signal(|| false);
@@ -1692,6 +1698,19 @@ pub fn Player(
         let paused_by_user = *desired_paused.peek() || st_opt.as_ref().is_some_and(|st| st.paused);
         let waiting_peer = st_opt.as_ref().is_some_and(|st| st.waiting);
         let hold = paused_by_user || waiting_peer;
+        // Consume once, even on a paused join. Never chase drift during playback.
+        if first_join.with_mut(std::mem::take) && !hold && !played() {
+            if let (Some(st), Some(v)) = (st_opt.as_ref().filter(|s| s.members.len() > 1), video()) {
+                let at = clock.peek().expected_position(st, platform::now_ms());
+                if can_align_join(offset() + v.current_time(), at, v.buffered_ahead()) {
+                    if !ui.peek().transcoded {
+                        v.set_current_time(at);
+                    } else if hls_active() && v.buffered_contains(at) {
+                        platform::video::seek_hls_buffered(at);
+                    }
+                }
+            }
+        }
         desired_paused.set(hold);
         if hold {
             paused_since_ms.set(Some(platform::now_ms()));
@@ -5202,7 +5221,11 @@ pub fn Player(
                                             open_source(sync_expected.unwrap_or(cur_t), true);
                                         } else {
                                             if let Some(exp) = sync_expected {
-                                                if !ui.peek().transcoded && (cur_t - exp).abs() > 2.0 {
+                                                if !ui.peek().transcoded
+                                                    && ((cur_t - exp).abs() > 2.0
+                                                        || (v.paused()
+                                                            && can_align_join(cur_t, exp, v.buffered_ahead())))
+                                                {
                                                     v.set_current_time(exp);
                                                     ui.with_mut(|s| s.position = exp);
                                                 } else if hls_vis_buffered && (cur_t - exp).abs() > 2.5 {
@@ -6473,6 +6496,15 @@ mod tests {
         assert!(!hide_resume_notice(Some(1), None, &room, Some("Загрузка видео")));
         room.waiting = false;
         assert!(!hide_resume_notice(Some(1), None, &room, None));
+    }
+
+    #[test]
+    fn join_only_advances_with_playable_reserve() {
+        assert!(can_align_join(10., 18.2, Some(16.)));
+        assert!(!can_align_join(10., 18.2, Some(8.3)));
+        assert!(!can_align_join(10., 9., Some(20.)));
+        assert!(!can_align_join(10., 10.2, Some(20.)));
+        assert!(!can_align_join(10., 12., None));
     }
 
     #[test]
